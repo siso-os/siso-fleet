@@ -1,0 +1,17 @@
+takenFromAPerson~if theirs {\n        0~if theirs {\n        1
+leftForNobody~said == 0 {\n        3~said == 0 {\n        0
+blamedWhenNobodyCanTell~without >= 3 {\n        6~without >= 3 {\n        5
+blamedForTheMachine~        if spent { 6 } else if most == 0~        if spent { 5 } else if most == 0
+blamedForAQueueNeighbour~if spent { 6 } else if moved~if spent { 5 } else if moved
+oneRedIsBelieved~doubt && gone == 0 {~doubt && gone == 9 {
+blamedForTwoFaults~patient && !same && !doubt~!patient && !same && !doubt
+intoARedMain~    } else if said == 3 || said == 4 {\n        if red == 1 { 4 }~    } else if said == 3 || said == 4 {\n        if red == 9 { 4 }
+fromTheQueueIntoARedMain~moved && red != 1~moved
+roundAndRound~most == 0 { 2 }~most == 0 { 1 }
+backThoughNothingMoved~moved && red != 1~red != 1
+anOutageCountsAsATry~most == 0 { 2 }~most == 0 { 3 }
+onceTooOften~gone >= most~gone > most
+aConflictForAPerson~said == 6 {\n        5~said == 6 {\n        6
+overtakenIsAPersons~said == 3 || said == 4~said == 3
+overtakenWaits~if red == 1 { 4 } else { 1 }\n    } else if said == 1 && without >= 3~if red == 1 { 4 } else { 2 }\n    } else if said == 1 && without >= 3
+noSuchWord~    } else {\n        6\n    }\n}~    } else {\n        7\n    }\n}

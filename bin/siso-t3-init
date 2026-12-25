@@ -1,0 +1,1035 @@
+#!/usr/bin/env python3
+"""siso-t3-init: cross-OS t3.json generator, strict T3 schema validator, and workflow installer.
+
+Ground-truth schema source: T3 Code `packages/contracts/src/t3ProjectFile.ts`
+(`https://t3.codes/schema/t3.json`, `onExcessProperty: "error"`).
+
+Works identically on macOS (APFS `cp -cR`) and Omarchy Linux (btrfs `cp -a --reflink=auto`).
+
+Usage:
+  siso-t3-init [REPO_DIR] [--profile auto|siso-os|siso-ecosystem|siso-world-graph|siso|node|python|shell]
+               [--stdout | --apply | --check] [--force] [--allow-dirty] [--dev-cmd CMD] [--verify-cmd CMD]
+  siso-t3-init validate <t3.json-or-dir>... [--strict] [--json]
+  siso-t3-init render-templates [--out-dir agents/templates/t3] [--check]
+  siso-t3-init install-workflows [--source-dir .t3/workflows] [--workflows-dir DIR] [--copy] [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import fleet_overlay  # noqa: E402
+
+T3_SCHEMA_URL = "https://t3.codes/schema/t3.json"
+
+ALLOWED_TOP_KEYS = frozenset({
+    "$schema",
+    "iconPath",
+    "defaultThreadEnvMode",
+    "worktreeSubmodules",
+    "ignoreRepositories",
+    "worktreeLayout",
+    "worktreeSparsePatternsPath",
+    "scripts",
+})
+
+ALLOWED_SCRIPT_KEYS = frozenset({
+    "name",
+    "command",
+    "icon",
+    "runOnWorktreeCreate",
+    "runOnSettle",
+    "stopOnSettle",
+    "async",
+    "previewUrl",
+    "autoOpenPreview",
+})
+
+ALLOWED_LAYOUT_KEYS = frozenset({"create", "remove"})
+ALLOWED_ICONS = frozenset({"play", "test", "lint", "configure", "build", "debug"})
+ALLOWED_ENV_MODES = frozenset({"local", "worktree"})
+ALLOWED_SUBMODULES = frozenset({"recursive", "top-level", "none"})
+
+PATH_MAX_LENGTH = 512
+COMMAND_MAX_LENGTH = 4096
+MAX_SCRIPTS = 50
+
+WORKFLOW_FILENAME_RE = re.compile(r"^[A-Za-z0-9_][\w.-]*\.(?:ts|mts|js|mjs)$")
+
+SECRET_PATTERNS = (
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"), "GitHub token"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "API secret key"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS access key"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "private key block"),
+)
+
+# Client repositories keep their profile in factory/overlay/bin-siso-t3-init.json: how to spot one, its commands and its README lines.
+PRIVATE = fleet_overlay.load("siso-t3-init")
+CLIENT_PROFILES: dict[str, dict[str, Any]] = PRIVATE.get("profiles", {})
+FLEET_PROFILES = ("siso-ecosystem", "siso-world-graph", *CLIENT_PROFILES, "siso")
+ALL_PROFILES = ("auto", "siso-os", *FLEET_PROFILES, "node", "python", "shell")
+
+
+def _shell_single_quote(text: str) -> str:
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def wrap_quiet_pass(command: str, *, local_bin: bool = False) -> str:
+    """Route a verify/test command through quiet-pass when available."""
+    if local_bin:
+        return f"./bin/quiet-pass -- {command}"
+    body = (
+        f"if command -v quiet-pass >/dev/null 2>&1; then exec quiet-pass -- {command}; "
+        f"else exec {command}; fi"
+    )
+    return f"sh -c {_shell_single_quote(body)}"
+
+
+def build_cow_bootstrap(
+    *,
+    cow_paths: tuple[str, ...] = (),
+    symlink_dirs: tuple[str, ...] = (),
+    symlink_files: tuple[str, ...] = (".env", ".env.local"),
+    local_orient: bool = False,
+    run_brief: bool = False,
+) -> str:
+    """Build a self-contained POSIX sh -c bootstrap command for macOS APFS + Linux btrfs."""
+    actions: list[str] = []
+    for rel in cow_paths:
+        actions.append(f'cow "$root/{rel}" "./{rel}"')
+    for rel in symlink_dirs:
+        actions.append(f'link_dir "$root/{rel}" "./{rel}"')
+    for rel in symlink_files:
+        actions.append(f'link_file "$root/{rel}" "./{rel}"')
+
+    parts = [
+        "set -e",
+        'root="${T3CODE_PROJECT_ROOT:-}"',
+        'here="$(pwd -P)"',
+        (
+            'cow() { '
+            '[ -e "$1" ] && [ ! -e "$2" ] && [ ! -L "$2" ] || return 0; '
+            'mkdir -p "$(dirname "$2")"; '
+            'case "$(uname -s)" in '
+            # One clonefile(2) of the whole tree via siso-wt-cow (about 4-9x faster than cp -cR, far less disk);
+            # cp -cR, then cp -R, if it is missing or fails. $2 did not exist on entry, so a failed try is removed.
+            'Darwin) w="$HOME/.local/share/siso-os-live/bin/siso-wt-cow"; '
+            '[ -x "$w" ] || w="$(command -v siso-wt-cow 2>/dev/null || true)"; '
+            'if [ -n "$w" ] && "$w" --path-only "$1" "$2" >/dev/null 2>&1; then :; '
+            'else rm -rf "$2"; cp -cR "$1" "$2" 2>/dev/null || cp -R "$1" "$2"; fi ;; '
+            'Linux) cp -a --reflink=auto "$1" "$2" ;; '
+            '*) cp -R "$1" "$2" ;; '
+            'esac; '
+            '}'
+        ),
+        'link_dir() { [ -e "$1" ] && [ ! -e "$2" ] && [ ! -L "$2" ] && ln -s "$1" "$2" || true; }',
+        'link_file() { [ -f "$1" ] && [ ! -L "$1" ] && [ ! -e "$2" ] && [ ! -L "$2" ] && ln -s "$1" "$2" || true; }',
+    ]
+
+    if actions:
+        body_actions = "; ".join(actions)
+        parts.append(
+            'if [ -n "$root" ]; then '
+            'root_real="$(cd "$root" 2>/dev/null && pwd -P || printf %s "$root")"; '
+            f'if [ "$root_real" != "$here" ]; then {body_actions}; fi; '
+            'fi'
+        )
+
+    parts.append("git rev-parse --is-inside-work-tree >/dev/null")
+
+    if local_orient:
+        parts.append(
+            'if [ -x ./bin/siso-orient ]; then ./bin/siso-orient || true; '
+            'elif command -v siso-orient >/dev/null 2>&1; then siso-orient || true; fi'
+        )
+    else:
+        parts.append(
+            'if command -v siso-orient >/dev/null 2>&1; then siso-orient || true; fi'
+        )
+
+    if run_brief:
+        parts.append(
+            'if command -v siso-brief >/dev/null 2>&1; then siso-brief --short || true; fi'
+        )
+
+    return f"sh -c {_shell_single_quote('; '.join(parts))}"
+
+
+def _read_package_json(repo_dir: Path) -> dict[str, Any] | None:
+    pkg_path = repo_dir / "package.json"
+    if not pkg_path.is_file():
+        return None
+    try:
+        data = json.loads(pkg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _detect_pkg_manager(repo_dir: Path, pkg: dict[str, Any] | None) -> str:
+    pm = str((pkg or {}).get("packageManager") or "")
+    if pm.startswith("pnpm@") or (repo_dir / "pnpm-lock.yaml").exists() or (repo_dir / "pnpm-workspace.yaml").exists():
+        return "pnpm"
+    if pm.startswith("bun@") or (repo_dir / "bun.lock").exists() or (repo_dir / "bun.lockb").exists():
+        return "bun"
+    if pm.startswith("yarn@") or (repo_dir / "yarn.lock").exists():
+        return "yarn"
+    return "npm"
+
+
+def _pm_run(pm: str, script_name: str) -> str:
+    if pm == "npm" and script_name == "test":
+        return "npm test"
+    return f"{pm} run {script_name}"
+
+
+def detect_profile(repo_dir: Path) -> str:
+    """Detect the best fleet or generic profile for a repository directory."""
+    pkg = _read_package_json(repo_dir)
+    pkg_name = str((pkg or {}).get("name") or "")
+    base = repo_dir.resolve().name.lower()
+
+    if (repo_dir / "bin" / "siso-kitchen").is_file() and (repo_dir / "bin" / "ci-run").is_file():
+        return "siso-os"
+    if pkg_name == "@siso/ecosystem" or (repo_dir / "bin" / "siso-check.ts").is_file():
+        return "siso-ecosystem"
+    if pkg_name == "siso-world-graph" or ((repo_dir / "bin" / "test-changed.ts").is_file() and (repo_dir / "catalog").is_dir()):
+        return "siso-world-graph"
+    for name, client in CLIENT_PROFILES.items():
+        if pkg_name == client["package"] or (repo_dir / client["marker_dir"]).is_dir():
+            return name
+    if pkg_name == "siso" and (repo_dir / "pnpm-workspace.yaml").is_file() and (repo_dir / "turbo.json").is_file():
+        return "siso"
+    if pkg is not None:
+        return "node"
+    if (
+        (repo_dir / "pyproject.toml").is_file()
+        or (repo_dir / "requirements.txt").is_file()
+        or (repo_dir / "setup.py").is_file()
+        or (repo_dir / ".venv").exists()
+        or any(repo_dir.glob("*.py"))
+    ):
+        return "python"
+    if base in ("siso-os", "siso-omarchy"):
+        return "siso-os"
+    return "shell"
+
+
+def generate_config(
+    repo_dir: Path | None = None,
+    *,
+    profile: str = "auto",
+    dev_cmd: str | None = None,
+    verify_cmd: str | None = None,
+    preview_url: str | None = None,
+    auto_open_preview: bool = False,
+) -> dict[str, Any]:
+    """Generate a cross-OS, schema-validated t3.json dict for a profile or repo."""
+    resolved_dir = repo_dir.resolve() if repo_dir is not None else None
+    effective = detect_profile(resolved_dir) if (profile == "auto" and resolved_dir is not None) else profile
+    if effective == "auto":
+        effective = "node"
+
+    if effective == "siso-os":
+        scripts: list[dict[str, Any]] = [
+            {
+                "name": "Setup Worktree",
+                "command": build_cow_bootstrap(
+                    cow_paths=(".venv", ".siso/cache", ".out"),
+                    symlink_files=(".env",),
+                    local_orient=True,
+                ),
+                "icon": "configure",
+                "runOnWorktreeCreate": True,
+                "async": False,
+            },
+            {
+                "name": "Verify (Fast)",
+                "command": wrap_quiet_pass("./bin/ci-run", local_bin=True),
+                "icon": "test",
+            },
+            {
+                "name": "Capacity Check",
+                "command": "sh -c 'if [ -x ./bin/siso-room ]; then ./bin/siso-room status || ./bin/agent-room; else siso-room status || agent-room; fi'",
+                "icon": "debug",
+            },
+            {
+                "name": "Harness Health",
+                "command": "./bin/siso-kitchen check",
+                "icon": "lint",
+            },
+            {
+                "name": "Verify (Full)",
+                "command": wrap_quiet_pass("./bin/ci-run", local_bin=True),
+                "icon": "build",
+            },
+        ]
+    elif effective == "siso-ecosystem":
+        scripts = [
+            {
+                "name": "Setup Worktree",
+                "command": build_cow_bootstrap(
+                    cow_paths=("node_modules", ".out"),
+                    symlink_dirs=(".bedrock",),
+                ),
+                "icon": "configure",
+                "runOnWorktreeCreate": True,
+                "async": False,
+            },
+            {
+                "name": "Verify (Fast)",
+                "command": wrap_quiet_pass(verify_cmd or "npm run check:fast"),
+                "icon": "test",
+            },
+            {
+                "name": "Verify (Full)",
+                "command": wrap_quiet_pass("npm run verify"),
+                "icon": "build",
+            },
+            {
+                "name": "Typecheck",
+                "command": wrap_quiet_pass("npm run typecheck"),
+                "icon": "lint",
+            },
+            {
+                "name": "Capacity Check",
+                "command": "sh -c 'siso-room status || agent-room'",
+                "icon": "debug",
+            },
+        ]
+    elif effective == "siso-world-graph":
+        scripts = [
+            {
+                "name": "Setup Worktree",
+                "command": build_cow_bootstrap(
+                    cow_paths=("node_modules", ".out"),
+                    symlink_dirs=(".bedrock",),
+                ),
+                "icon": "configure",
+                "runOnWorktreeCreate": True,
+                "async": False,
+            },
+            {
+                "name": "Verify (Fast)",
+                "command": wrap_quiet_pass(verify_cmd or "npm run test:fast"),
+                "icon": "test",
+            },
+            {
+                "name": "Doctor",
+                "command": wrap_quiet_pass("npm run check:fast"),
+                "icon": "lint",
+            },
+            {
+                "name": "Verify (Full)",
+                "command": wrap_quiet_pass("npm run verify"),
+                "icon": "build",
+            },
+            {
+                "name": "Capacity Check",
+                "command": "sh -c 'siso-room status || agent-room'",
+                "icon": "debug",
+            },
+        ]
+    elif effective in CLIENT_PROFILES:
+        client = CLIENT_PROFILES[effective]
+        scripts = [
+            {
+                "name": "Setup Worktree",
+                "command": build_cow_bootstrap(
+                    cow_paths=("node_modules", ".out"),
+                    symlink_dirs=(".bedrock",),
+                ),
+                "icon": "configure",
+                "runOnWorktreeCreate": True,
+                "async": False,
+            },
+            {
+                "name": client["dev_name"],
+                "command": dev_cmd or client["dev"],
+                "icon": "play",
+                "stopOnSettle": True,
+            },
+            {
+                "name": "Verify (Fast)",
+                "command": wrap_quiet_pass(verify_cmd or "npm run verify"),
+                "icon": "test",
+            },
+            {
+                "name": "Test Suite",
+                "command": wrap_quiet_pass("npm test"),
+                "icon": "build",
+            },
+            {
+                "name": "Typecheck",
+                "command": wrap_quiet_pass("npm run typecheck"),
+                "icon": "lint",
+            },
+        ]
+    elif effective == "siso":
+        scripts = [
+            {
+                "name": "Setup Worktree",
+                "command": build_cow_bootstrap(
+                    cow_paths=("node_modules", ".turbo"),
+                    symlink_dirs=(".bedrock",),
+                ),
+                "icon": "configure",
+                "runOnWorktreeCreate": True,
+                "async": False,
+            },
+            {
+                "name": "Dev (Agent Base)",
+                "command": dev_cmd or "pnpm --filter @agent-base/web run dev",
+                "icon": "play",
+                "stopOnSettle": True,
+            },
+            {
+                "name": "Verify (Affected)",
+                "command": wrap_quiet_pass(verify_cmd or "pnpm run affected"),
+                "icon": "test",
+            },
+            {
+                "name": "Capacity Check",
+                "command": "sh -c 'siso-room status || agent-room'",
+                "icon": "debug",
+            },
+        ]
+    elif effective == "node":
+        pkg = _read_package_json(resolved_dir) if resolved_dir is not None else None
+        pkg_scripts = (pkg or {}).get("scripts") if isinstance((pkg or {}).get("scripts"), dict) else {}
+        pm = _detect_pkg_manager(resolved_dir, pkg) if resolved_dir is not None else "npm"
+
+        chosen_dev = dev_cmd
+        if chosen_dev is None:
+            for candidate in ("dev", *PRIVATE.get("dev_scripts", ()), "dev:web", "start", "serve"):
+                if candidate in pkg_scripts:
+                    chosen_dev = _pm_run(pm, candidate)
+                    break
+
+        chosen_verify = verify_cmd
+        if chosen_verify is None:
+            for candidate in ("check:fast", "test:fast", "verify", "check", "test"):
+                if candidate in pkg_scripts:
+                    chosen_verify = _pm_run(pm, candidate)
+                    break
+            if chosen_verify is None:
+                chosen_verify = _pm_run(pm, "test")
+
+        scripts = [
+            {
+                "name": "Setup Worktree",
+                "command": build_cow_bootstrap(
+                    cow_paths=("node_modules",),
+                    symlink_dirs=(".bedrock",),
+                ),
+                "icon": "configure",
+                "runOnWorktreeCreate": True,
+                "async": False,
+            },
+        ]
+        if chosen_dev:
+            dev_entry: dict[str, Any] = {
+                "name": "Dev",
+                "command": chosen_dev,
+                "icon": "play",
+                "stopOnSettle": True,
+            }
+            if preview_url:
+                dev_entry["previewUrl"] = preview_url
+                if auto_open_preview:
+                    dev_entry["autoOpenPreview"] = True
+            scripts.append(dev_entry)
+
+        scripts.append({
+            "name": "Verify (Fast)",
+            "command": wrap_quiet_pass(chosen_verify),
+            "icon": "test",
+        })
+        if "typecheck" in pkg_scripts and chosen_verify != _pm_run(pm, "typecheck"):
+            scripts.append({
+                "name": "Typecheck",
+                "command": wrap_quiet_pass(_pm_run(pm, "typecheck")),
+                "icon": "lint",
+            })
+        if "lint" in pkg_scripts and chosen_verify != _pm_run(pm, "lint"):
+            scripts.append({
+                "name": "Lint",
+                "command": wrap_quiet_pass(_pm_run(pm, "lint")),
+                "icon": "lint",
+            })
+    elif effective == "python":
+        chosen_verify = verify_cmd
+        if chosen_verify is None:
+            if resolved_dir is not None and (resolved_dir / "pyproject.toml").is_file():
+                chosen_verify = "sh -c 'if [ -x .venv/bin/pytest ]; then exec .venv/bin/pytest -q; elif command -v pytest >/dev/null 2>&1; then exec pytest -q; else exec python3 -m unittest discover -q; fi'"
+            else:
+                chosen_verify = "python3 -m unittest discover -q"
+        scripts = [
+            {
+                "name": "Setup Worktree",
+                "command": build_cow_bootstrap(
+                    cow_paths=(".venv", ".siso/cache"),
+                    symlink_files=(".env",),
+                    run_brief=True,
+                ),
+                "icon": "configure",
+                "runOnWorktreeCreate": True,
+                "async": False,
+            },
+            {
+                "name": "Verify (Fast)",
+                "command": wrap_quiet_pass(chosen_verify),
+                "icon": "test",
+            },
+            {
+                "name": "Capacity Check",
+                "command": "sh -c 'siso-room status || agent-room'",
+                "icon": "debug",
+            },
+        ]
+    else:  # shell
+        chosen_verify = verify_cmd or "sh -c 'git status --short && git diff --check'"
+        scripts = [
+            {
+                "name": "Setup Worktree",
+                "command": build_cow_bootstrap(
+                    cow_paths=(".siso/cache",),
+                    symlink_files=(".env",),
+                    run_brief=True,
+                ),
+                "icon": "configure",
+                "runOnWorktreeCreate": True,
+                "async": False,
+            },
+            {
+                "name": "Verify (Fast)",
+                "command": wrap_quiet_pass(chosen_verify),
+                "icon": "test",
+            },
+            {
+                "name": "Capacity Check",
+                "command": "sh -c 'siso-room status || agent-room'",
+                "icon": "debug",
+            },
+        ]
+
+    # Attach previewUrl to the first stopOnSettle script if explicitly supplied on a preset.
+    if preview_url and effective != "node":
+        for sc in scripts:
+            if sc.get("stopOnSettle") is True:
+                sc["previewUrl"] = preview_url
+                if auto_open_preview:
+                    sc["autoOpenPreview"] = True
+                break
+
+    config: dict[str, Any] = {
+        "$schema": T3_SCHEMA_URL,
+        "defaultThreadEnvMode": "worktree",
+        "scripts": scripts,
+    }
+    errors, _ = validate_config(config)
+    if errors:
+        raise RuntimeError(f"internal generator produced invalid t3.json: {errors}")
+    return config
+
+
+def _is_trimmed_non_empty(value: Any, max_len: int | None = None) -> bool:
+    if not isinstance(value, str):
+        return False
+    trimmed = value.strip()
+    if not trimmed:
+        return False
+    if max_len is not None and len(trimmed) > max_len:
+        return False
+    return True
+
+
+def _check_relative_safe_path(field: str, value: str, errors: list[str]) -> None:
+    if value.startswith("/") or value.startswith("\\") or re.match(r"^[A-Za-z]:", value):
+        errors.append(f"{field} must be workspace-relative, got absolute path {value!r}")
+    parts = re.split(r"[/\\]", value)
+    if ".." in parts:
+        errors.append(f"{field} must not traverse outside workspace root (got {value!r})")
+
+
+def validate_config(data: Any) -> tuple[list[str], list[str]]:
+    """Validate a parsed t3.json object strictly against T3 Code's T3ProjectFile schema."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not isinstance(data, dict):
+        return (["root must be a JSON object"], warnings)
+
+    unknown_top = sorted(set(data.keys()) - ALLOWED_TOP_KEYS)
+    if unknown_top:
+        errors.append(f"unknown top-level key(s): {', '.join(unknown_top)}")
+
+    if "$schema" in data:
+        if not isinstance(data["$schema"], str):
+            errors.append("$schema must be a string")
+        elif data["$schema"] != T3_SCHEMA_URL:
+            warnings.append(f"$schema is {data['$schema']!r} (expected {T3_SCHEMA_URL!r})")
+
+    if "iconPath" in data:
+        val = data["iconPath"]
+        if not _is_trimmed_non_empty(val, PATH_MAX_LENGTH):
+            errors.append(f"iconPath must be a non-empty string (<= {PATH_MAX_LENGTH} chars)")
+        else:
+            _check_relative_safe_path("iconPath", val.strip(), errors)
+
+    if "defaultThreadEnvMode" in data:
+        if data["defaultThreadEnvMode"] not in ALLOWED_ENV_MODES:
+            errors.append(
+                f"defaultThreadEnvMode must be one of {sorted(ALLOWED_ENV_MODES)}, got {data['defaultThreadEnvMode']!r}"
+            )
+
+    if "worktreeSubmodules" in data:
+        if data["worktreeSubmodules"] not in ALLOWED_SUBMODULES:
+            errors.append(
+                f"worktreeSubmodules must be one of {sorted(ALLOWED_SUBMODULES)}, got {data['worktreeSubmodules']!r}"
+            )
+
+    if "ignoreRepositories" in data:
+        ign = data["ignoreRepositories"]
+        if not isinstance(ign, list) or not all(isinstance(x, str) for x in ign):
+            errors.append("ignoreRepositories must be an array of strings")
+
+    if "worktreeSparsePatternsPath" in data:
+        val = data["worktreeSparsePatternsPath"]
+        if not _is_trimmed_non_empty(val, PATH_MAX_LENGTH):
+            errors.append(
+                f"worktreeSparsePatternsPath must be a non-empty string (<= {PATH_MAX_LENGTH} chars)"
+            )
+        else:
+            _check_relative_safe_path("worktreeSparsePatternsPath", val.strip(), errors)
+
+    if "worktreeLayout" in data:
+        layout = data["worktreeLayout"]
+        if not isinstance(layout, dict):
+            errors.append("worktreeLayout must be an object")
+        else:
+            unknown_layout = sorted(set(layout.keys()) - ALLOWED_LAYOUT_KEYS)
+            if unknown_layout:
+                errors.append(f"worktreeLayout has unknown key(s): {', '.join(unknown_layout)}")
+            if "create" not in layout or not _is_trimmed_non_empty(layout["create"], COMMAND_MAX_LENGTH):
+                errors.append(
+                    f"worktreeLayout.create is required and must be a non-empty string (<= {COMMAND_MAX_LENGTH} chars)"
+                )
+            if "remove" in layout and not _is_trimmed_non_empty(layout["remove"], COMMAND_MAX_LENGTH):
+                errors.append(
+                    f"worktreeLayout.remove must be a non-empty string (<= {COMMAND_MAX_LENGTH} chars)"
+                )
+
+    if "scripts" in data:
+        scripts = data["scripts"]
+        if not isinstance(scripts, list):
+            errors.append("scripts must be an array")
+        else:
+            if len(scripts) > MAX_SCRIPTS:
+                errors.append(f"scripts has {len(scripts)} entries (max {MAX_SCRIPTS})")
+            setup_count = 0
+            settle_count = 0
+            seen_names: set[str] = set()
+            for idx, sc in enumerate(scripts):
+                prefix = f"scripts[{idx}]"
+                if not isinstance(sc, dict):
+                    errors.append(f"{prefix} must be an object")
+                    continue
+                unknown_sc = sorted(set(sc.keys()) - ALLOWED_SCRIPT_KEYS)
+                if unknown_sc:
+                    errors.append(f"{prefix} has unknown key(s): {', '.join(unknown_sc)}")
+                if "name" not in sc or not _is_trimmed_non_empty(sc["name"]):
+                    errors.append(f"{prefix}.name must be a non-empty string")
+                else:
+                    norm_name = sc["name"].strip()
+                    if norm_name in seen_names:
+                        warnings.append(f"{prefix}.name duplicates script name {norm_name!r}")
+                    seen_names.add(norm_name)
+                if "command" not in sc or not _is_trimmed_non_empty(sc["command"]):
+                    errors.append(f"{prefix}.command must be a non-empty string")
+                else:
+                    for pat, label in SECRET_PATTERNS:
+                        if pat.search(sc["command"]):
+                            errors.append(f"{prefix}.command appears to contain a hardcoded {label}")
+                if "icon" in sc and sc["icon"] not in ALLOWED_ICONS:
+                    errors.append(
+                        f"{prefix}.icon must be one of {sorted(ALLOWED_ICONS)}, got {sc['icon']!r}"
+                    )
+                for bool_key in (
+                    "runOnWorktreeCreate",
+                    "runOnSettle",
+                    "stopOnSettle",
+                    "async",
+                    "autoOpenPreview",
+                ):
+                    if bool_key in sc and type(sc[bool_key]) is not bool:
+                        errors.append(f"{prefix}.{bool_key} must be a boolean")
+                if "previewUrl" in sc and not _is_trimmed_non_empty(sc["previewUrl"]):
+                    errors.append(f"{prefix}.previewUrl must be a non-empty string")
+                if sc.get("runOnWorktreeCreate") is True:
+                    setup_count += 1
+                if sc.get("runOnSettle") is True:
+                    settle_count += 1
+                if "async" in sc and sc.get("runOnWorktreeCreate") is not True:
+                    warnings.append(
+                        f"{prefix}.async is only honored when runOnWorktreeCreate is true"
+                    )
+                if sc.get("autoOpenPreview") is True and "previewUrl" not in sc:
+                    warnings.append(f"{prefix}.autoOpenPreview is true without previewUrl")
+            if setup_count > 1:
+                warnings.append(
+                    f"{setup_count} scripts set runOnWorktreeCreate=true; T3 Code only runs the first"
+                )
+            if settle_count > 1:
+                warnings.append(
+                    f"{settle_count} scripts set runOnSettle=true; T3 Code only runs the first"
+                )
+
+    return errors, warnings
+
+
+def validate_file(path: Path) -> tuple[list[str], list[str]]:
+    target = path / "t3.json" if path.is_dir() else path
+    if not target.is_file():
+        return ([f"file not found: {target}"], [])
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except OSError as exc:
+        return ([f"failed reading {target}: {exc}"], [])
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        return ([f"invalid JSON in {target}: {exc}"], [])
+    return validate_config(parsed)
+
+
+def format_json(config: dict[str, Any]) -> str:
+    return json.dumps(config, indent=2) + "\n"
+
+
+def _git_dirty_lines(repo_dir: Path) -> list[str] | None:
+    """Return `git status --porcelain` lines, or None if not a git checkout."""
+    if not (repo_dir / ".git").exists():
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return None
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".t3-json-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _templates_readme() -> str:
+    rollout = "".join(
+        f"# {n}. {client['readme_title']}\n"
+        f"bin/siso-t3-init --apply ~/Projects/{name} --profile {name}\n"
+        "\n"
+        for n, (name, client) in enumerate(CLIENT_PROFILES.items(), 3)
+    )
+    rows = "".join(
+        f"| `{name}.t3.json` | `{name}` | APFS/btrfs CoW `node_modules` + `.out`, `.bedrock` link, `{client['dev_name']}` `stopOnSettle: true` | `quiet-pass -- npm run verify` |\n"
+        for name, client in CLIENT_PROFILES.items()
+    )
+    return (
+        "# Fleet `t3.json` Templates\n"
+        "\n"
+        "Verified, cross-OS (macOS APFS `cp -cR` + Omarchy Linux btrfs `cp -a --reflink=auto`) `t3.json`\n"
+        "templates for the fleet's repositories, generated and schema-validated by `bin/siso-t3-init`.\n"
+        "\n"
+        "## Schema Ground Truth\n"
+        "\n"
+        "- Schema URL: `https://t3.codes/schema/t3.json` (`packages/contracts/src/t3ProjectFile.ts`)\n"
+        "- Strict excess-property validation (`onExcessProperty: \"error\"`)\n"
+        "- Runtime env injected by T3 Code: `T3CODE_PROJECT_ROOT` and `T3CODE_WORKTREE_PATH`\n"
+        "\n"
+        "## Safe 1-Command Rollout (Never Collides With Dirty Checkouts)\n"
+        "\n"
+        "`bin/siso-t3-init --apply` refuses dirty git working trees by default (exit 2) and refuses to\n"
+        "overwrite an existing `t3.json` without `--force` (exit 3). Do **not** modify `main` checkouts\n"
+        "directly when other agents are active; create a dedicated worktree or branch first:\n"
+        "\n"
+        "```sh\n"
+        "# 1. siso-world-graph (inspected clean read-only; roll out on a branch/worktree)\n"
+        "bin/siso-t3-init --apply ~/Projects/siso-world-graph --profile siso-world-graph\n"
+        "\n"
+        "# 2. siso-ecosystem (Bedrock)\n"
+        "bin/siso-t3-init --apply ~/Projects/siso-ecosystem --profile siso-ecosystem\n"
+        "\n"
+        f"{rollout}"
+        f"# {len(CLIENT_PROFILES) + 3}. siso monorepo\n"
+        "bin/siso-t3-init --apply ~/SISO_Workspace/_data/worktrees/siso/main --profile siso\n"
+        "\n"
+        "# Validate any t3.json file or repository\n"
+        "bin/siso-t3-init validate t3.json agents/templates/t3/*.t3.json\n"
+        "```\n"
+        "\n"
+        "## Templates Included\n"
+        "\n"
+        "| Template | Profile | Worktree Bootstrap | Fast Verify |\n"
+        "| --- | --- | --- | --- |\n"
+        "| `siso-ecosystem.t3.json` | `siso-ecosystem` | APFS/btrfs CoW `node_modules` + `.out`, `.bedrock` link, `siso-orient` | `quiet-pass -- npm run check:fast` |\n"
+        "| `siso-world-graph.t3.json` | `siso-world-graph` | APFS/btrfs CoW `node_modules` + `.out`, `.bedrock` link, `siso-orient` | `quiet-pass -- npm run test:fast` |\n"
+        f"{rows}"
+        "| `siso.t3.json` | `siso` | APFS/btrfs CoW `node_modules` + `.turbo`, `.bedrock` link, `Dev (Agent Base)` `stopOnSettle: true` | `quiet-pass -- pnpm run affected` |\n"
+    )
+
+
+def cmd_render_templates(out_dir: Path, *, check: bool = False) -> int:
+    expected: dict[Path, str] = {}
+    for prof in FLEET_PROFILES:
+        cfg = generate_config(profile=prof)
+        expected[out_dir / f"{prof}.t3.json"] = format_json(cfg)
+    expected[out_dir / "README.md"] = _templates_readme()
+
+    if check:
+        drifted: list[str] = []
+        for path, content in expected.items():
+            if not path.is_file() or path.read_text(encoding="utf-8") != content:
+                drifted.append(str(path))
+        if drifted:
+            print(f"DRIFT in templates: {', '.join(drifted)}", file=sys.stderr)
+            return 1
+        print(f"OK {len(expected)} template files up to date in {out_dir}")
+        return 0
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for path, content in expected.items():
+        _atomic_write(path, content)
+    print(f"Rendered {len(expected)} files to {out_dir}")
+    return 0
+
+
+def cmd_install_workflows(
+    source_dir: Path,
+    workflows_dir: Path,
+    *,
+    copy: bool = False,
+    dry_run: bool = False,
+) -> int:
+    if not source_dir.is_dir():
+        print(f"error: workflow source directory not found: {source_dir}", file=sys.stderr)
+        return 1
+
+    files = sorted(
+        p for p in source_dir.iterdir()
+        if p.is_file() and WORKFLOW_FILENAME_RE.match(p.name)
+    )
+    if not files:
+        print(f"error: no valid workflow files in {source_dir}", file=sys.stderr)
+        return 1
+
+    if not dry_run:
+        workflows_dir.mkdir(parents=True, exist_ok=True)
+
+    for src in files:
+        dst = workflows_dir / src.name
+        mode = "copy" if copy else "symlink"
+        if dry_run:
+            print(f"[dry-run] {mode} {src.resolve()} -> {dst}")
+            continue
+        if dst.is_symlink() or dst.exists():
+            dst.unlink()
+        if copy:
+            shutil.copy2(src.resolve(), dst)
+        else:
+            os.symlink(src.resolve(), dst)
+        print(f"installed ({mode}): {dst} -> {src.resolve()}")
+    return 0
+
+
+def cmd_validate(paths: list[str], *, strict: bool = False, as_json: bool = False) -> int:
+    results: list[dict[str, Any]] = []
+    exit_code = 0
+    for raw in paths:
+        p = Path(raw)
+        errors, warnings = validate_file(p)
+        ok = (not errors) and (not strict or not warnings)
+        if not ok:
+            exit_code = 1
+        results.append({
+            "path": str(p / "t3.json" if p.is_dir() else p),
+            "ok": ok,
+            "errors": errors,
+            "warnings": warnings,
+        })
+    if as_json:
+        print(json.dumps({"ok": exit_code == 0, "results": results}, indent=2))
+    else:
+        for r in results:
+            tag = "OK" if r["ok"] else "FAIL"
+            print(f"{tag} {r['path']}")
+            for err in r["errors"]:
+                print(f"  ERROR: {err}", file=sys.stderr)
+            for warn in r["warnings"]:
+                print(f"  WARN: {warn}", file=sys.stderr)
+    return exit_code
+
+
+def cmd_generate(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve() if args.repo else Path.cwd().resolve()
+    if not repo_dir.is_dir():
+        print(f"error: repo directory does not exist: {repo_dir}", file=sys.stderr)
+        return 1
+
+    config = generate_config(
+        repo_dir,
+        profile=args.profile,
+        dev_cmd=args.dev_cmd,
+        verify_cmd=args.verify_cmd,
+        preview_url=args.preview_url,
+        auto_open_preview=args.auto_open_preview,
+    )
+    rendered = format_json(config)
+    target = repo_dir / "t3.json"
+
+    if args.check:
+        errors, warnings = validate_file(target)
+        if errors:
+            for err in errors:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        if target.read_text(encoding="utf-8") != rendered:
+            print(f"DRIFT: {target} differs from generated profile ({args.profile})", file=sys.stderr)
+            return 1
+        if warnings:
+            for warn in warnings:
+                print(f"WARN: {warn}", file=sys.stderr)
+        if not args.quiet:
+            print(f"OK {target}")
+        return 0
+
+    if args.apply:
+        dirty = _git_dirty_lines(repo_dir)
+        if dirty and not args.allow_dirty:
+            print(
+                f"REFUSED: {repo_dir} has {len(dirty)} dirty git path(s); "
+                "refusing to touch active checkout (pass --allow-dirty to override).",
+                file=sys.stderr,
+            )
+            return 2
+        if target.exists() and not args.force:
+            print(
+                f"REFUSED: {target} already exists (pass --force to overwrite).",
+                file=sys.stderr,
+            )
+            return 3
+        _atomic_write(target, rendered)
+        if not args.quiet:
+            print(f"Wrote {target} (profile={detect_profile(repo_dir) if args.profile == 'auto' else args.profile})")
+        return 0
+
+    sys.stdout.write(rendered)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="siso-t3-init",
+        description="Generate and validate cross-OS t3.json files and install T3 durable workflows.",
+    )
+    sub = parser.add_subparsers(dest="subcommand")
+
+    # generate (explicit)
+    gen = sub.add_parser("generate", help="Generate or apply t3.json for a repository")
+    _add_generate_flags(gen)
+
+    # validate
+    val = sub.add_parser("validate", help="Strictly validate one or more t3.json files")
+    val.add_argument("paths", nargs="+", help="Path(s) to t3.json files or repo directories")
+    val.add_argument("--strict", action="store_true", help="Treat warnings as errors")
+    val.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    # render-templates
+    rt = sub.add_parser("render-templates", help="Render verified fleet t3.json templates")
+    rt.add_argument(
+        "--out-dir",
+        default=str(Path(__file__).resolve().parent.parent / "agents" / "templates" / "t3"),
+        help="Output directory for fleet templates",
+    )
+    rt.add_argument("--check", action="store_true", help="Verify templates match generator output")
+
+    # install-workflows
+    iw = sub.add_parser("install-workflows", help="Install repo .t3/workflows/*.ts into T3 workflows dir")
+    iw.add_argument(
+        "--source-dir",
+        default=str(Path(__file__).resolve().parent.parent / ".t3" / "workflows"),
+        help="Source directory containing *.ts workflow definitions",
+    )
+    default_wf = os.environ.get("T3CODE_WORKFLOWS") or str(
+        Path(os.environ.get("T3CODE_HOME") or (Path.home() / ".t3")) / "workflows"
+    )
+    iw.add_argument("--workflows-dir", default=default_wf, help="Destination T3 workflows directory")
+    iw.add_argument("--copy", action="store_true", help="Copy files instead of symlinking")
+    iw.add_argument("--dry-run", action="store_true", help="Print actions without touching disk")
+
+    return parser
+
+
+def _add_generate_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("repo", nargs="?", help="Repository directory (default: current directory)")
+    p.add_argument("--profile", choices=ALL_PROFILES, default="auto", help="Repo profile preset")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--stdout", action="store_true", help="Print generated t3.json to stdout (default)")
+    mode.add_argument("--apply", action="store_true", help="Write t3.json into target repo")
+    mode.add_argument("--check", action="store_true", help="Check target t3.json is valid and up to date")
+    p.add_argument("--force", action="store_true", help="Overwrite existing t3.json with --apply")
+    p.add_argument("--allow-dirty", action="store_true", help="Allow --apply on a dirty git checkout")
+    p.add_argument("--dev-cmd", help="Override Dev script command (stopOnSettle: true)")
+    p.add_argument("--verify-cmd", help="Override fast Verify command (wrapped in quiet-pass)")
+    p.add_argument("--preview-url", help="Optional desktop previewUrl for Dev script")
+    p.add_argument("--auto-open-preview", action="store_true", help="Set autoOpenPreview: true with --preview-url")
+    p.add_argument("--quiet", action="store_true", help="Suppress non-error status output")
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    subcommands = {"generate", "validate", "render-templates", "install-workflows", "-h", "--help"}
+    if not raw_argv or raw_argv[0] not in subcommands:
+        raw_argv = ["generate", *raw_argv]
+
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+
+    if args.subcommand == "validate":
+        return cmd_validate(args.paths, strict=args.strict, as_json=args.json)
+    if args.subcommand == "render-templates":
+        return cmd_render_templates(Path(args.out_dir), check=args.check)
+    if args.subcommand == "install-workflows":
+        return cmd_install_workflows(
+            Path(args.source_dir),
+            Path(args.workflows_dir),
+            copy=args.copy,
+            dry_run=args.dry_run,
+        )
+    return cmd_generate(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

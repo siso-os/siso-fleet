@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Thin wrapper: the engine is siso-clients.mjs (zero dependencies, Node >= 22). Verbs: check status release orphans.
+exec node "$(dirname "$(readlink -f "$0")")/siso-clients.mjs" "$@"

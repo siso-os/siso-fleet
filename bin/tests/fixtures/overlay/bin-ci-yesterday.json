@@ -1,0 +1,7 @@
+{
+  "repos": [
+    "example-org/app",
+    "example-org/app-v3"
+  ],
+  "box_repo": "example-org/app-v3"
+}

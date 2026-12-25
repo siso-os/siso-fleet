@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""git-tidy: join the small packs that fetches leave in our Git stores.
+
+Every fetch adds a pack, and our fetches run with Git's own tidying off: it was killed halfway through big stores and
+left gigabytes behind. Nothing took over. On 22 Dec 2026 the laptop's siso store had 1,807 packs and needed 7 seconds to
+look up 5,000 unknown ids. Tidied, it had 2 packs and needed 0.04 seconds.
+
+  git-tidy            tidy every store that needs it, at most once a day (trunk-keep runs this)
+  git-tidy --force    do it now
+  git-tidy STORE...   only these .git folders, now
+
+No object is dropped, reachable or not. Files left by a fetch or repack that died over two days ago are removed, and so
+is a dead maintenance.lock, which stops Git's own tidying for good (three stores had one from 6 Dec).
+"""
+
+import datetime, fcntl, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_overlay  # noqa: E402
+
+HOME = Path.home()
+STAMP = HOME / '.local/state/git-tidy/last-run'
+STORES = (
+    'Projects/*/.git',
+    'SISO_Workspace/.git',
+    'SISO_Workspace/_data/worktrees/*/*/.git',
+    *fleet_overlay.load('git-tidy').get('stores', ()),
+)
+MANY = 50  # packs
+DEAD_AFTER = 2 * 86400  # seconds
+SAFE_WITH_PARTIAL_CLONES = (2, 54)  # before 2.53 --geometric broke them, before 2.54 it could fetch what they left out
+
+
+def git(store, *args):
+    limits = ('-c', 'gc.auto=0', '-c', 'pack.threads=2', '-c', 'pack.windowMemory=200m')
+    done = subprocess.run(['git', f'--git-dir={store}', *limits, *args], capture_output=True, text=True)
+    return done.returncode, (done.stdout or done.stderr).strip()
+
+
+def packs(store):
+    return list((store / 'objects/pack').glob('*.pack'))
+
+
+def tidy(store, version):
+    for dead in [*(store / 'objects/pack').glob('tmp_*'), *(store / 'objects').glob('maintenance.lock')]:
+        if time.time() - dead.stat().st_mtime > DEAD_AFTER:
+            dead.unlink()
+    before = packs(store)
+    if len(before) <= MANY:
+        return None
+    if version < SAFE_WITH_PARTIAL_CLONES and any(p.with_suffix('.promisor').exists() for p in before):
+        return f'skipped: {len(before)} packs, but Git {version[0]}.{version[1]} cannot tidy a partial clone safely'
+    size, free = sum(p.stat().st_size for p in before), shutil.disk_usage(store).free
+    if free < size + 2 * 1024**3:
+        return f'skipped: {len(before)} packs, but joining them needs {size / 1024**3 + 2:.1f} GB free'
+    # -l: leave out what this store borrows from another one (objects/info/alternates)
+    code, said = git(store, 'repack', '--quiet', '--geometric=2', '-d', '-l', '--write-midx')
+    if code:
+        return f'FAILED: {said[-300:]}'
+    return f'{len(before)} packs to {len(packs(store))}'
+
+
+def main(args):
+    STAMP.parent.mkdir(parents=True, exist_ok=True)
+    with open(STAMP, 'a+') as stamp:
+        try:
+            fcntl.flock(stamp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0  # another run is at it
+        stamp.seek(0)
+        today = datetime.date.today().isoformat()
+        if not args and stamp.read().strip() == today:
+            return 0
+        os.nice(15)
+        version = tuple(map(int, re.search(r'(\d+)\.(\d+)', git('.', 'version')[1]).groups()))
+        named = [Path(a) for a in args if a != '--force']
+        found = named or sorted({p.resolve() for pattern in STORES for p in HOME.glob(pattern) if p.is_dir()})
+        failed = False
+        for store in found:
+            if result := tidy(store, version):
+                failed |= result.startswith('FAILED')
+                print(f'git-tidy: {store}: {result}', flush=True)
+        if not named:
+            stamp.truncate(0)
+            stamp.write(today)
+        return int(failed)
+
+
+if __name__ == '__main__':
+    if {'-h', '--help'} & set(sys.argv[1:]):
+        print(__doc__.strip())
+    else:
+        sys.exit(main(sys.argv[1:]))

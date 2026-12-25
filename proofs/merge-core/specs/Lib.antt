@@ -1,0 +1,37 @@
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Prim.Native.Nat use zero, suc
+from native.List use get_or
+from RattleGenerated.Prelude use List, [], length, ℕ, Bool, true, false, cond, eqb, ◌<◌, ◌≡◌, ◌≢◌, ◌∷◌
+
+abbrev pub both : Bool → Bool → Bool
+both a b = cond a b false
+
+-- 1 passed. 2 was skipped, which is enough only for a check that nobody asked for by name.
+abbrev pub counts : ℕ → Bool → Bool
+counts mark named = cond (eqb mark 1) true (cond (eqb mark 2) (cond named false true) false)
+
+abbrev pub or_failed : ℕ → Bool → Bool
+or_failed mark rest = cond (eqb mark 3) true rest
+
+abbrev pub any_failed : List ℕ → Bool
+any_failed [] = false
+any_failed (m ∷ l) = or_failed m (any_failed l)
+
+abbrev pub or_met : ℕ → ℕ → ℕ → Bool → Bool → Bool
+or_met need answers mark named rest = cond (both (eqb answers need) (counts mark named)) true rest
+
+-- One of the checks that answer this requirement passed.
+abbrev pub met : List ℕ → List ℕ → ℕ → Bool → Bool
+met [] marks need named = false
+met (a ∷ ans) [] need named = false
+met (a ∷ ans) (m ∷ ms) need named = or_met need a m named (met ans ms need named)
+
+abbrev pub all_met : List ℕ → List ℕ → ℕ → Bool → Bool
+all_met ans ms zero named = true
+all_met ans ms (suc g) named = both (met ans ms g named) (all_met ans ms g named)
+
+abbrev pub none_failed : List ℕ → Type 0
+none_failed all = (k : ℕ) → k < length all → get_or all k 0 ≢ 3
+
+abbrev pub each_met : List ℕ → List ℕ → ℕ → Bool → Type 0
+each_met ans ms many named = (g : ℕ) → g < many → met ans ms g named ≡ true

@@ -1,0 +1,234 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.claims.crate.needs use under-returns-clause-all_of_it-goal, under-loop-i-preserved-goal, meet-loop-k-init-goal, meet-loop-k-preserved-goal, meet-loop-j-init-goal, meet-loop-j-preserved-goal, clash-returns-clause-no_clash_shares_nothing-goal
+from Rattle.claims.specs use fits, meets, cell, edge, covers, apart, below
+from native.List use get_or, get_elem?, get_elem?-eq-get_or, length-set, set, get_or-set_same, get_or-set-ne, drop
+from RattleGenerated.Prelude use List, Some, [], length, ℕ, Bool, inl, inr, refl, true, false, eqb, ◌≢◌, ◌<◌, ◌≤◌, ◌+◌, ◌≡◌, ◌⊎◌, ◌∷◌, ◌++◌
+from Prim.Native.Nat use zero, suc
+from native.Decide use dec_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub same_or : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+same_or a b = elim (dec_lt a b) [
+    | yes less ↦ inr (λ e. omega (less, e))
+    | no h ↦ elim (dec_lt b a) [
+        | yes more ↦ inr (λ e. omega (more, e))
+        | no k ↦ inl (omega (h, k))
+      ]
+  ]
+
+-- What a reading of place i gave is what stands there.
+pub reads : (l : List ℕ) (i v : ℕ) → i < length l → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+reads l i v inside is = grind (get_elem?-eq-get_or l 0 inside)
+
+pub says : (l : List Bool) (i : ℕ) (v : Bool) → i < length l → get_elem? l i ≡ Some v → get_or l i false ≡ v
+says l i v inside is = grind (get_elem?-eq-get_or l false inside)
+
+pub opened : (l : List ℕ) (i : ℕ) → i < length l → drop i l ≡ get_or l i 0 ∷ drop (suc i) l
+opened [] i inside = grind (inside)
+opened (x ∷ l) zero inside = refl
+opened (x ∷ l) (suc i) inside = opened l i (omega inside)
+
+pub used_up : (l : List ℕ) → drop (length l) l ≡ []
+used_up [] = refl
+used_up (x ∷ l) = used_up l
+
+-- The table is filled from the end: place j is right now, and those after it stay right.
+pub filled : (row : List Bool) (j m : ℕ) (v : Bool) (F : ℕ → Bool) → j < length row → v ≡ F j
+  → ((n : ℕ) → suc j ≤ n → n ≤ m → get_or row n false ≡ F n) → (n : ℕ) → j ≤ n → n ≤ m → get_or (set row j v) n false ≡ F n
+filled row j m v F inside now after n low high = elim (same_or j n) [
+    | inl e ↦ subst (λ x. get_or (set row j v) x false ≡ F x) e (get_or-set_same row j v false inside ∙ now)
+    | inr ne ↦ get_or-set-ne row j n v false ne ∙ after n (omega (low, ne)) high
+  ]
+
+pub edge_right : (q : List ℕ) (k : ℕ) → k < length q → meets [] (drop k q) ≡ edge (get_or q k 0) (meets [] (drop (suc k) q))
+edge_right q k inside = rw (opened q k inside) refl
+
+pub edge_down : (p : List ℕ) (i : ℕ) → i < length p → meets (drop i p) [] ≡ edge (get_or p i 0) (meets (drop (suc i) p) [])
+edge_down p i inside = rw (opened p i inside) refl
+
+pub cell_here : (p q : List ℕ) (i j : ℕ) → i < length p → j < length q
+  → meets (drop i p) (drop j q) ≡ cell (get_or p i 0) (get_or q j 0) (meets (drop (suc i) p) (drop j q)) (meets (drop i p) (drop (suc j) q)) (meets (drop (suc i) p) (drop (suc j) q))
+cell_here p q i j here there = rw (opened p i here, opened q j there) refl
+
+pub nothing_more : (l : List ℕ) → l ++ [] ≡ l
+nothing_more [] = refl
+nothing_more (x ∷ l) = ap (λ t. x ∷ t) (nothing_more l)
+
+pub joined : (l : List ℕ) (x : ℕ) (r : List ℕ) → (l ++ (x ∷ [])) ++ r ≡ l ++ (x ∷ r)
+joined [] x r = refl
+joined (y ∷ l) x r = ap (λ t. y ∷ t) (joined l x r)
+
+pub under-loop-i-preserved {𝓁} : under-loop-i-preserved-goal {𝓁}
+under-loop-i-preserved known =
+  let p : List ℕ = known.args.p.now in
+  let i : ℕ = known.loop-i.i in
+  let inv = known.loop-i.invariant in
+  let here : i < length p = omega (known.loop-i-test.is, known.len.ensures.value) in
+  let value : get_or p i 0 ≡ known.element-p.value = reads p i _ here known.element-p.is in
+  let next : known.i.result ≡ suc i = omega (known.i.is) in
+  let grown : known.borrow-push.new ≡ known.loop-i.out ++ (known.element-p.value ∷ []) = known.push.ensures.value in
+  ( omega (next, here)
+  , rw (next, grown) (joined known.loop-i.out _ (drop (suc i) p)
+      ∙ rw (sym value) (ap (λ t. known.loop-i.out ++ t) (sym (opened p i here))) ∙ inv.1) )
+
+pub ends : (l p : List ℕ) (i : ℕ) → i ≡ length p → l ++ drop i p ≡ p → l ≡ p
+ends l p i e is = sym (nothing_more l) ∙ sym (ap (λ t. l ++ t) (ap (λ n. drop n p) e ∙ used_up p)) ∙ is
+
+pub under-returns-clause-all_of_it {𝓁} : under-returns-clause-all_of_it-goal {𝓁}
+under-returns-clause-all_of_it known =
+  let p : List ℕ = known.args.p.now in
+  let inv = known.loop-i.invariant in
+  let done : known.loop-i.i ≡ length p = omega (known.loop-i-test.is, known.len.ensures.value, inv.0) in
+  let copy : known.loop-i.out ≡ p = ends known.loop-i.out p known.loop-i.i done inv.1 in
+  let one : known.borrow-push-2.new ≡ p ++ (47 ∷ []) = rw known.push-2.ensures.value (rw copy refl) in
+  rw known.push-3.ensures.value (rw one (joined p 47 (42 ∷ [])))
+
+-- A text that fits both patterns makes them meet.
+pub shared : (p q s : List ℕ) → fits p s ≡ true → fits q s ≡ true → meets p q ≡ true
+shared [] [] s a b = refl
+shared [] (d ∷ q) [] a b = let ih : fits q [] ≡ true → meets [] q ≡ true = shared [] q [] refl in grind (b, ih)
+shared [] (d ∷ q) (x ∷ s) a b = grind (a)
+shared (c ∷ p) [] [] a b = let ih : fits p [] ≡ true → meets p [] ≡ true = λ f. shared p [] [] f refl in grind (a, ih)
+shared (c ∷ p) [] (x ∷ s) a b = grind (b)
+shared (c ∷ p) (d ∷ q) [] a b = let ih : fits p [] ≡ true → meets p (d ∷ q) ≡ true = λ f. shared p (d ∷ q) [] f b in grind (a, b, ih)
+shared (c ∷ p) (d ∷ q) (x ∷ s) a b =
+  let one : fits p (x ∷ s) ≡ true → meets p (d ∷ q) ≡ true = λ f. shared p (d ∷ q) (x ∷ s) f b in
+  let two : fits q (x ∷ s) ≡ true → meets (c ∷ p) q ≡ true = λ g. shared (c ∷ p) q (x ∷ s) a g in
+  let both : fits (c ∷ p) s ≡ true → fits (d ∷ q) s ≡ true → meets (c ∷ p) (d ∷ q) ≡ true = shared (c ∷ p) (d ∷ q) s in
+  let left : fits p s ≡ true → fits (d ∷ q) s ≡ true → meets p (d ∷ q) ≡ true = shared p (d ∷ q) s in
+  let right : fits (c ∷ p) s ≡ true → fits q s ≡ true → meets (c ∷ p) q ≡ true = shared (c ∷ p) q s in
+  let each : fits p s ≡ true → fits q s ≡ true → meets p q ≡ true = shared p q s in
+  grind (a, b, one, two, both, left, right, each)
+
+-- When none of the four meet, no path is covered twice.
+pub none_shared : (a b : List ℕ) → meets a b ≡ false → meets (below a) b ≡ false → meets a (below b) ≡ false → meets (below a) (below b) ≡ false → apart a b
+none_shared a b n1 n2 n3 n4 path (inl x) (inl y) = sym (shared a b path x y) ∙ n1
+none_shared a b n1 n2 n3 n4 path (inl x) (inr y) = sym (shared a (below b) path x y) ∙ n3
+none_shared a b n1 n2 n3 n4 path (inr x) (inl y) = sym (shared (below a) b path x y) ∙ n2
+none_shared a b n1 n2 n3 n4 path (inr x) (inr y) = sym (shared (below a) (below b) path x y) ∙ n4
+
+pub clash-returns-clause-no_clash_shares_nothing {𝓁} : clash-returns-clause-no_clash_shares_nothing-goal {𝓁}
+clash-returns-clause-no_clash_shares_nothing known = λ no.
+  let a : List ℕ = known.args.a.now in
+  let b : List ℕ = known.args.b.now in
+  let ua : known.deref-ua.result.now ≡ below a = grind (known.deref-ua.ensures.value, known.under-below_a.ensures.all_of_it) in
+  let ub : known.deref-ub.result.now ≡ below b = grind (known.deref-ub.ensures.value, known.under-below_b.ensures.all_of_it) in
+  let all = known.any.ensures.none no in
+  none_shared a b
+    (sym known.meet-one.ensures.exact ∙ all.0)
+    (subst (λ l. meets l b ≡ false) ua (sym known.meet-two.ensures.exact ∙ all.1))
+    (subst (λ l. meets a l ≡ false) ub (sym known.meet-three.ensures.exact ∙ all.2))
+    (subst (λ l. meets (below a) l ≡ false) ub (subst (λ l. meets l known.deref-ub.result.now ≡ false) ua (sym known.meet-four.ensures.exact ∙ all.3)))
+
+pub meet-loop-k-init {𝓁} : meet-loop-k-init-goal {𝓁}
+meet-loop-k-init known =
+  let q : List ℕ = known.args.q.now in
+  let first : List Bool = known.vec!from_zero-row.result in
+  let size : known.len-k.result ≡ length q = known.len-k.ensures.value in
+  let wide : length first ≡ length q + 1 = omega (known.vec!from_zero-row.ensures.len, known.vec!len.ensures.value) in
+  let old : known.deref_mut.result.old ≡ first = grind (known.deref_mut.ensures.before) in
+  let row_now : known.borrow-deref_mut.new ≡ set first (length q) true = grind (known.deref_mut.ensures.after, known.end-value, old, size) in
+  let last : true ≡ meets [] (drop (length q) q) = rw (used_up q) refl in
+  ( omega size
+  , rw row_now (length-set first (length q) true ∙ wide)
+  , λ n low high. rw row_now
+      (filled first (length q) (length q) true (λ x. meets [] (drop x q)) (omega wide) last (λ x a b. grind (a, b)) n (omega (size, low)) high) )
+
+pub meet-loop-k-preserved {𝓁} : meet-loop-k-preserved-goal {𝓁}
+meet-loop-k-preserved known =
+  let q : List ℕ = known.args.q.now in
+  let row : List Bool = known.loop-k.row in
+  let k : ℕ = known.k.result in
+  let v : Bool = known.edge-now.result in
+  let inv = known.loop-k.invariant in
+  let from : known.loop-k.k ≡ suc k = omega (known.k.is, known.loop-k-test.is) in
+  let here : k < length q = omega (from, inv.0) in
+  let up : k + 1 ≡ suc k = omega in
+  let read : known.deref-rest.result.now ≡ row = grind (known.deref-rest.ensures.value) in
+  let vq : get_or q k 0 ≡ known.element-q.value = reads q _ _ here known.element-q.is in
+  let rest : get_or row (suc k) false ≡ known.element-value-2.value = says row (suc k) _ (omega (here, inv.1))
+      (subst (λ n. get_elem? row n ≡ Some known.element-value-2.value) up (rw (sym read) known.element-value-2.is)) in
+  let known_rest : get_or row (suc k) false ≡ meets [] (drop (suc k) q) = inv.2 (suc k) (omega from) (omega here) in
+  let right : v ≡ meets [] (drop k q)
+      = known.edge-now.ensures.exact ∙ rw (sym vq, sym rest, known_rest) (sym (edge_right q k here)) in
+  let old : known.deref_mut-2.result.old ≡ row = grind (known.deref_mut-2.ensures.before) in
+  let row_now : known.borrow-deref_mut-2.new ≡ set row k v = grind (known.deref_mut-2.ensures.after, known.end-value-2, old) in
+  ( omega here
+  , rw row_now (length-set row k v ∙ inv.1)
+  , λ n low high. rw row_now
+      (filled row k (length q) v (λ x. meets [] (drop x q)) (omega (here, inv.1)) right (λ x a b. inv.2 x (omega (a, from)) b) n low high) )
+
+pub meet-loop-j-init {𝓁} : meet-loop-j-init-goal {𝓁}
+meet-loop-j-init known =
+  let p : List ℕ = known.args.p.now in
+  let q : List ℕ = known.args.q.now in
+  let m : ℕ = length q in
+  let row : List Bool = known.loop-i.row in
+  let first : List Bool = known.vec!from_zero-next.result in
+  let i : ℕ = known.i.result in
+  let v : Bool = known.edge-last.result in
+  let inv = known.loop-i.invariant in
+  let from : known.loop-i.i ≡ suc i = omega (known.i.is, known.loop-i-test.is) in
+  let here : i < length p = omega (from, inv.0) in
+  let size : known.len-j.result ≡ m = known.len-j.ensures.value in
+  let wide : length first ≡ m + 1 = omega (known.vec!from_zero-next.ensures.len, known.vec!len-2.ensures.value) in
+  let read : known.deref-under.result.now ≡ row = grind (known.deref-under.ensures.value) in
+  let vp : get_or p i 0 ≡ known.element-p.value = reads p _ _ here known.element-p.is in
+  let under : get_or row m false ≡ known.element-value-2.value = says row m _ (omega (inv.1))
+      (subst (λ n. get_elem? row n ≡ Some known.element-value-2.value) size (rw (sym read) known.element-value-2.is)) in
+  let below_it : get_or row m false ≡ meets (drop (suc i) p) (drop m q)
+      = subst (λ t. get_or row m false ≡ meets (drop t p) (drop m q)) from (inv.2 m (omega)) in
+  let below_end : get_or row m false ≡ meets (drop (suc i) p) [] = subst (λ l. get_or row m false ≡ meets (drop (suc i) p) l) (used_up q) below_it in
+  let right : v ≡ meets (drop i p) (drop m q)
+      = rw (used_up q) (known.edge-last.ensures.exact ∙ rw (sym vp, sym under, below_end) (sym (edge_down p i here))) in
+  let old : known.deref_mut-3.result.old ≡ first = grind (known.deref_mut-3.ensures.before) in
+  let next_now : known.borrow-deref_mut-3.new ≡ set first m v = grind (known.deref_mut-3.ensures.after, known.end-value-2, old, size) in
+  ( omega size
+  , rw next_now (length-set first m v ∙ wide)
+  , λ n low high. rw next_now
+      (filled first m m v (λ x. meets (drop i p) (drop x q)) (omega wide) right (λ x a b. grind (a, b)) n (omega (size, low)) high) )
+
+pub meet-loop-j-preserved {𝓁} : meet-loop-j-preserved-goal {𝓁}
+meet-loop-j-preserved known =
+  let p : List ℕ = known.args.p.now in
+  let q : List ℕ = known.args.q.now in
+  let m : ℕ = length q in
+  let row : List Bool = known.loop-i.row in
+  let next : List Bool = known.loop-j.next in
+  let i : ℕ = known.i.result in
+  let j : ℕ = known.j.result in
+  let v : Bool = known.cell-here.result in
+  let outer = known.loop-i.invariant in
+  let inv = known.loop-j.invariant in
+  let from_i : known.loop-i.i ≡ suc i = omega (known.i.is, known.loop-i-test.is) in
+  let from : known.loop-j.j ≡ suc j = omega (known.j.is, known.loop-j-test.is) in
+  let here : i < length p = omega (from_i, outer.0) in
+  let there : j < m = omega (from, inv.0) in
+  let up : j + 1 ≡ suc j = omega in
+  let read_down : known.deref-down.result.now ≡ row = grind (known.deref-down.ensures.value) in
+  let read_across : known.deref-across.result.now ≡ row = grind (known.deref-across.ensures.value) in
+  let read_right : known.deref-right.result.now ≡ next = grind (known.deref-right.ensures.value) in
+  let vp : get_or p i 0 ≡ known.element-p.value = reads p _ _ here known.element-p.is in
+  let vq : get_or q j 0 ≡ known.element-q.value = reads q _ _ there known.element-q.is in
+  let down : get_or row j false ≡ known.element-value-4.value = says row j _ (omega (there, outer.1)) (rw (sym read_down) known.element-value-4.is) in
+  let across : get_or row (suc j) false ≡ known.element-value-5.value = says row (suc j) _ (omega (there, outer.1))
+      (subst (λ n. get_elem? row n ≡ Some known.element-value-5.value) up (rw (sym read_across) known.element-value-5.is)) in
+  let right : get_or next (suc j) false ≡ known.element-value-6.value = says next (suc j) _ (omega (there, inv.1))
+      (subst (λ n. get_elem? next n ≡ Some known.element-value-6.value) up (rw (sym read_right) known.element-value-6.is)) in
+  let is_down : get_or row j false ≡ meets (drop (suc i) p) (drop j q)
+      = subst (λ t. get_or row j false ≡ meets (drop t p) (drop j q)) from_i (outer.2 j (omega there)) in
+  let is_across : get_or row (suc j) false ≡ meets (drop (suc i) p) (drop (suc j) q)
+      = subst (λ t. get_or row (suc j) false ≡ meets (drop t p) (drop (suc j) q)) from_i (outer.2 (suc j) (omega there)) in
+  let is_right : get_or next (suc j) false ≡ meets (drop i p) (drop (suc j) q) = inv.2 (suc j) (omega from) (omega there) in
+  let cell_now : v ≡ meets (drop i p) (drop j q)
+      = known.cell-here.ensures.exact
+        ∙ rw (sym vp, sym vq, sym down, sym across, sym right, is_down, is_across, is_right) (sym (cell_here p q i j here there)) in
+  let old : known.deref_mut-4.result.old ≡ next = grind (known.deref_mut-4.ensures.before) in
+  let next_now : known.borrow-deref_mut-4.new ≡ set next j v = grind (known.deref_mut-4.ensures.after, known.end-value-3, old) in
+  ( omega there
+  , rw next_now (length-set next j v ∙ inv.1)
+  , λ n low high. rw next_now
+      (filled next j m v (λ x. meets (drop i p) (drop x q)) (omega (there, inv.1)) cell_now (λ x a b. inv.2 x (omega (a, from)) b) n low high) )

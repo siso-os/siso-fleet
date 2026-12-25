@@ -1,0 +1,17 @@
+#!/usr/bin/env -S python3 -S
+"""siso-agents-dedupe: SHA-256 deduplicator for multi-worktree AGENTS.md context injection.
+
+Collapses duplicate AGENTS.md files into one canonical copy per content hash in
+deterministic SHA-256 sorted order so KV-cache prefixes survive worktree churn.
+Package: tools/context_diet/agents_dedupe.py.
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools"))
+
+from context_diet.agents_dedupe import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

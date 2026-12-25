@@ -1,0 +1,16 @@
+{
+  "houses": {
+    "ACME": {
+      "repo": "example-org/app",
+      "ci": "ci.yml"
+    },
+    "SISO": {
+      "repo": "sisodias/siso",
+      "ci": "checks.yml"
+    },
+    "ACME v3": {
+      "repo": "example-org/app-v3",
+      "ci": "fast.yml"
+    }
+  }
+}

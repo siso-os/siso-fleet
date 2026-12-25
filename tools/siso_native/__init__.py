@@ -1,0 +1,43 @@
+"""siso_native: Reusable Tier-1 (C11) & Tier-2 (Rust) native compilation, caching & execution SDK."""
+
+from .siso_native import (
+    DEFAULT_FAIL_TTL_S,
+    DEFAULT_TIMEOUT_S,
+    bin_dir,
+    cache_dir,
+    compiler_abi,
+    compute_cache_key,
+    discover_compiler,
+    doctor,
+    ensure_native,
+    gc_cache,
+    is_disabled,
+    platform_arch,
+    platform_os,
+    prewarm_manifest,
+    resolve_bin,
+    run_native_bytes,
+    run_native_json,
+    scaffold_tool,
+)
+
+__all__ = [
+    "DEFAULT_FAIL_TTL_S",
+    "DEFAULT_TIMEOUT_S",
+    "bin_dir",
+    "cache_dir",
+    "compiler_abi",
+    "compute_cache_key",
+    "discover_compiler",
+    "doctor",
+    "ensure_native",
+    "gc_cache",
+    "is_disabled",
+    "platform_arch",
+    "platform_os",
+    "prewarm_manifest",
+    "resolve_bin",
+    "run_native_bytes",
+    "run_native_json",
+    "scaffold_tool",
+]

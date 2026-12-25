@@ -1,0 +1,51 @@
+/// JSON lines of cache entries in, `key<TAB>etag` lines out, byte for byte what `index_lines` in ../keys.py makes.
+namespace ghkey
+
+/// What an answer was asked with, and the ETag GitHub gave it.
+@derive(std.Json)
+pub struct Head { pub method: str, pub path: str, pub query: str, pub scope: str, pub variant: str, pub etag: str }
+
+struct Part { name: str, text: str, place: u64 }
+
+/// Parameters in name order. Repeats of one name keep their order, because there the order means something.
+pub fn canonical_query(query: str) -> str {
+    let parts: Vec<Part> = []
+    for text in query.split("&") {
+        if !text.is_empty() {
+            let name = try { text.split_once("=")?.before } catch { std.NotFound { .. } => text.clone() }
+            parts.push(Part { name, text: text.clone(), place: parts.len() })
+        }
+    }
+    parts.sort_by { a, b =>
+        match a.name.cmp(b.name) {
+            .Equal => a.place.cmp(b.place),
+            o => o,
+        }
+    }
+    let out = ""
+    for part in parts {
+        if !out.is_empty() { out.push("&") }
+        out.push(part.text)
+    }
+    out
+}
+
+/// Each part carries its length, so no two different requests can spell the same text.
+pub fn cache_key(h: Head) -> str {
+    let sum = std.crypto.Sha256.new()
+    for part in [h.method.upper(), h.path.clone(), canonical_query(h.query), h.scope.clone(), h.variant.clone()] {
+        sum.update("${part.len()}:$part\n")
+    }
+    std.text.to_hex(sum.finish().to_vec())
+}
+
+pub fn index_lines(text: str) -> str fails { std.json.Bad } {
+    let out = ""
+    for line in text.split("\n") {
+        if !line.is_empty() {
+            let head = std.json.decode<Head>(line)?
+            out.push("${cache_key(head)}\t${head.etag}\n")
+        }
+    }
+    out
+}

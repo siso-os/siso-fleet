@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Create a git worktree with APFS clonefile(2) / Linux reflink CoW dependencies.
+
+Benchmarked on macOS APFS (worker, 214.5 MiB / 7,987-file npm node_modules):
+  - clonefile(2): 0.88s, ~2.8 MiB physical delta (98.9% space saved vs cp -R)
+  - cp -cR:       4.04s, ~38 MiB physical delta
+  - cp -R:        8.19s, ~266 MiB physical delta
+On 787 MiB pnpm node_modules: clonefile(2) 8.54s vs cp -cR 37.08s (4.3x faster).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import errno
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CLONE_NOFOLLOW = 0x0001
+DEFAULT_COW_PATHS = ("node_modules", ".turbo", ".out", ".next")
+DEFAULT_SYMLINK_PATHS = (".env", ".env.local", ".bedrock")
+LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "yarn.lock")
+
+
+def _load_clonefile():
+    if platform.system() != "Darwin":
+        return None
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        fn = libc.clonefile
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        return fn
+    except OSError:
+        return None
+
+
+_CLONEFILE_FN = _load_clonefile()
+
+
+def cow_clone_path(src: Path, dst: Path) -> tuple[str, float]:
+    """Clone src to dst using the fastest safe CoW primitive available.
+
+    Returns (method, elapsed_seconds).
+    """
+    t0 = time.perf_counter()
+    if dst.exists() or dst.is_symlink():
+        return ("skipped-exists", time.perf_counter() - t0)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    system = platform.system()
+
+    if system == "Darwin":
+        try:
+            same_dev = os.lstat(src).st_dev == os.stat(dst.parent).st_dev
+        except OSError:
+            same_dev = False
+
+        if same_dev and _CLONEFILE_FN is not None:
+            ctypes.set_errno(0)
+            rc = _CLONEFILE_FN(os.fsencode(src), os.fsencode(dst), CLONE_NOFOLLOW)
+            if rc == 0:
+                return ("clonefile(2)", time.perf_counter() - t0)
+            err = ctypes.get_errno()
+            if err not in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+                # Fall through to cp -cR / cp -R for edge cases (e.g. mixed attrs)
+                pass
+
+        if same_dev:
+            res = subprocess.run(["cp", "-cR", str(src), str(dst)], capture_output=True)
+            if res.returncode == 0:
+                return ("cp -cR", time.perf_counter() - t0)
+            if dst.exists() or dst.is_symlink():
+                _rm_any(dst)
+
+        subprocess.run(["cp", "-R", str(src), str(dst)], check=True)
+        return ("cp -R", time.perf_counter() - t0)
+
+    if system == "Linux":
+        res = subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(dst)], capture_output=True)
+        if res.returncode == 0:
+            return ("cp --reflink=auto", time.perf_counter() - t0)
+        if dst.exists() or dst.is_symlink():
+            _rm_any(dst)
+
+    subprocess.run(["cp", "-R", str(src), str(dst)], check=True)
+    return ("cp -R", time.perf_counter() - t0)
+
+
+def _rm_any(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def sha256_file(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_lockfile_drift(src: Path, dst: Path) -> list[dict[str, str | None]]:
+    """Return lockfiles whose SHA-256 differs between src and dst worktrees."""
+    drift: list[dict[str, str | None]] = []
+    for name in LOCKFILES:
+        src_h = sha256_file(src / name)
+        dst_h = sha256_file(dst / name)
+        if src_h is None and dst_h is None:
+            continue
+        if src_h != dst_h:
+            drift.append({"file": name, "src_sha256": src_h, "dst_sha256": dst_h})
+    return drift
+
+
+def create_cow_worktree(
+    src: Path,
+    dst: Path,
+    *,
+    ref: str | None = None,
+    branch: str | None = None,
+    cow_paths: tuple[str, ...] = DEFAULT_COW_PATHS,
+    symlink_paths: tuple[str, ...] = DEFAULT_SYMLINK_PATHS,
+    dry_run: bool = False,
+) -> dict:
+    src = src.resolve()
+    dst = dst.resolve()
+    t_total = time.perf_counter()
+
+    wt_cmd = ["git", "-C", str(src), "worktree", "add"]
+    if branch:
+        wt_cmd.extend(["-b", branch, str(dst)])
+        if ref:
+            wt_cmd.append(ref)
+    else:
+        wt_cmd.extend(["--detach", str(dst), ref or "HEAD"])
+
+    plan_cow = [rel for rel in cow_paths if (src / rel).exists() or (src / rel).is_symlink()]
+    plan_sym = [rel for rel in symlink_paths if (src / rel).exists() and not (src / rel).is_symlink()]
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "src": str(src),
+            "dst": str(dst),
+            "git_cmd": wt_cmd,
+            "cow_paths": plan_cow,
+            "symlink_paths": plan_sym,
+        }
+
+    t_wt = time.perf_counter()
+    subprocess.run(wt_cmd, check=True)
+    wt_s = time.perf_counter() - t_wt
+
+    cloned = []
+    for rel in plan_cow:
+        method, dt = cow_clone_path(src / rel, dst / rel)
+        cloned.append({"path": rel, "method": method, "seconds": round(dt, 4)})
+
+    linked = []
+    for rel in plan_sym:
+        target = dst / rel
+        if not target.exists() and not target.is_symlink():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(src / rel, target)
+            linked.append(rel)
+
+    drift = check_lockfile_drift(src, dst)
+    return {
+        "dry_run": False,
+        "src": str(src),
+        "dst": str(dst),
+        "worktree_seconds": round(wt_s, 4),
+        "cloned": cloned,
+        "symlinked": linked,
+        "lockfile_drift": drift,
+        "total_seconds": round(time.perf_counter() - t_total, 4),
+    }
+
+
+def _parse_csv(value: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Create a git worktree with APFS clonefile(2) / Linux reflink CoW dependencies."
+    )
+    parser.add_argument("src", help="Source repository or existing worktree")
+    parser.add_argument("dst", help="Destination path for the new worktree")
+    parser.add_argument("--ref", default=None, help="Git ref/commit/branch to check out (default: HEAD)")
+    parser.add_argument("--branch", "-b", default=None, help="Create a new branch at --ref")
+    parser.add_argument(
+        "--cow",
+        default=",".join(DEFAULT_COW_PATHS),
+        help="Comma-separated relative paths to CoW-clone when present",
+    )
+    parser.add_argument(
+        "--symlink",
+        default=",".join(DEFAULT_SYMLINK_PATHS),
+        help="Comma-separated relative paths to symlink when present",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Print plan without modifying disk")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+    parser.add_argument(
+        "--path-only",
+        action="store_true",
+        help="Clone the single path SRC to DST (no git worktree); for setup scripts such as siso-t3-init",
+    )
+    args = parser.parse_args(argv)
+
+    if args.path_only:
+        src, dst = Path(args.src), Path(args.dst)
+        if not (src.exists() or src.is_symlink()):
+            print(f"siso-wt-cow: {src} does not exist", file=sys.stderr)
+            return 1
+        if args.dry_run:
+            print(f"[dry-run] cow {src} -> {dst}")
+            return 0
+        method, seconds = cow_clone_path(src, dst)
+        if method == "skipped-exists":
+            print(f"siso-wt-cow: {dst} already exists", file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(json.dumps(dict(src=str(src), dst=str(dst), method=method, seconds=round(seconds, 3))))
+        else:
+            print(f"cow {dst} via {method} ({seconds:.2f}s)")
+        return 0
+
+    result = create_cow_worktree(
+        Path(args.src),
+        Path(args.dst),
+        ref=args.ref,
+        branch=args.branch,
+        cow_paths=_parse_csv(args.cow),
+        symlink_paths=_parse_csv(args.symlink),
+        dry_run=args.dry_run,
+    )
+
+    if args.as_json:
+        print(json.dumps(result, indent=2))
+        return 0
+
+    if result["dry_run"]:
+        print(f"[dry-run] {' '.join(result['git_cmd'])}")
+        if result["cow_paths"]:
+            print(f"[dry-run] cow: {', '.join(result['cow_paths'])}")
+        if result["symlink_paths"]:
+            print(f"[dry-run] symlink: {', '.join(result['symlink_paths'])}")
+        return 0
+
+    print(f"worktree: {result['dst']} ({result['worktree_seconds']:.2f}s)")
+    for item in result["cloned"]:
+        print(f"  cow {item['path']} via {item['method']} ({item['seconds']:.2f}s)")
+    for rel in result["symlinked"]:
+        print(f"  symlink {rel}")
+    for d in result["lockfile_drift"]:
+        print(
+            f"  WARNING: lockfile {d['file']} differs between source and worktree; re-run package install.",
+            file=sys.stderr,
+        )
+    print(f"done in {result['total_seconds']:.2f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1260 @@
+#!/usr/bin/env python3
+"""Read local T3 compatibility metadata and turn health without opening any conversation or changing a service."""
+import argparse
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import http.client
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+ACTIVE_RUN_STATES = ("queued", "preparing", "starting", "running", "waiting")
+RUNNING_RUN_STATES = ("queued", "preparing", "starting", "running")
+RECOVERED_RUN_STATES = ("completed", "queued", "preparing", "starting", "running", "waiting")
+ACTIVE_BG_TASK_STATES = ("queued", "preparing", "starting", "running", "waiting", "pending")
+TERMINAL_BG_TASK_STATES = ("completed", "failed", "interrupted", "cancelled", "resolved", "expired", "idle")
+FAILED_RUN_STATES = ("failed", "interrupted")
+# Keep standalone under `python3 -I` (siso-fleet-update); parity with tools/control_plane/friction.py is unit-tested.
+TERMINAL_REQUEST_STATES = ("resolved", "cancelled", "completed", "expired")
+OOM_FAILURE_CODES = ("oom_kill", "oom_killed", "out_of_memory", "oom", "enomem", "sigkill", "exit_137")
+DEFAULT_SILENT_MIN = 45
+DEFAULT_ZOMBIE_MIN = 180
+DEFAULT_CONTEXT_WARN_TOKENS = 280_000
+DEFAULT_CONTEXT_MAX_TOKENS = 350_000
+DEFAULT_CONTEXT_WARN_ITEMS = 3_200
+DEFAULT_CONTEXT_MAX_ITEMS = 4_000
+DEFAULT_CHILD_PENDING_FROZEN_MIN = 10
+DEFAULT_CHILD_BG_TASK_HUNG_MIN = 15
+DEFAULT_OOM_WINDOW_HOURS = 24
+MAX_ANOMALY_SAMPLES = 20
+VERSION_RE = re.compile(r"\d+\.\d+\.\d+[a-zA-Z0-9.+-]{0,90}")
+NIGHTLY_RE = re.compile(r"v?\d+\.\d+\.\d+[a-zA-Z0-9.+-]{0,90}")
+ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})")
+UPDATER_OUTCOMES = ("ok", "running", "patch_broke", "stopped", "build_failed", "failed")
+UNSETTLED_SQL = (
+    "coalesce(json_extract(t.payload_json,'$.settledOverride'),'') <> 'settled' and "
+    "(json_extract(t.payload_json,'$.settledOverride') = 'unsettled' "
+    "or json_extract(t.payload_json,'$.settledAt') is null "
+    "or json_extract(t.payload_json,'$.unsettledAt') > json_extract(t.payload_json,'$.settledAt'))"
+)
+
+
+def version():
+    with closing(http.client.HTTPConnection("127.0.0.1", 3773, timeout=2)) as server:
+        server.request("GET", "/.well-known/t3/environment")
+        response = server.getresponse()
+        if response.status == 200:
+            return json.loads(response.read(65536))["serverVersion"]
+
+
+def _parse_iso(ts):
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _mins_since(ts, now):
+    dt = _parse_iso(ts)
+    if dt is None:
+        return None
+    return max(0, int((now - dt).total_seconds() // 60))
+
+
+def _as_int(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (float, str)):
+        try:
+            n = int(float(value))
+            return n if n >= 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _is_after(ts_a, ts_b):
+    """True when ISO timestamp ts_a is strictly later than ts_b (handles fractional seconds and TZ)."""
+    a, b = _parse_iso(ts_a), _parse_iso(ts_b)
+    if a is not None and b is not None:
+        return a > b
+    return False
+
+
+def _is_at_or_after(ts_a, ts_b):
+    """True when ISO timestamp ts_a is at or later than ts_b."""
+    a, b = _parse_iso(ts_a), _parse_iso(ts_b)
+    if a is not None and b is not None:
+        return a >= b
+    return False
+
+
+def _latest_handoff(con, thread_id, has_handoffs, handoff_has_status):
+    if not has_handoffs:
+        return 0, None
+    if handoff_has_status:
+        row = con.execute(
+            "SELECT COUNT(*), max(updated_at) FROM orchestration_v2_projection_context_handoffs "
+            "WHERE thread_id = ? AND lower(coalesce(status,'')) = 'ready'",
+            (thread_id,),
+        ).fetchone()
+    else:
+        row = con.execute(
+            "SELECT COUNT(*), max(updated_at) FROM orchestration_v2_projection_context_handoffs "
+            "WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+    return (int(row[0] or 0), row[1]) if row else (0, None)
+
+
+def _detect_context_bloat(
+    con, tables, thr_cols, run_cols, now,
+    context_warn_tokens, context_max_tokens, context_warn_items, context_max_items,
+    add_sample, add_warning, counts,
+):
+    """Flag live unsettled threads with uncompacted context > max (failure) or > warn (early warning)."""
+    has_payload = "payload_json" in thr_cols
+    has_items_count = "orchestration_v2_projection_thread_item_counts" in tables
+    if has_items_count:
+        ic_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_thread_item_counts)")}
+        has_items_count = {"thread_id", "item_count"}.issubset(ic_cols)
+    has_pturns = "orchestration_v2_projection_provider_turns" in tables
+    if has_pturns:
+        pt_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_provider_turns)")}
+        has_pturns = {"thread_id", "payload_json"}.issubset(pt_cols)
+        pt_has_ordinal = "ordinal" in pt_cols
+        pt_ts_col = "completed_at" if "completed_at" in pt_cols else ("started_at" if "started_at" in pt_cols else None)
+        pt_start_col = "started_at" if "started_at" in pt_cols else None
+    else:
+        pt_has_ordinal = False
+        pt_ts_col = None
+        pt_start_col = None
+    has_handoffs = "orchestration_v2_projection_context_handoffs" in tables
+    if has_handoffs:
+        ho_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_context_handoffs)")}
+        has_handoffs = {"thread_id", "updated_at"}.issubset(ho_cols)
+        handoff_has_status = "status" in ho_cols
+    else:
+        handoff_has_status = False
+
+    if not has_items_count and not has_pturns:
+        return
+
+    where_live = []
+    if "archived_at" in thr_cols:
+        where_live.append("t.archived_at IS NULL")
+    if "deleted_at" in thr_cols:
+        where_live.append("t.deleted_at IS NULL")
+    if has_payload:
+        where_live.append(f"({UNSETTLED_SQL})")
+    where_sql = ("WHERE " + " AND ".join(where_live)) if where_live else ""
+    item_join = (
+        "LEFT JOIN orchestration_v2_projection_thread_item_counts c ON c.thread_id = t.thread_id"
+        if has_items_count else ""
+    )
+    item_expr = "COALESCE(c.item_count, 0)" if has_items_count else "0"
+    updated_expr = "t.updated_at" if "updated_at" in thr_cols else "NULL"
+    rows = con.execute(
+        f"SELECT t.thread_id, {item_expr} AS items, {updated_expr} AS updated_at "
+        f"FROM orchestration_v2_projection_threads t {item_join} {where_sql}"
+    ).fetchall()
+
+    run_order = "ordinal DESC, requested_at DESC" if "ordinal" in run_cols else "requested_at DESC"
+    for thread_id, raw_items, thread_updated_at in rows:
+        item_count = _as_int(raw_items) or 0
+        used_tokens = None
+        max_tokens = None
+        token_turn_at = None
+        if has_pturns:
+            ts_expr = (
+                f"COALESCE({pt_ts_col}, {pt_start_col})" if (pt_ts_col and pt_start_col and pt_ts_col != pt_start_col)
+                else (pt_ts_col or pt_start_col or "NULL")
+            )
+            order_expr = "ordinal DESC" if pt_has_ordinal else "rowid DESC"
+            trow = con.execute(
+                f"""
+                SELECT json_extract(payload_json, '$.tokenUsage.usedTokens'),
+                       json_extract(payload_json, '$.tokenUsage.maxTokens'),
+                       {ts_expr}
+                FROM orchestration_v2_projection_provider_turns
+                WHERE thread_id = ?
+                  AND json_extract(payload_json, '$.tokenUsage.usedTokens') IS NOT NULL
+                ORDER BY {order_expr}
+                LIMIT 1
+                """,
+                (thread_id,),
+            ).fetchone()
+            if trow:
+                used_tokens = _as_int(trow[0])
+                max_tokens = _as_int(trow[1])
+                token_turn_at = trow[2]
+
+        tok_hard = used_tokens is not None and used_tokens > context_max_tokens
+        tok_warn = used_tokens is not None and not tok_hard and used_tokens > context_warn_tokens
+        itm_hard = item_count > context_max_items
+        itm_warn = not itm_hard and item_count > context_warn_items
+        if not (tok_hard or tok_warn or itm_hard or itm_warn):
+            continue
+
+        last_run = con.execute(
+            f"SELECT run_id, status, requested_at FROM orchestration_v2_projection_runs "
+            f"WHERE thread_id = ? ORDER BY {run_order} LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        run_id = last_run[0] if last_run else None
+        run_status = last_run[1] if last_run else None
+        run_requested_at = last_run[2] if last_run else None
+
+        handoff_count, last_handoff_at = _latest_handoff(con, thread_id, has_handoffs, handoff_has_status)
+
+        tokens_compacted = False
+        if handoff_count > 0 and last_handoff_at:
+            if token_turn_at is None or _is_at_or_after(last_handoff_at, token_turn_at):
+                tokens_compacted = True
+
+        last_activity_at = token_turn_at
+        for cand in (run_requested_at, thread_updated_at):
+            if cand and (last_activity_at is None or _is_after(cand, last_activity_at)):
+                last_activity_at = cand
+        items_compacted = False
+        if handoff_count > 0 and last_handoff_at:
+            if last_activity_at is None or _is_at_or_after(last_handoff_at, last_activity_at):
+                items_compacted = True
+
+        reasons_hard = []
+        reasons_warn = []
+        if tok_hard and not tokens_compacted:
+            counts["uncompacted_context_tokens"] += 1
+            reasons_hard.append("uncompacted_context_tokens")
+        elif tok_warn and not tokens_compacted:
+            counts["context_tokens_warning"] += 1
+            reasons_warn.append("context_tokens_warning")
+        if itm_hard and not items_compacted:
+            counts["uncompacted_context_items"] += 1
+            reasons_hard.append("uncompacted_context_items")
+        elif itm_warn and not items_compacted:
+            counts["context_items_warning"] += 1
+            reasons_warn.append("context_items_warning")
+
+        if not reasons_hard and not reasons_warn:
+            continue
+
+        quiet_min = _mins_since(last_activity_at, now)
+        age_min = _mins_since(run_requested_at, now)
+        extra = {
+            "used_tokens": used_tokens,
+            "max_tokens": max_tokens,
+            "item_count": item_count,
+            "handoff_count": handoff_count,
+            "last_handoff_at": last_handoff_at,
+            "reasons": reasons_hard or reasons_warn,
+        }
+        if reasons_hard:
+            add_sample(reasons_hard[0], run_id, thread_id, run_status, quiet_min, age_min, extra)
+        else:
+            add_warning(reasons_warn[0], run_id, thread_id, run_status, quiet_min, age_min, extra)
+
+
+def _detect_child_pending_requests(
+    con, tables, thr_cols, run_cols, now, child_pending_frozen_min, add_sample, add_warning, counts,
+):
+    """Flag delegated child threads with pendingRequestCount > 0 that are waiting or effectively frozen."""
+    has_rr = "orchestration_v2_projection_runtime_requests" in tables
+    if has_rr:
+        rr_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_runtime_requests)")}
+        has_rr = {"thread_id", "status"}.issubset(rr_cols)
+        rr_has_resolved = "resolved_at" in rr_cols
+        rr_has_created = "created_at" in rr_cols
+    else:
+        rr_has_resolved = False
+        rr_has_created = False
+
+    has_pt = "projection_threads" in tables
+    if has_pt:
+        pt_cols = {row[1] for row in con.execute("PRAGMA table_info(projection_threads)")}
+        has_pt = {"thread_id", "pending_approval_count", "pending_user_input_count"}.issubset(pt_cols)
+
+    if not has_rr and not has_pt:
+        return
+
+    pending = {}  # thread_id -> {"count": int, "oldest_created_at": str | None}
+    if has_rr:
+        term_sql = ", ".join(repr(s) for s in TERMINAL_REQUEST_STATES)
+        res_sql = "AND resolved_at IS NULL" if rr_has_resolved else ""
+        created_expr = "min(created_at)" if rr_has_created else "NULL"
+        for tid, cnt, oldest in con.execute(
+            f"""
+            SELECT thread_id, COUNT(*), {created_expr}
+            FROM orchestration_v2_projection_runtime_requests
+            WHERE lower(coalesce(status,'')) NOT IN ({term_sql})
+              {res_sql}
+            GROUP BY thread_id
+            HAVING COUNT(*) > 0
+            """
+        ).fetchall():
+            pending[tid] = {"count": int(cnt), "oldest_created_at": oldest}
+
+    if has_pt:
+        for tid, appr, uin in con.execute(
+            """
+            SELECT thread_id, COALESCE(pending_approval_count, 0), COALESCE(pending_user_input_count, 0)
+            FROM projection_threads
+            WHERE COALESCE(pending_approval_count, 0) > 0
+               OR COALESCE(pending_user_input_count, 0) > 0
+            """
+        ).fetchall():
+            pt_cnt = int(appr or 0) + int(uin or 0)
+            cur = pending.get(tid)
+            if cur is None:
+                pending[tid] = {"count": pt_cnt, "oldest_created_at": None}
+            else:
+                cur["count"] = max(cur["count"], pt_cnt)
+
+    if not pending:
+        return
+
+    has_subagents = "orchestration_v2_projection_subagents" in tables
+    if has_subagents:
+        sa_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_subagents)")}
+        has_subagents = {"thread_id", "child_thread_id", "status"}.issubset(sa_cols)
+        sa_id_col = "subagent_id" if "subagent_id" in sa_cols else "NULL"
+        sa_upd_col = "updated_at" if "updated_at" in sa_cols else "NULL"
+    else:
+        sa_id_col = "NULL"
+        sa_upd_col = "NULL"
+
+    has_items = "orchestration_v2_projection_turn_items" in tables
+    if has_items:
+        item_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)")}
+        has_items = {"thread_id", "updated_at"}.issubset(item_cols)
+        item_has_ordinal = "ordinal" in item_cols
+    else:
+        item_has_ordinal = False
+
+    has_payload = "payload_json" in thr_cols
+    has_archived = "archived_at" in thr_cols
+    has_deleted = "deleted_at" in thr_cols
+    has_updated = "updated_at" in thr_cols
+    run_order = "ordinal DESC, requested_at DESC" if "ordinal" in run_cols else "requested_at DESC"
+
+    for thread_id, info in sorted(pending.items()):
+        parent_expr = "json_extract(payload_json, '$.lineage.parentThreadId')" if has_payload else "NULL"
+        arch_expr = "archived_at" if has_archived else "NULL"
+        del_expr = "deleted_at" if has_deleted else "NULL"
+        upd_expr = "updated_at" if has_updated else "NULL"
+        trow = con.execute(
+            f"SELECT {parent_expr}, {arch_expr}, {del_expr}, {upd_expr} "
+            f"FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+        lineage_parent = trow[0] if trow else None
+        child_archived = trow[1] if trow else None
+        child_deleted = trow[2] if trow else None
+        child_updated_at = trow[3] if trow else None
+
+        sa_row = None
+        if has_subagents:
+            sa_row = con.execute(
+                f"SELECT {sa_id_col}, thread_id, status, {sa_upd_col} "
+                f"FROM orchestration_v2_projection_subagents "
+                f"WHERE child_thread_id = ? "
+                f"ORDER BY coalesce({sa_upd_col}, '') DESC LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+
+        subagent_id = sa_row[0] if sa_row else None
+        parent_thread_id = lineage_parent or (sa_row[1] if sa_row else None)
+        subagent_status = sa_row[2] if sa_row else None
+        subagent_updated_at = sa_row[3] if sa_row else None
+
+        # Only flag delegated children (either lineage parent or subagent child row).
+        if not parent_thread_id and sa_row is None:
+            continue
+        # Skip archived/deleted child threads (unless an active run triggers zombie_orphaned separately).
+        if child_archived is not None or child_deleted is not None:
+            continue
+
+        last_run = con.execute(
+            f"SELECT run_id, status, requested_at FROM orchestration_v2_projection_runs "
+            f"WHERE thread_id = ? ORDER BY {run_order} LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        run_id = last_run[0] if last_run else None
+        run_status = last_run[1] if last_run else None
+        run_requested_at = last_run[2] if last_run else None
+
+        last_item_at = None
+        if has_items:
+            if item_has_ordinal:
+                ir = con.execute(
+                    "SELECT updated_at FROM orchestration_v2_projection_turn_items "
+                    "WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+            else:
+                ir = con.execute(
+                    "SELECT max(updated_at) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?",
+                    (thread_id,),
+                ).fetchone()
+            last_item_at = ir[0] if ir else None
+
+        ref_ts = last_item_at or run_requested_at
+        for cand in (child_updated_at, subagent_updated_at):
+            if cand and (ref_ts is None or _is_after(cand, ref_ts)):
+                ref_ts = cand
+        quiet_min = _mins_since(ref_ts, now)
+        oldest_req_age_min = _mins_since(info["oldest_created_at"], now)
+        age_min = _mins_since(run_requested_at, now)
+        wait_min = oldest_req_age_min if oldest_req_age_min is not None else quiet_min
+
+        parent_gone = False
+        if parent_thread_id:
+            prow = con.execute(
+                f"SELECT {arch_expr}, {del_expr} FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+                (parent_thread_id,),
+            ).fetchone()
+            if prow is None or prow[0] is not None or prow[1] is not None:
+                parent_gone = True
+
+        extra = {
+            "parent_thread_id": str(parent_thread_id)[:80] if parent_thread_id else None,
+            "subagent_id": str(subagent_id)[:80] if subagent_id else None,
+            "subagent_status": str(subagent_status) if subagent_status else None,
+            "pending_request_count": info["count"],
+            "oldest_request_age_min": oldest_req_age_min,
+        }
+        if parent_gone:
+            counts["child_pending_request_frozen"] += 1
+            extra["reason"] = "parent_gone"
+            add_sample("child_pending_request_frozen", run_id, thread_id, run_status, quiet_min, age_min, extra)
+        elif wait_min is not None and wait_min >= child_pending_frozen_min:
+            counts["child_pending_request_frozen"] += 1
+            extra["reason"] = (
+                "child_stopped_with_pending_request"
+                if run_status not in ACTIVE_RUN_STATES and subagent_status not in ACTIVE_RUN_STATES
+                else "pending_request_timeout"
+            )
+            add_sample("child_pending_request_frozen", run_id, thread_id, run_status, quiet_min, age_min, extra)
+        else:
+            counts["child_pending_request_warning"] += 1
+            extra["reason"] = "pending_request_waiting"
+            add_warning("child_pending_request_warning", run_id, thread_id, run_status, quiet_min, age_min, extra)
+
+
+def _age_seconds(ts, now):
+    dt = _parse_iso(ts)
+    if dt is None:
+        return None
+    return max(0.0, (now - dt).total_seconds())
+
+
+def _latest_iso(*timestamps):
+    best = None
+    best_dt = None
+    for ts in timestamps:
+        dt = _parse_iso(ts)
+        if dt is not None and (best_dt is None or dt > best_dt):
+            best = ts
+            best_dt = dt
+    return best
+
+
+def _detect_child_bg_task_hung(
+    con, tables, thr_cols, run_cols, now, child_bg_task_hung_min, add_sample, counts,
+):
+    """Flag waiting live unsettled threads with pendingBackgroundTasks / active subagents older than threshold.
+
+    Reads only IDs, kinds, statuses, and timestamps — never titles, prompts, descriptions, or message text.
+    """
+    cutoff_s = child_bg_task_hung_min * 60
+    candidates = {}  # thread_id -> {task_id: {task_id, task_kind, task_status, child_thread_id, task_ts, source}}
+
+    has_subagents = "orchestration_v2_projection_subagents" in tables
+    if has_subagents:
+        sa_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_subagents)")}
+        if {"subagent_id", "thread_id", "status"}.issubset(sa_cols):
+            child_col = "child_thread_id" if "child_thread_id" in sa_cols else "NULL"
+            start_col = "started_at" if "started_at" in sa_cols else "NULL"
+            upd_col = "updated_at" if "updated_at" in sa_cols else "NULL"
+            comp_sql = "AND completed_at IS NULL" if "completed_at" in sa_cols else ""
+            active_sql = ", ".join(repr(s) for s in ACTIVE_BG_TASK_STATES)
+            # Two-step: scan covering index (thread_id, status, ...) first so inactive payload_json pages stay cold.
+            active_pairs = con.execute(
+                f"""
+                SELECT DISTINCT thread_id, status
+                FROM orchestration_v2_projection_subagents
+                WHERE lower(coalesce(status, '')) IN ({active_sql})
+                """
+            ).fetchall()
+            sa_rows = []
+            for pair_tid, pair_status in active_pairs:
+                sa_rows.extend(
+                    con.execute(
+                        f"""
+                        SELECT subagent_id, thread_id, {child_col}, status, {start_col}, {upd_col}
+                        FROM orchestration_v2_projection_subagents
+                        WHERE thread_id = ? AND status = ?
+                          {comp_sql}
+                        """,
+                        (pair_tid, pair_status),
+                    ).fetchall()
+                )
+            for sub_id, tid, child_tid, status, started_at, updated_at in sa_rows:
+                task_ts = _latest_iso(updated_at, started_at)
+                if task_ts is None:
+                    continue
+                candidates.setdefault(tid, {})[str(sub_id)] = {
+                    "task_id": str(sub_id),
+                    "task_kind": "subagent",
+                    "task_status": str(status).lower() if status is not None else None,
+                    "child_thread_id": str(child_tid) if child_tid else None,
+                    "task_ts": task_ts,
+                    "source": "subagents",
+                }
+
+    has_pt = "orchestration_v2_projection_provider_threads" in tables
+    if has_pt:
+        pt_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_provider_threads)")}
+        if {"thread_id", "payload_json"}.issubset(pt_cols):
+            pt_upd_col = "pt.updated_at" if "updated_at" in pt_cols else "NULL"
+            # Two-step: first match partial index orchestration_v2_projection_provider_threads_pending_tasks_idx,
+            # then run json_each per matched row so invalid JSON blobs can never raise and descriptions never leave SQLite.
+            pt_rows = con.execute(
+                f"""
+                SELECT pt.rowid, pt.thread_id, {pt_upd_col}
+                FROM orchestration_v2_projection_provider_threads pt
+                WHERE CASE WHEN json_valid(pt.payload_json)
+                  THEN json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
+                  ELSE 0 END
+                """
+            ).fetchall()
+            rows = []
+            for pt_rowid, tid, pt_upd in pt_rows:
+                for task_id, task_kind, task_status, t_upd, t_start, t_crt in con.execute(
+                    """
+                    SELECT coalesce(json_extract(je.value, '$.taskId'), json_extract(je.value, '$.id')),
+                           lower(coalesce(json_extract(je.value, '$.kind'), json_extract(je.value, '$.type'), '')),
+                           lower(coalesce(json_extract(je.value, '$.status'), json_extract(je.value, '$.state'), '')),
+                           json_extract(je.value, '$.updatedAt'),
+                           json_extract(je.value, '$.startedAt'),
+                           json_extract(je.value, '$.createdAt')
+                    FROM orchestration_v2_projection_provider_threads pt,
+                         json_each(pt.payload_json, '$.pendingBackgroundTasks') je
+                    WHERE pt.rowid = ?
+                    """,
+                    (pt_rowid,),
+                ).fetchall():
+                    rows.append((tid, pt_upd, task_id, task_kind, task_status, t_upd, t_start, t_crt))
+            for idx, (tid, pt_upd, task_id, task_kind, task_status, t_upd, t_start, t_crt) in enumerate(rows):
+                if task_kind == "monitor" or task_status in TERMINAL_BG_TASK_STATES:
+                    continue
+                task_ts = _latest_iso(t_upd, t_start, t_crt, pt_upd)
+                if task_ts is None:
+                    continue
+                key = str(task_id) if task_id else f"provider_task:{idx}"
+                candidates.setdefault(tid, {}).setdefault(
+                    key,
+                    {
+                        "task_id": key,
+                        "task_kind": task_kind or "unknown",
+                        "task_status": task_status or "pending",
+                        "child_thread_id": None,
+                        "task_ts": task_ts,
+                        "source": "provider_threads",
+                    },
+                )
+
+    if not candidates:
+        return
+
+    has_items = "orchestration_v2_projection_turn_items" in tables
+    if has_items:
+        item_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)")}
+        has_items = {"thread_id", "updated_at"}.issubset(item_cols)
+        item_has_ordinal = "ordinal" in item_cols
+    else:
+        item_has_ordinal = False
+
+    has_payload = "payload_json" in thr_cols
+    arch_expr = "t.archived_at" if "archived_at" in thr_cols else "NULL"
+    del_expr = "t.deleted_at" if "deleted_at" in thr_cols else "NULL"
+    upd_expr = "t.updated_at" if "updated_at" in thr_cols else "NULL"
+    unsettled_expr = f"CASE WHEN {UNSETTLED_SQL} THEN 1 ELSE 0 END" if has_payload else "1"
+    run_order = "ordinal DESC, requested_at DESC" if "ordinal" in run_cols else "requested_at DESC"
+
+    for thread_id, task_map in sorted(candidates.items()):
+        trow = con.execute(
+            f"SELECT {arch_expr}, {del_expr}, {upd_expr}, {unsettled_expr} "
+            f"FROM orchestration_v2_projection_threads t WHERE t.thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+        if trow is None:
+            continue
+        archived_at, deleted_at, thread_updated_at, is_unsettled = trow
+        if archived_at is not None or deleted_at is not None or is_unsettled != 1:
+            continue
+
+        last_run = con.execute(
+            f"SELECT run_id, status, requested_at FROM orchestration_v2_projection_runs "
+            f"WHERE thread_id = ? ORDER BY {run_order} LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+        run_id = last_run[0] if last_run else None
+        run_status = last_run[1] if last_run else None
+        run_requested_at = last_run[2] if last_run else None
+        # Only waiting / idle-with-pending-task threads qualify; actively running parents are not waiting.
+        if run_status in RUNNING_RUN_STATES:
+            continue
+
+        hung = []
+        for task in task_map.values():
+            age_s = _age_seconds(task["task_ts"], now)
+            if age_s is None or age_s <= cutoff_s:
+                continue
+            reason = "provider_bg_task_hung" if task["source"] == "provider_threads" else "remote_bg_task_hung"
+            child_tid = task["child_thread_id"]
+            if child_tid:
+                crow = con.execute(
+                    f"SELECT {arch_expr}, {del_expr}, {upd_expr} "
+                    f"FROM orchestration_v2_projection_threads t WHERE t.thread_id = ?",
+                    (child_tid,),
+                ).fetchone()
+                if crow is None or crow[0] is not None or crow[1] is not None:
+                    reason = "child_gone"
+                else:
+                    child_run = con.execute(
+                        f"SELECT status FROM orchestration_v2_projection_runs "
+                        f"WHERE thread_id = ? ORDER BY {run_order} LIMIT 1",
+                        (child_tid,),
+                    ).fetchone()
+                    child_status = child_run[0] if child_run else None
+                    child_item_at = None
+                    if has_items:
+                        if item_has_ordinal:
+                            ir = con.execute(
+                                "SELECT updated_at FROM orchestration_v2_projection_turn_items "
+                                "WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1",
+                                (child_tid,),
+                            ).fetchone()
+                        else:
+                            ir = con.execute(
+                                "SELECT max(updated_at) FROM orchestration_v2_projection_turn_items "
+                                "WHERE thread_id = ?",
+                                (child_tid,),
+                            ).fetchone()
+                        child_item_at = ir[0] if ir else None
+                    child_act_at = _latest_iso(child_item_at, crow[2])
+                    child_act_age_s = _age_seconds(child_act_at, now)
+                    if child_status in ACTIVE_RUN_STATES and child_act_age_s is not None and child_act_age_s <= cutoff_s:
+                        continue
+                    reason = (
+                        "child_terminal_subagent_stale"
+                        if child_status in ("completed", "failed", "interrupted", "cancelled")
+                        else "child_bg_task_hung"
+                    )
+            hung.append({**task, "age_s": age_s, "reason": reason})
+
+        if not hung:
+            continue
+        hung.sort(key=lambda item: item["age_s"], reverse=True)
+        oldest = hung[0]
+        counts["child_bg_task_hung_gt_15m"] += 1
+        quiet_min = _mins_since(thread_updated_at or run_requested_at, now)
+        age_min = _mins_since(run_requested_at, now)
+        add_sample(
+            "child_bg_task_hung_gt_15m",
+            run_id,
+            thread_id,
+            run_status,
+            quiet_min,
+            age_min,
+            {
+                "task_id": oldest["task_id"][:80],
+                "task_kind": oldest["task_kind"],
+                "task_status": oldest["task_status"],
+                "child_thread_id": oldest["child_thread_id"][:80] if oldest["child_thread_id"] else None,
+                "task_age_min": int(oldest["age_s"] // 60),
+                "hung_task_count": len(hung),
+                "source": oldest["source"],
+                "reason": oldest["reason"],
+            },
+        )
+
+
+def _detect_oom_crashes(
+    con, tables, thr_cols, run_cols, now, oom_window_hours, add_sample, counts, indexes=None,
+):
+    """Flag live unsettled threads with an unrecovered structured OOM error run inside the lookback window.
+
+    Uses orchestration_v2_projection_turn_items_failed_error_idx and reads only $.failure.code and $.failure.class
+    (never $.failure.message or raw error text).
+    """
+    if "orchestration_v2_projection_turn_items" not in tables:
+        return
+    ti_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)")}
+    if not {"thread_id", "run_id", "type", "status", "payload_json"}.issubset(ti_cols):
+        return
+    if indexes is None:
+        indexes = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+
+    cutoff_dt = now - timedelta(hours=oom_window_hours)
+    cutoff_str = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    has_ordinal = "ordinal" in run_cols
+    has_completed = "completed_at" in run_cols
+    has_payload = "payload_json" in thr_cols
+    failed_sql = ", ".join(repr(s) for s in FAILED_RUN_STATES)
+    recovered_sql = ", ".join(repr(s) for s in RECOVERED_RUN_STATES)
+    oom_sql = ", ".join(repr(s) for s in OOM_FAILURE_CODES)
+
+    ord_expr = "r.ordinal" if has_ordinal else "NULL"
+    cmp_expr = "r.completed_at" if has_completed else "NULL"
+    if "orchestration_v2_projection_turn_items_failed_error_idx" in indexes and "updated_at" in ti_cols:
+        # Two-step: scan covering index first so historical run payload_json pages are never loaded.
+        # Buffer covers fractional seconds sorting below 'Z' ('.' < 'Z' in ASCII).
+        cutoff_scan = (cutoff_dt - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cand_pairs = con.execute(
+            """
+            SELECT DISTINCT thread_id, run_id
+            FROM orchestration_v2_projection_turn_items
+            WHERE type = 'error' AND status = 'failed' AND updated_at >= ?
+            """,
+            (cutoff_scan,),
+        ).fetchall()
+        if not cand_pairs:
+            return
+        arch_cond = "AND t.archived_at IS NULL" if "archived_at" in thr_cols else ""
+        del_cond = "AND t.deleted_at IS NULL" if "deleted_at" in thr_cols else ""
+        unsettled_cond = f"AND ({UNSETTLED_SQL})" if has_payload else ""
+        rows = []
+        for cand_tid, cand_run_id in cand_pairs:
+            rrow = con.execute(
+                f"""
+                SELECT r.thread_id, r.run_id, {ord_expr}, r.status, r.requested_at, {cmp_expr}
+                FROM orchestration_v2_projection_runs r
+                JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+                WHERE r.run_id = ? AND r.thread_id = ?
+                  AND r.status IN ({failed_sql})
+                  {arch_cond} {del_cond} {unsettled_cond}
+                """,
+                (cand_run_id, cand_tid),
+            ).fetchone()
+            if rrow is not None:
+                rows.append(rrow)
+        rows.sort(key=lambda r: (r[2] if (has_ordinal and r[2] is not None) else -1, r[4] or ""), reverse=True)
+        rows.sort(key=lambda r: r[0])
+    else:
+        cutoff_scan = (cutoff_dt - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        where = [f"r.status IN ({failed_sql})"]
+        params = []
+        if has_completed:
+            where.append("(r.requested_at >= ? OR (r.completed_at IS NOT NULL AND r.completed_at >= ?))")
+            params.extend((cutoff_scan, cutoff_scan))
+        else:
+            where.append("r.requested_at >= ?")
+            params.append(cutoff_scan)
+        if "archived_at" in thr_cols:
+            where.append("t.archived_at IS NULL")
+        if "deleted_at" in thr_cols:
+            where.append("t.deleted_at IS NULL")
+        if has_payload:
+            where.append(f"({UNSETTLED_SQL})")
+
+        order_expr = "r.thread_id, r.ordinal DESC, r.requested_at DESC" if has_ordinal else "r.thread_id, r.requested_at DESC"
+        rows = con.execute(
+            f"""
+            SELECT r.thread_id, r.run_id, {ord_expr}, r.status, r.requested_at, {cmp_expr}
+            FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+            WHERE {' AND '.join(where)}
+            ORDER BY {order_expr}
+            """,
+            tuple(params),
+        ).fetchall()
+    if not rows:
+        return
+
+    ti_upd_col = "updated_at" if "updated_at" in ti_cols else "NULL"
+    ti_order = "ORDER BY ordinal DESC" if "ordinal" in ti_cols else ""
+    by_thread = {}
+    for tid, run_id, ordinal, status, requested_at, completed_at in rows:
+        erow = con.execute(
+            f"""
+            SELECT lower(coalesce(json_extract(payload_json, '$.failure.code'), '')),
+                   json_extract(payload_json, '$.failure.class'),
+                   {ti_upd_col}
+            FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ? AND run_id = ?
+              AND type = 'error' AND status = 'failed'
+              AND CASE WHEN json_valid(payload_json)
+                THEN lower(coalesce(json_extract(payload_json, '$.failure.code'), '')) IN ({oom_sql})
+                ELSE 0 END
+            {ti_order}
+            LIMIT 1
+            """,
+            (tid, run_id),
+        ).fetchone()
+        if not erow:
+            continue
+        oom_at = erow[2] or completed_at or requested_at
+        oom_dt = _parse_iso(oom_at)
+        if oom_dt is None or oom_dt < cutoff_dt:
+            continue
+        by_thread.setdefault(tid, []).append(
+            {
+                "run_id": run_id,
+                "ordinal": ordinal,
+                "status": status,
+                "requested_at": requested_at,
+                "completed_at": completed_at,
+                "failure_code": str(erow[0])[:40] if erow[0] else None,
+                "failure_class": str(erow[1])[:40] if erow[1] else None,
+                "oom_at": oom_at,
+            }
+        )
+
+    for tid, oom_runs in sorted(by_thread.items()):
+        # rows were ordered latest-first per thread.
+        latest = oom_runs[0]
+        if has_ordinal and latest["ordinal"] is not None:
+            rec = con.execute(
+                f"SELECT 1 FROM orchestration_v2_projection_runs "
+                f"WHERE thread_id = ? AND ordinal > ? AND status IN ({recovered_sql}) LIMIT 1",
+                (tid, latest["ordinal"]),
+            ).fetchone()
+        else:
+            ref_ts = latest["completed_at"] or latest["requested_at"]
+            rec = con.execute(
+                f"SELECT 1 FROM orchestration_v2_projection_runs "
+                f"WHERE thread_id = ? AND requested_at > ? AND status IN ({recovered_sql}) LIMIT 1",
+                (tid, ref_ts),
+            ).fetchone()
+        if rec is not None:
+            continue
+        counts["oom_crash_unrecovered_24h"] += 1
+        quiet_min = _mins_since(latest["oom_at"], now)
+        age_min = _mins_since(latest["requested_at"], now)
+        add_sample(
+            "oom_crash_unrecovered_24h",
+            latest["run_id"],
+            tid,
+            latest["status"],
+            quiet_min,
+            age_min,
+            {
+                "failure_code": latest["failure_code"],
+                "failure_class": latest["failure_class"],
+                "oom_at": latest["oom_at"],
+                "oom_count_24h": len(oom_runs),
+                "reason": "oom_kill_unrecovered",
+            },
+        )
+
+
+def detect_turn_anomalies(
+    con, now=None, silent_min=DEFAULT_SILENT_MIN, zombie_min=DEFAULT_ZOMBIE_MIN,
+    context_warn_tokens=DEFAULT_CONTEXT_WARN_TOKENS, context_max_tokens=DEFAULT_CONTEXT_MAX_TOKENS,
+    context_warn_items=DEFAULT_CONTEXT_WARN_ITEMS, context_max_items=DEFAULT_CONTEXT_MAX_ITEMS,
+    child_pending_frozen_min=DEFAULT_CHILD_PENDING_FROZEN_MIN,
+    child_bg_task_hung_min=DEFAULT_CHILD_BG_TASK_HUNG_MIN,
+    oom_window_hours=DEFAULT_OOM_WINDOW_HOURS,
+):
+    """Inspect active, failed, bloated, and blocked-child runs strictly via metadata (never titles, prompts, or text)."""
+    now = now or datetime.now(timezone.utc)
+    tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    indexes = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    required = {"orchestration_v2_projection_runs", "orchestration_v2_projection_threads"}
+    if not required.issubset(tables):
+        return {"status": "unverified", "counts": {}, "samples": [], "warnings": []}
+
+    run_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_runs)")}
+    thr_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_threads)")}
+    if not {"run_id", "thread_id", "status", "requested_at"}.issubset(run_cols) or not {"thread_id"}.issubset(thr_cols):
+        return {"status": "unverified", "counts": {}, "samples": [], "warnings": []}
+
+    has_items = "orchestration_v2_projection_turn_items" in tables
+    if has_items:
+        item_cols = {row[1] for row in con.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)")}
+        has_items = {"thread_id", "updated_at"}.issubset(item_cols)
+        item_has_ordinal = "ordinal" in item_cols
+    else:
+        item_has_ordinal = False
+
+    archived_expr = "t.archived_at" if "archived_at" in thr_cols else "NULL"
+    deleted_expr = "t.deleted_at" if "deleted_at" in thr_cols else "NULL"
+    updated_expr = "t.updated_at" if "updated_at" in thr_cols else "NULL"
+    if has_items and item_has_ordinal:
+        last_item_expr = (
+            "(SELECT i.updated_at FROM orchestration_v2_projection_turn_items i "
+            "WHERE i.thread_id = r.thread_id ORDER BY i.ordinal DESC LIMIT 1)"
+        )
+    elif has_items:
+        last_item_expr = (
+            "(SELECT max(i.updated_at) FROM orchestration_v2_projection_turn_items i WHERE i.thread_id = r.thread_id)"
+        )
+    else:
+        last_item_expr = "NULL"
+    active_sql = ", ".join(repr(s) for s in ACTIVE_RUN_STATES)
+    active_rows = con.execute(
+        f"""
+        SELECT r.run_id, r.thread_id, r.status, r.requested_at,
+               {last_item_expr} AS last_item_at,
+               {updated_expr} AS thread_updated_at,
+               {archived_expr} AS archived_at,
+               {deleted_expr} AS deleted_at,
+               CASE WHEN t.thread_id IS NULL THEN 1 ELSE 0 END AS missing_thread
+        FROM orchestration_v2_projection_runs r
+        LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+        WHERE r.status IN ({active_sql})
+        ORDER BY r.requested_at ASC
+        """
+    ).fetchall()
+
+    counts = {
+        "active": len(active_rows),
+        "stalled_active": 0,
+        "zombie_unclosed": 0,
+        "zombie_orphaned": 0,
+        "failed_unrecovered_24h": 0,
+        "uncompacted_context_tokens": 0,
+        "context_tokens_warning": 0,
+        "uncompacted_context_items": 0,
+        "context_items_warning": 0,
+        "child_pending_request_frozen": 0,
+        "child_pending_request_warning": 0,
+        "child_bg_task_hung_gt_15m": 0,
+        "oom_crash_unrecovered_24h": 0,
+    }
+    samples = []
+    warnings = []
+
+    def _record(bucket, kind, run_id, thread_id, status, quiet_min, age_min, extra=None):
+        if len(bucket) < MAX_ANOMALY_SAMPLES:
+            entry = {
+                "kind": kind,
+                "run_id": str(run_id)[:80] if run_id is not None else None,
+                "thread_id": str(thread_id)[:80],
+                "status": str(status) if status is not None else None,
+                "quiet_min": quiet_min,
+                "age_min": age_min,
+            }
+            if extra:
+                entry.update(extra)
+            bucket.append(entry)
+
+    def add_sample(kind, run_id, thread_id, status, quiet_min, age_min, extra=None):
+        _record(samples, kind, run_id, thread_id, status, quiet_min, age_min, extra)
+
+    def add_warning(kind, run_id, thread_id, status, quiet_min, age_min, extra=None):
+        _record(warnings, kind, run_id, thread_id, status, quiet_min, age_min, extra)
+
+    for run_id, thread_id, status, requested_at, last_item_at, thread_updated_at, archived_at, deleted_at, missing_thread in active_rows:
+        age_min = _mins_since(requested_at, now)
+        ref_ts = last_item_at or requested_at
+        if thread_updated_at and _parse_iso(thread_updated_at) and (_parse_iso(ref_ts) is None or _parse_iso(thread_updated_at) > _parse_iso(ref_ts)):
+            ref_ts = thread_updated_at
+        quiet_min = _mins_since(ref_ts, now)
+        if missing_thread or archived_at is not None or deleted_at is not None:
+            counts["zombie_orphaned"] += 1
+            add_sample("zombie_orphaned", run_id, thread_id, status, quiet_min, age_min)
+        elif quiet_min is not None and quiet_min >= zombie_min:
+            counts["zombie_unclosed"] += 1
+            add_sample("zombie_unclosed", run_id, thread_id, status, quiet_min, age_min)
+        elif quiet_min is not None and quiet_min >= silent_min:
+            counts["stalled_active"] += 1
+            add_sample("stalled_active", run_id, thread_id, status, quiet_min, age_min)
+
+    if {"ordinal", "completed_at"}.issubset(run_cols) or "ordinal" in run_cols:
+        cutoff_24h_dt = now - timedelta(hours=24)
+        cutoff_24h_scan = (cutoff_24h_dt - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        has_ordinal = "ordinal" in run_cols
+        has_payload = "payload_json" in thr_cols
+        order_col = "r.ordinal" if has_ordinal else "r.requested_at"
+        use_threads_idx = (
+            "orchestration_v2_projection_threads_active_shell_idx" in indexes
+            and {"updated_at", "archived_at", "deleted_at"}.issubset(thr_cols)
+        )
+        if use_threads_idx:
+            # Scan recent live threads via active_shell_idx (updated_at) instead of all historical run rows.
+            cutoff_threads = (now - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            live_tids = [
+                row[0]
+                for row in con.execute(
+                    "SELECT thread_id FROM orchestration_v2_projection_threads "
+                    "WHERE deleted_at IS NULL AND archived_at IS NULL AND updated_at >= ?",
+                    (cutoff_threads,),
+                ).fetchall()
+            ]
+            latest = {}
+            order_latest_single = f"{order_col} DESC, r.requested_at DESC"
+            for tid in live_tids:
+                rrow = con.execute(
+                    f"SELECT r.status, r.requested_at FROM orchestration_v2_projection_runs r "
+                    f"WHERE r.thread_id = ? AND r.requested_at >= ? "
+                    f"ORDER BY {order_latest_single} LIMIT 1",
+                    (tid, cutoff_24h_scan),
+                ).fetchone()
+                if rrow is None:
+                    continue
+                req_dt = _parse_iso(rrow[1])
+                if req_dt is None or req_dt < cutoff_24h_dt:
+                    continue
+                if has_payload:
+                    urow = con.execute(
+                        f"SELECT CASE WHEN {UNSETTLED_SQL} THEN 1 ELSE 0 END "
+                        f"FROM orchestration_v2_projection_threads t WHERE t.thread_id = ?",
+                        (tid,),
+                    ).fetchone()
+                    unsettled = urow[0] if urow else None
+                else:
+                    unsettled = None
+                latest[tid] = (rrow[0], unsettled)
+        else:
+            select_ordinal = ", r.ordinal" if has_ordinal else ""
+            select_unsettled = f", CASE WHEN {UNSETTLED_SQL} THEN 1 ELSE 0 END AS is_unsettled" if has_payload else ""
+            order_latest = f"r.thread_id, {order_col} DESC, r.requested_at DESC"
+            where_live = "AND t.archived_at IS NULL AND t.deleted_at IS NULL" if {"archived_at", "deleted_at"}.issubset(thr_cols) else ""
+            # Read the bounded recent set once, then choose the latest run per thread in Python.
+            # The former correlated NOT EXISTS scanned the entire run table once per candidate.
+            rows = con.execute(
+                f"""
+                SELECT r.thread_id, r.status, r.requested_at{select_ordinal}{select_unsettled}
+                FROM orchestration_v2_projection_runs r
+                JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+                WHERE r.requested_at >= ?
+                {where_live}
+                ORDER BY {order_latest}
+                """,
+                (cutoff_24h_scan,),
+            ).fetchall()
+            latest = {}
+            for row in rows:
+                req_dt = _parse_iso(row[2])
+                if req_dt is None or req_dt < cutoff_24h_dt:
+                    continue
+                latest.setdefault(row[0], (row[1], row[-1] if has_payload else None))
+        counts["failed_unrecovered_24h"] = sum(status in FAILED_RUN_STATES for status, _ in latest.values())
+        if has_payload:
+            counts["failed_unrecovered_unsettled_24h"] = sum(
+                status in FAILED_RUN_STATES and unsettled == 1 for status, unsettled in latest.values()
+            )
+            counts["failed_unrecovered_settled_24h"] = sum(
+                status in FAILED_RUN_STATES and unsettled != 1 for status, unsettled in latest.values()
+            )
+
+    _detect_context_bloat(
+        con, tables, thr_cols, run_cols, now,
+        context_warn_tokens, context_max_tokens, context_warn_items, context_max_items,
+        add_sample, add_warning, counts,
+    )
+    _detect_child_pending_requests(
+        con, tables, thr_cols, run_cols, now, child_pending_frozen_min,
+        add_sample, add_warning, counts,
+    )
+    _detect_child_bg_task_hung(
+        con, tables, thr_cols, run_cols, now, child_bg_task_hung_min,
+        add_sample, counts,
+    )
+    _detect_oom_crashes(
+        con, tables, thr_cols, run_cols, now, oom_window_hours,
+        add_sample, counts, indexes=indexes,
+    )
+
+    has_attention = (
+        counts["zombie_orphaned"]
+        or counts["zombie_unclosed"]
+        or counts["stalled_active"]
+        or counts["uncompacted_context_tokens"]
+        or counts["uncompacted_context_items"]
+        or counts["child_pending_request_frozen"]
+        or counts["child_bg_task_hung_gt_15m"]
+        or counts["oom_crash_unrecovered_24h"]
+    )
+    has_warning = (
+        counts["context_tokens_warning"]
+        or counts["context_items_warning"]
+        or counts["child_pending_request_warning"]
+    )
+    status = "attention" if has_attention else ("warning" if has_warning else "ok")
+    return {
+        "status": status,
+        "thresholds": {
+            "silent_min": silent_min,
+            "zombie_min": zombie_min,
+            "context_warn_tokens": context_warn_tokens,
+            "context_max_tokens": context_max_tokens,
+            "context_warn_items": context_warn_items,
+            "context_max_items": context_max_items,
+            "child_pending_frozen_min": child_pending_frozen_min,
+            "child_bg_task_hung_min": child_bg_task_hung_min,
+            "oom_window_hours": oom_window_hours,
+        },
+        "counts": counts,
+        "samples": samples,
+        "warnings": warnings,
+    }
+
+
+def t3_db(home):
+    """T3's database: state.sqlite, or statev<N>.sqlite after a schema change. The newest one."""
+    data = home / ".t3/userdata"
+    return max([*data.glob("state.sqlite"), *data.glob("statev[0-9].sqlite")], default=data / "state.sqlite")
+
+
+def turn_health(
+    home, now=None, silent_min=DEFAULT_SILENT_MIN, zombie_min=DEFAULT_ZOMBIE_MIN,
+    context_warn_tokens=DEFAULT_CONTEXT_WARN_TOKENS, context_max_tokens=DEFAULT_CONTEXT_MAX_TOKENS,
+    context_warn_items=DEFAULT_CONTEXT_WARN_ITEMS, context_max_items=DEFAULT_CONTEXT_MAX_ITEMS,
+    child_pending_frozen_min=DEFAULT_CHILD_PENDING_FROZEN_MIN,
+    child_bg_task_hung_min=DEFAULT_CHILD_BG_TASK_HUNG_MIN,
+    oom_window_hours=DEFAULT_OOM_WINDOW_HOURS,
+):
+    db = t3_db(home)
+    if not db.is_file():
+        return {"status": "missing", "counts": {}, "samples": [], "warnings": []}
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as con:
+            con.execute("pragma query_only = 1")
+            return detect_turn_anomalies(
+                con, now=now, silent_min=silent_min, zombie_min=zombie_min,
+                context_warn_tokens=context_warn_tokens, context_max_tokens=context_max_tokens,
+                context_warn_items=context_warn_items, context_max_items=context_max_items,
+                child_pending_frozen_min=child_pending_frozen_min,
+                child_bg_task_hung_min=child_bg_task_hung_min,
+                oom_window_hours=oom_window_hours,
+            )
+    except (sqlite3.Error, OSError):
+        return {"status": "unverified", "counts": {}, "samples": [], "warnings": []}
+
+
+def _normalize_version(value):
+    if isinstance(value, str) and VERSION_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _normalize_nightly(value):
+    if isinstance(value, str) and NIGHTLY_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _normalize_iso(value):
+    if isinstance(value, str) and ISO_TS_RE.fullmatch(value) and _parse_iso(value) is not None:
+        return value
+    return None
+
+
+def _read_updater(home, active_version):
+    for rel, field in (("t3-siso-update/state.json", "last"), ("t3-siso-mini/status.json", None)):
+        try:
+            doc = json.loads((home / ".local/state" / rel).read_text())
+            entry = doc[field] if field else doc
+            if not isinstance(entry, dict):
+                continue
+            outcome = entry.get("outcome")
+            if outcome not in UPDATER_OUTCOMES:
+                continue
+            offered = _normalize_version(entry.get("offered"))
+            nightly = _normalize_nightly(entry.get("nightly"))
+            if offered is None and nightly is not None:
+                offered = _normalize_version(nightly.lstrip("v"))
+            if offered is None and nightly is None:
+                return outcome, None
+            applies_to_active = (
+                offered == active_version
+                if (offered is not None and active_version is not None)
+                else None
+            )
+            return outcome, {
+                "outcome": outcome,
+                "offered": offered,
+                "nightly": nightly,
+                "active": active_version,
+                "applies_to_active": applies_to_active,
+                "finished": _normalize_iso(entry.get("finished")),
+            }
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+    return None, None
+
+
+def probe(
+    home, get_version=version, include_turns=False, now=None,
+    silent_min=DEFAULT_SILENT_MIN, zombie_min=DEFAULT_ZOMBIE_MIN,
+    context_warn_tokens=DEFAULT_CONTEXT_WARN_TOKENS, context_max_tokens=DEFAULT_CONTEXT_MAX_TOKENS,
+    context_warn_items=DEFAULT_CONTEXT_WARN_ITEMS, context_max_items=DEFAULT_CONTEXT_MAX_ITEMS,
+    child_pending_frozen_min=DEFAULT_CHILD_PENDING_FROZEN_MIN,
+    child_bg_task_hung_min=DEFAULT_CHILD_BG_TASK_HUNG_MIN,
+    oom_window_hours=DEFAULT_OOM_WINDOW_HOURS,
+):
+    result = {"version": None, "visibility": "missing", "updater": None}
+    try:
+        result["version"] = _normalize_version(get_version())
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        pass
+    db = t3_db(home)
+    if db.is_file():
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as con:
+                con.execute("pragma query_only = 1")
+                con.execute("select run_id, thread_id, status, requested_at from orchestration_v2_projection_runs limit 0")
+                con.execute("select thread_id, project_id, title, updated_at from orchestration_v2_projection_threads limit 0")
+                result["visibility"] = "compatible"
+                if include_turns:
+                    result["turns"] = detect_turn_anomalies(
+                        con, now=now, silent_min=silent_min, zombie_min=zombie_min,
+                        context_warn_tokens=context_warn_tokens, context_max_tokens=context_max_tokens,
+                        context_warn_items=context_warn_items, context_max_items=context_max_items,
+                        child_pending_frozen_min=child_pending_frozen_min,
+                        child_bg_task_hung_min=child_bg_task_hung_min,
+                        oom_window_hours=oom_window_hours,
+                    )
+        except (sqlite3.Error, OSError):
+            result["visibility"] = "unverified"
+            if include_turns:
+                result["turns"] = {"status": "unverified", "counts": {}, "samples": [], "warnings": []}
+    elif include_turns:
+        result["turns"] = {"status": "missing", "counts": {}, "samples": [], "warnings": []}
+    updater, updater_nightly = _read_updater(home, result["version"])
+    # Scope outcomes from a different offered nightly so a failed unbuilt nightly never
+    # mislabels a healthy active build as broken for consumers reading t3.updater alone.
+    if updater_nightly is not None and updater_nightly.get("applies_to_active") is False:
+        result["updater"] = f"other_nightly_{updater}"
+    else:
+        result["updater"] = updater
+    if updater_nightly is not None:
+        result["updater_nightly"] = updater_nightly
+    return result
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Read local T3 compatibility metadata and optional turn health.")
+    ap.add_argument("--turns", action="store_true", help="Include additive metadata-only turn, context, and child-wait health.")
+    ap.add_argument("--silent-min", type=int, default=DEFAULT_SILENT_MIN, help="Minutes quiet before active run is stalled.")
+    ap.add_argument("--zombie-min", type=int, default=DEFAULT_ZOMBIE_MIN, help="Minutes quiet before active run is zombie.")
+    ap.add_argument("--context-warn-tokens", type=int, default=DEFAULT_CONTEXT_WARN_TOKENS, help="Uncompacted token count warning threshold.")
+    ap.add_argument("--context-max-tokens", type=int, default=DEFAULT_CONTEXT_MAX_TOKENS, help="Uncompacted token count failure threshold.")
+    ap.add_argument("--context-warn-items", type=int, default=DEFAULT_CONTEXT_WARN_ITEMS, help="Uncompacted item count warning threshold.")
+    ap.add_argument("--context-max-items", type=int, default=DEFAULT_CONTEXT_MAX_ITEMS, help="Uncompacted item count failure threshold.")
+    ap.add_argument("--child-pending-frozen-min", type=int, default=DEFAULT_CHILD_PENDING_FROZEN_MIN, help="Minutes a delegated child with pending requests may wait before frozen.")
+    ap.add_argument("--child-bg-task-hung-min", type=int, default=DEFAULT_CHILD_BG_TASK_HUNG_MIN, help="Minutes a waiting thread's pending background task may run before hung.")
+    ap.add_argument("--oom-window-hours", type=int, default=DEFAULT_OOM_WINDOW_HOURS, help="Hours lookback for unrecovered structured OOM crash runs.")
+    args = ap.parse_args(argv)
+    print(json.dumps(probe(
+        Path.home(), include_turns=args.turns, silent_min=args.silent_min, zombie_min=args.zombie_min,
+        context_warn_tokens=args.context_warn_tokens, context_max_tokens=args.context_max_tokens,
+        context_warn_items=args.context_warn_items, context_max_items=args.context_max_items,
+        child_pending_frozen_min=args.child_pending_frozen_min,
+        child_bg_task_hung_min=args.child_bg_task_hung_min,
+        oom_window_hours=args.oom_window_hours,
+    )))
+
+
+if __name__ == "__main__":
+    main()

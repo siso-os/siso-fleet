@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Compare a set of files with changes in other local Git worktrees."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def git(root, *args):
+    # As in siso-brief, ignore Git hook overrides and keep the scan local.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", *args],
+            cwd=root, env=env, capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError(f"git {args[0]} unavailable or timed out") from None
+    if result.returncode:
+        raise ValueError(f"git {args[0]} failed")
+    return os.fsdecode(result.stdout)
+
+
+def worktrees(root):
+    records = git(root, "worktree", "list", "--porcelain", "-z")
+    for record in records.split("\0\0"):
+        fields = record.split("\0")
+        if not record or "bare" in fields:
+            continue
+        path = Path(fields[0].removeprefix("worktree "))
+        head = next((s[5:] for s in fields if s.startswith("HEAD ")), None)
+        yield path, head
+
+
+def identity(root):
+    # Include the prefix so a stale registration inside another worktree
+    # cannot silently fall back to its parent checkout.
+    return git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-prefix")
+
+
+def dirty(root, paths=()):
+    # Disabling rename detection exposes both endpoints as independent paths.
+    records = git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--no-ahead-behind",
+                  "--untracked-files=all", "--ignore-submodules=all", "--", *paths)
+    changes = {}
+    for record in records.split("\0"):
+        if not record:
+            continue
+        xy, path = record[:2], record[3:]
+        if xy == "??":
+            reasons = ["untracked"]
+        elif "U" in xy or xy in ("AA", "DD"):
+            reasons = ["unmerged"]
+        else:
+            reasons = [why for code, why in zip(xy, ("staged", "unstaged")) if code != " "]
+        changes[path] = reasons
+    return changes
+
+
+def committed(root, base, head, paths=()):
+    if head == base:
+        return set()
+    names = git(root, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff",
+                "--no-textconv", "--ignore-submodules=all", base, head, "--", *paths)
+    return set(names.split("\0")) - {""}
+
+
+def compare(root, ours, head, other, peer_head, common, args):
+    if other.resolve() != other or identity(other) != common:
+        raise ValueError("worktree root or repository mismatch")
+
+    targets = ours.copy()
+    error = None
+    base = None
+    if args.commits and head != peer_head:
+        try:
+            if not head or not peer_head:
+                raise ValueError("missing worktree HEAD")
+            bases = git(root, "merge-base", "--all", head, peer_head).splitlines()
+            if len(bases) != 1:
+                raise ValueError("no unique merge base")
+            base = bases[0]
+            if not args.files:
+                for path in committed(root, base, head):
+                    targets[path] = targets.get(path, []) + ["committed"]
+        except ValueError as exc:
+            error = str(exc)
+
+    # Bound argv for large change sets. Always intersect exactly, even if a file
+    # in this checkout is a directory in the peer.
+    paths = list(targets) if sum(len(os.fsencode(p)) + 1 for p in targets) < 65536 else []
+    theirs = {}
+    if targets:
+        try:
+            theirs = dirty(other, paths)
+            if base:
+                for path in committed(root, base, peer_head, paths):
+                    theirs.setdefault(path, []).append("committed")
+        except ValueError as exc:
+            error = str(exc)
+    matches = [dict(worktree=str(other), path=p, local=targets[p], peer=theirs[p])
+               for p in sorted(targets.keys() & theirs.keys())]
+    return matches, error
+
+
+def scan(args):
+    root = Path(git(args.repo, "rev-parse", "--show-toplevel").removesuffix("\n"))
+    common = identity(root)
+    trees = dict(worktrees(root))
+    if root not in trees:
+        raise ValueError("selected checkout missing from worktree list")
+    head = trees.pop(root)
+    if args.files:
+        for name in args.files:
+            path = Path(name)
+            if path.is_absolute() or ".." in path.parts or not path.parts or (root / path).is_dir():
+                raise ValueError("expected a repository-relative file")
+        ours = {str(Path(name)): ["named"] for name in args.files}
+    else:
+        ours = dirty(root)
+
+    matches, unchecked = [], []
+    for other, peer_head in trees.items():
+        try:
+            found, error = compare(root, ours, head, other, peer_head, common, args)
+            matches.extend(found)
+        except (OSError, RuntimeError, ValueError) as exc:
+            error = str(exc) if isinstance(exc, ValueError) else "unavailable worktree"
+        if error:
+            unchecked.append(dict(worktree=str(other), reason=error))
+    return dict(repo=str(root), checked=len(trees) - len(unchecked), unchecked=unchecked,
+                matches=matches, complete=not unchecked)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Exit 0 clear, 1 overlaps, 2 incomplete or invalid.")
+    parser.add_argument("--repo", type=Path, default=".", help="checkout or subdirectory")
+    parser.add_argument("files", nargs="*", help="literal repo-relative files (default: current changes)")
+    parser.add_argument("--path", action="append", default=[], help="another file, repeatable")
+    parser.add_argument("--current", action="store_true", help="use current Git changes (default without files)")
+    parser.add_argument("--commits", action="store_true", help="include net committed changes since each merge base")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    args.files += args.path
+    if args.current and args.files:
+        parser.error("choose --current or named files")
+    try:
+        data = scan(args)
+    except (OSError, ValueError) as exc:
+        error = str(exc) if isinstance(exc, ValueError) else "unavailable checkout"
+        print(json.dumps(dict(complete=False, error=error)) if args.json else error, file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(data))
+    else:
+        for m in data["matches"]:
+            print(f'{json.dumps(m["path"])} ({", ".join(m["local"])})  '
+                  f'{json.dumps(m["worktree"])} ({", ".join(m["peer"])})')
+        for item in data["unchecked"]:
+            print(f'unchecked  {json.dumps(item["worktree"])}  {item["reason"]}')
+        result = "incomplete" if data["unchecked"] else "complete"
+        print(f'{result}  {data["checked"]} worktrees checked, {len(data["matches"])} overlaps found')
+    return 2 if data["unchecked"] else int(bool(data["matches"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

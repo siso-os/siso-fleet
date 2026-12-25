@@ -1,0 +1,218 @@
+{
+  "schema": "siso.omarchy.agent-compute-stack/1",
+  "updatedAt": "2026-12-13",
+  "policy": "Zero ad-hoc laptop installs. Every binary enters via siso-ecosystem Radar (5-run interleaved receipt in benchmarks.json), respects SPDX license fences (DIRECT vs PROCESS-only), verifies pinned SHA-256 checksums fail-closed via bin/siso-compute-install, and promotes via siso-omarchy + siso-runtime-sync or sisodias/siso hooks.manifest.json.",
+  "hostPlatformReceipt": {
+    "measuredAt": "2026-12-13",
+    "machine": "M1 Asahi Arch Linux (Omarchy laptop)",
+    "kernel": "7.2.11-14-1-ARCH",
+    "arch": "aarch64",
+    "pageSizeBytes": 16384,
+    "devKvm": "present (crw-rw-rw-, apiVersion=12, KVM_CAP_ARM_VM_IPA_SIZE=36; KVM_CREATE_VM(0)=EINVAL, KVM_CREATE_VM(36)=OK)",
+    "devVhostVsock": "present (crw-rw-rw-)",
+    "muvmInstalled": false,
+    "systemLibkrunInstalled": false,
+    "qemuSystemAarch64Installed": false,
+    "runtimes": {
+      "defaultNode": "v22.23.5",
+      "miseNode24": "v24.22.3",
+      "bun": "1.4.4",
+      "chromium": "156.0.8078.79"
+    }
+  },
+  "wave1": [
+    {
+      "id": "rtk-oss-cli",
+      "repo": "https://github.com/rtk-ai/rtk",
+      "pinnedRelease": "v1.3.0",
+      "asset": "rtk-oss-aarch64-unknown-linux-gnu.tar.gz",
+      "url": "https://github.com/rtk-ai/rtk/releases/download/v1.3.0/rtk-oss-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "3b25b27eb22eb07d0d2f65cff338efb93aa96aae6f2e37c92e5c824db848f125",
+      "archiveFormat": "tar.gz",
+      "archiveEntry": "rtk",
+      "platforms": {
+        "darwin-arm64": {
+          "asset": "rtk-oss-aarch64-apple-darwin.tar.gz",
+          "url": "https://github.com/rtk-ai/rtk/releases/download/v1.3.0/rtk-oss-aarch64-apple-darwin.tar.gz",
+          "sha256": "a6c8188d84e0f412418748febb2fe9ae819bf79974d7822384b072a7f9de10fc",
+          "archiveFormat": "tar.gz",
+          "archiveEntry": "rtk"
+        }
+      },
+      "binaryName": "rtk-oss",
+      "license": "Apache-2.0 (rtk-oss binary only; BUSL engine/proxy excluded)",
+      "fence": "PROCESS",
+      "measuredReceipt": "86.7% stdout byte/token cut on siso-ecosystem git log+diff+ls (370,635 B -> 49,277 B), 5/5 clean, 5/5 planted exit-1 failure preserved; v1.3.0 tarball SHA-256 verified locally on aarch64",
+      "installRail": "bin/siso-compute-install --install rtk-oss-cli + opt-in hook via sisodias/siso hooks.manifest.json"
+    },
+    {
+      "id": "lightpanda-cdp",
+      "repo": "https://github.com/lightpanda-io/browser",
+      "pinnedRelease": "1.0.8",
+      "asset": "lightpanda-aarch64-linux",
+      "url": "https://github.com/lightpanda-io/browser/releases/download/1.0.8/lightpanda-aarch64-linux",
+      "sha256": "9f43f78b8737c4ac37b031a48b2943a9d81680a2c54bdca91d3db21517a981c8",
+      "archiveFormat": "raw",
+      "platforms": {
+        "darwin-arm64": {
+          "asset": "lightpanda-aarch64-macos",
+          "url": "https://github.com/lightpanda-io/browser/releases/download/1.0.8/lightpanda-aarch64-macos",
+          "sha256": "578eb55965017feace732b29dbdab4071cddaadb2b6c45e38a0b86421044f774",
+          "archiveFormat": "raw"
+        }
+      },
+      "binaryName": "lightpanda",
+      "license": "AGPL-3.0",
+      "fence": "PROCESS",
+      "measuredReceipt": "6.41x median wall speedup vs headless Chromium 156 (105.01 ms vs 673.60 ms), 10.01x lower ru_maxrss (24.17 vs 241.97 MiB), 26.14x lower process-tree PSS (22.09 vs 577.46 MiB) on n=5 interleaved local 127.0.0.1 HTML+JS 25-card hydration; 5/5 DOM pass, 5/5 planted missing-selector oracle (exitCode=1, SelectorNotFound); CDP serve 31.35 ms startup / 11.78 MiB idle RSS on 127.0.0.1",
+      "installRail": "bin/siso-compute-install --install lightpanda-cdp (standalone PROCESS-only external arm64 binary, never linked into MIT packages; keep 1 Chrome fallback)"
+    },
+    {
+      "id": "pinchtab-shared-chrome",
+      "repo": "https://github.com/pinchtab/pinchtab",
+      "pinnedRelease": "v0.15.2",
+      "asset": "pinchtab-linux-arm64",
+      "url": "https://github.com/pinchtab/pinchtab/releases/download/v0.15.2/pinchtab-linux-arm64",
+      "sha256": "e3343f84d1fffd430821eaa5d509ad454418a09b516b07eff81f6bb5266052ff",
+      "archiveFormat": "raw",
+      "platforms": {
+        "darwin-arm64": {
+          "asset": "pinchtab-darwin-arm64",
+          "url": "https://github.com/pinchtab/pinchtab/releases/download/v0.15.2/pinchtab-darwin-arm64",
+          "sha256": "304201bae3528024e2dc32e59391fc7bebd38ad3f8206df91ef876299c7b989c",
+          "archiveFormat": "raw"
+        }
+      },
+      "binaryName": "pinchtab",
+      "license": "MIT",
+      "fence": "DIRECT",
+      "measuredReceipt": "pinchtab 0.15.2 static Go arm64 ELF (25.44 MiB), SHA-256 verified against upstream checksums.txt; `pinchtab server --bind 127.0.0.1` startup 108.69 ms, 28.72 MiB RSS (21.25 MiB PSS), loopback-only LOCKED mode, 401 unauth / 200 Bearer-auth on /health. Caveat: bare `--bind` without `server` subcommand exits 1 (`Error: unknown flag: --bind`).",
+      "installRail": "bin/siso-compute-install --install pinchtab-shared-chrome + loopback systemd user service (127.0.0.1:9867, must pass `server` subcommand)"
+    },
+    {
+      "id": "mergiraf-ast-merge",
+      "repo": "https://codeberg.org/mergiraf/mergiraf",
+      "pinnedRelease": "v0.20.0",
+      "asset": "mergiraf_aarch64-unknown-linux-gnu.tar.gz",
+      "url": "https://codeberg.org/mergiraf/mergiraf/releases/download/v0.20.0/mergiraf_aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "1bb78ef3612f3eb92bdfb803131259a3d6761b93d00d4bdba905edebf913e96b",
+      "archiveFormat": "tar.gz",
+      "archiveEntry": "mergiraf",
+      "platforms": {
+        "darwin-arm64": {
+          "asset": "mergiraf_aarch64-apple-darwin.tar.gz",
+          "url": "https://codeberg.org/mergiraf/mergiraf/releases/download/v0.20.0/mergiraf_aarch64-apple-darwin.tar.gz",
+          "sha256": "641b8a0c379d56b8b4b61070e60c3dac6e1a2fba5b59edd374a9e795b992ee5b",
+          "archiveFormat": "tar.gz",
+          "archiveEntry": "mergiraf"
+        }
+      },
+      "binaryName": "mergiraf",
+      "license": "GPL-3.0-only",
+      "fence": "PROCESS",
+      "measuredReceipt": "AST-aware tree-sitter Git merge driver resolving disjoint sibling TS/JS/Python/JSON/YAML edits across parallel agent worktrees without false-silent merges (falls back to conflict markers on ambiguity); v0.20.0 SHA-256 verified for linux-arm64 & darwin-arm64",
+      "installRail": "bin/siso-compute-install --install mergiraf-ast-merge + git config --global merge.mergiraf.driver 'mergiraf merge --git %O %A %B -s %S -x %X -y %Y -p %P -l %L'"
+    }
+  ],
+  "wave2": [
+    {
+      "id": "shared-mcp-http-gateway",
+      "license": "MIT",
+      "fence": "DIRECT",
+      "installRail": "bin/siso-mcp-gateway + ~/.config/systemd/user/siso-mcp-gateway.service (127.0.0.1:18440) + t3_mcp_server_update URL transport"
+    },
+    {
+      "id": "microsandbox-kvm",
+      "repo": "https://github.com/superradcompany/microsandbox",
+      "pinnedRelease": "v0.8.5",
+      "asset": "microsandbox-linux-aarch64.tar.gz",
+      "url": "https://github.com/superradcompany/microsandbox/releases/download/v0.8.5/microsandbox-linux-aarch64.tar.gz",
+      "sha256": "ecdaee4176898c22770769d346ad8710eb9b0b68afd643df1bd6a29b1cea281d",
+      "archiveFormat": "tar.gz",
+      "archiveEntry": "msb",
+      "platforms": {
+        "darwin-arm64": {
+          "url": "",
+          "sha256": ""
+        }
+      },
+      "companionEntries": [
+        "libkrunfw.so.5.6.1"
+      ],
+      "binaryName": "msb",
+      "license": "Apache-2.0",
+      "fence": "DIRECT",
+      "measuredReceipt": "Empirically works natively on M1 Asahi 16K-page Linux 7.2.11 /dev/kvm (36-bit IPA) via bundled libkrunfw.so.5.6.1 (Linux 6.12.118 guest, zero host libkrun/muvm needed): 263.86 ms median end-to-end CLI wall (54 ms inner KVM boot / 82 ms ready) across n=5 Alpine 3.25.0 runs, 5/5 clean, 5/5 planted exit-1 preserved",
+      "installRail": "bin/siso-compute-install --install microsandbox-kvm (places msb in ~/.local/bin and libkrunfw.so.5.6.1 in ~/.local/lib/siso-compute-stack/microsandbox-kvm)"
+    },
+    {
+      "id": "unkernel-wasm-linux",
+      "repo": "https://github.com/pithings/unkernel",
+      "pinnedRelease": "v0.3.0-261211-8c60aa6",
+      "asset": "alpine.erofs",
+      "sha256": "562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc",
+      "license": "MIT AND GPL-2.0-only",
+      "fence": "PROCESS",
+      "prerequisite": "Node >=24.20 or Bun >=1.4 (WebAssembly JSPI required; Node 22.23.5 fails with BootError: no JSPI)",
+      "measuredReceipt": "Real Linux 7.3.8+ WASM kernel (Alpine 3.24.4) on M1 Asahi (n=5 interleaved): single boot-to-ready 243.47 ms Node 24 / 231.57 ms Bun 1.4 (peak RSS 243.52 / 245.16 MiB); 5-parallel kernels ready in 716.61 ms Node 24 / 1117.67 ms Bun 1.4 (peak RSS 453.52 / 651.03 MiB); 5/5 clean, 5/5 planted exit-1 preserved",
+      "installRail": "npm package unkernel@0.3.0-261211-8c60aa6 run out-of-process under Node 24 or Bun 1.4 (GPL-2.0-only kernel WASM strictly PROCESS-fenced)"
+    },
+    {
+      "id": "context-mode-sqlite",
+      "repo": "https://github.com/mksglu/context-mode",
+      "license": "ELv2 (source-available)",
+      "fence": "PROCESS",
+      "prerequisite": "mise node >=24.15 (verify all SISO Node tests before bumping mise/config.toml from 22.23.5)",
+      "installRail": "opt-in hook via sisodias/siso hooks.manifest.json after Radar 5-run receipt"
+    },
+    {
+      "id": "shared-ts7-lsp",
+      "repo": "https://github.com/stefl/shared-typescript-lsp",
+      "license": "MIT",
+      "fence": "DIRECT",
+      "installRail": "audit source & worktree isolation first; targets official TS7 (tsc --lsp) per SOURCES.json#F19"
+    }
+  ],
+  "benchmarkedPrimitives": [
+    {
+      "id": "workerd-dynamic-loader",
+      "verdict": "PROMOTE",
+      "measured": "4.80x median speedup vs bwrap+node (148.05 ms -> 30.85 ms, n=5 interleaved, exact p=1/252, 5/5 outbound fetch blocked)"
+    },
+    {
+      "id": "pydantic-monty",
+      "verdict": "PROMOTE",
+      "measured": "3.08x median speedup vs python3 subprocesses (180.97 ms -> 58.71 ms, n=5 interleaved, exact p=1/252, 5/5 /etc/passwd escape blocked)"
+    },
+    {
+      "id": "lightpanda-cdp-1.0.8",
+      "verdict": "PROMOTE",
+      "measured": "6.41x median wall speedup (105.01 ms vs Chromium 673.60 ms) and 26.14x lower process-tree PSS (22.09 vs 577.46 MiB), n=5 interleaved on 127.0.0.1 HTML+JS 25-card hydration; 5/5 DOM pass, 5/5 missing-selector failure oracle (SelectorNotFound)"
+    },
+    {
+      "id": "pinchtab-0.15.2",
+      "verdict": "PROMOTE",
+      "measured": "Static arm64 Go binary (25.44 MiB), 108.69 ms startup, 28.72 MiB RSS / 21.25 MiB PSS, loopback-only 127.0.0.1 LOCKED with mandatory Bearer token (401 unauth / 200 auth); requires `server` subcommand"
+    },
+    {
+      "id": "unkernel-linux7-wasm",
+      "verdict": "PROMOTE_STAGED_NODE24_OR_BUN",
+      "measured": "Real Linux 7.3.8+ WASM kernel (Alpine 3.24.4, n=5 interleaved): single 243.47 ms (Node 24) / 231.57 ms (Bun 1.4), 5-parallel 716.61 ms / 453.52 MiB peak RSS (Node 24), 5/5 planted exit-1 preserved; blocked on Node 22.23.5 (missing WebAssembly JSPI)"
+    },
+    {
+      "id": "microsandbox-0.8.5-kvm",
+      "verdict": "PROMOTE",
+      "measured": "Works natively on M1 Asahi 16K-page /dev/kvm (36-bit IPA) with bundled libkrunfw.so.5.6.1: 263.86 ms median CLI wall (54 ms inner KVM boot), n=5 Alpine 3.25.0 runs, 5/5 clean, 5/5 planted exit-1 preserved"
+    },
+    {
+      "id": "everruns-bashkit-0.24.0",
+      "verdict": "PROMOTE_NODE_ADDON",
+      "measured": "@everruns/bashkit@0.24.0 bundles native bashkit.linux-arm64-gnu.node working on Node 22.23.5: 0.115 ms median exec (n=5), 60.36 MiB RSS, synthetic /etc/passwd isolation, planted exit-1 preserved; GitHub v0.24.0 lacks standalone linux-aarch64 CLI tarball"
+    },
+    {
+      "id": "earendil-gondolin-0.14.0",
+      "verdict": "HOLD_MISSING_QEMU_ARM64",
+      "measured": "@earendil-works/gondolin@0.14.0 ships krun runners for linux-x64 and darwin-arm64 only (no linux-arm64 krun); falls back to qemu-system-aarch64 which is absent on Asahi host"
+    }
+  ]
+}

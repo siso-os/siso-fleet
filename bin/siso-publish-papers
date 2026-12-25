@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Publish only validated public owner briefs. SISO queries and checkouts stay local."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+
+
+def mini_host():
+    """The Mini's ssh host, from the private overlay. install-paper-brief.sh copies this file alone into ~/.local/bin,
+    so without a fleet_overlay.py beside it, ask the checkouts the fleet keeps."""
+    share, projects = Path.home() / ".local/share/siso-os-live/bin", Path.home() / "Projects/siso-os/bin"
+    for place in (Path(__file__).resolve().parent, share, projects):
+        if (place / "fleet_overlay.py").is_file():
+            host = runpy.run_path(str(place / "fleet_overlay.py"))["load"]("siso-publish-papers").get("host")
+            if host:
+                return host
+    return "mac-mini"
+
+
+def publish(mini):
+    home = Path.home().resolve()
+    dest = home / ".local/share/siso-brief"
+    if dest.resolve() != dest or not (dest / ".installed-by-siso-os").is_file():
+        raise ValueError("Install siso-brief before publishing")
+    # Share the reader's strict schema and version checks. No checkout or query is passed to either tool.
+    validate = runpy.run_path(str(dest / "scripts/siso-brief"))["validate_papers"]
+    raw = subprocess.check_output([home / ".local/bin/siso-papers", "owners", "--json"],
+                                  cwd=home, timeout=60, stderr=subprocess.DEVNULL)
+    if len(raw) > 524288:
+        raise ValueError("Owner report exceeds the brief budget")
+    data = validate(raw)
+    content = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+    with tempfile.NamedTemporaryFile(dir=dest, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, dest / "owners.json")
+        finally:
+            tmp.unlink(missing_ok=True)
+    if mini:
+        # Only the checksum enters the command. Atomically replace after the full body arrives.
+        receive = """set -eu
+export GIT_PAGER=cat PAGER=cat LESS=-FRX
+umask 077
+cd "$HOME/.local/share/siso-brief"
+test -f .installed-by-siso-os
+tmp=$(mktemp .owners.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+test "$(shasum -a 256 "$tmp" | cut -d' ' -f1)" = %s
+mv -f "$tmp" owners.json""" % hashlib.sha256(content).hexdigest()
+        # Preserves stdin: serialized owner briefs are streamed on stdin.
+        subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+                        mini_host(), receive], input=content, check=True, timeout=25, cwd=home,
+                       env=dict(os.environ, GIT_PAGER="cat", PAGER="cat", LESS="-FRX"))
+    print(f"Published {len(data['owners'])} owner briefs, {len(content)} bytes, health {data['health']}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mini", action="store_true", help="also update the operator's linked Mini over SSH")
+    try:
+        publish(parser.parse_args().mini)
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, subprocess.SubprocessError,
+            OverflowError, RecursionError, RuntimeError):
+        sys.exit("Paper publication failed. Check the collector, siso-brief installation and optional Mini connection.")

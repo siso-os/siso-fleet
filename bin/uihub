@@ -1,0 +1,79 @@
+#!/usr/bin/env sh
+# siso-runtime-sync: copy
+# The SISO UI Hub from any folder: search the catalogue and the owner's picks, show an item, save a pick. Source: packages/ui in sisodias/siso.
+# It uses a SISO checkout when this machine has one (the same places, in the same order, as CHECKOUTS in
+# kit/skills/siso-ui/scripts/hub.py). Without one it keeps a small sparse copy in ~/.cache/siso-ui/hub: enough
+# for find, show and brief, no pictures or app code, refreshed at most once a day.
+set -eu
+
+for dir in "${SISO_UI_HUB:-}" \
+  "$HOME/SISO_Workspace/_data/worktrees/siso/live/packages/ui" \
+  "$HOME/SISO_Workspace/_data/worktrees/siso/main/packages/ui" \
+  "$HOME/Projects/siso/packages/ui"; do
+  if [ -n "$dir" ] && [ -f "$dir/bin/uihub" ]; then
+    exec python3 "$dir/bin/uihub" "$@"
+  fi
+done
+
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/siso-ui"
+own="$cache/hub"
+hub="$own/packages/ui"
+stamp="$cache/hub.checked"
+url="${SISO_UI_REPO:-https://github.com/sisodias/siso}"
+
+patterns() {
+  cat <<'EOF'
+/packages/ui/bin/
+/packages/ui/surfaces/
+/packages/ui/principles/
+/packages/ui/verticals/
+/packages/ui/_reference/shadcn/manifest.json
+/packages/ui/_reference/shadcn/previews/index.json
+/packages/ui/intake/*.json
+/packages/ui/catalogue/*.json
+/packages/ui/catalogue/curated/picks.jsonl
+/packages/ui/catalogue/curated/scout/candidates.jsonl
+/packages/ui/sources/*.json
+/packages/ui/sources/*.jsonl
+!/packages/ui/sources/library-inventory.json
+/packages/ui/sources/21st/*.json
+/packages/ui/sources/21st/*.jsonl
+/packages/ui/sources/registries/*.jsonl
+/packages/ui/sources/shells/templates.json
+/packages/ui/packages/**/*.json
+/packages/ui/packages/**/*.css
+/packages/ui/packages/**/*.js
+/packages/ui/packages/**/*.mjs
+/packages/ui/packages/**/*.jsx
+/packages/ui/packages/**/*.ts
+/packages/ui/packages/**/*.tsx
+/packages/ui/packages/**/*.html
+/packages/ui/packages/**/*.md
+EOF
+}
+
+if [ ! -f "$hub/bin/uihub" ]; then
+  echo "uihub: no SISO checkout on this machine; fetching a small copy into $own (once)" >&2
+  mkdir -p "$cache"
+  new="$cache/hub.new.$$"
+  trap 'rm -rf "$new"' EXIT INT TERM
+  if ! { git clone --quiet --depth 1 --filter=blob:none --sparse --no-checkout "$url" "$new" \
+         && patterns | git -C "$new" sparse-checkout set --no-cone --stdin \
+         && git -C "$new" checkout --quiet; }; then
+    echo "uihub: could not fetch $url (sign git in to GitHub, or set SISO_UI_HUB to a packages/ui folder)" >&2
+    exit 127
+  fi
+  if [ ! -f "$new/packages/ui/bin/uihub" ]; then
+    echo "uihub: $url has no packages/ui/bin/uihub" >&2
+    exit 127
+  fi
+  rm -rf "$own"
+  mv "$new" "$own" 2>/dev/null || [ -f "$hub/bin/uihub" ]  # another uihub may have got there first
+  touch "$stamp"
+elif [ -z "$(find "$stamp" -mtime -1 2>/dev/null)" ]; then
+  touch "$stamp"  # before the fetch: offline, this tries once a day and not on every call
+  if ! { git -C "$own" fetch --quiet --depth 1 origin HEAD && git -C "$own" checkout --quiet --detach FETCH_HEAD; }; then
+    echo "uihub: could not refresh $own; using the copy from the last fetch" >&2
+  fi
+fi
+exec python3 "$hub/bin/uihub" "$@"

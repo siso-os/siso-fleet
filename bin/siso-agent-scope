@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# siso-agent-scope: run one agent (or any heavy command) in its own bounded systemd user scope under siso-agents.slice.
+#   siso-agent-scope [--dry-run] [--name NAME] [--memory-high 2G] [--memory-max 3G] -- COMMAND [ARGS...]
+# The kernel reclaims the scope at MemoryHigh, kills only it at MemoryMax (OOMPolicy=kill), and the slice's lower
+# CPU/IO weight keeps Hyprland, PipeWire and T3 responsive. On macOS, or without a user systemd, it refuses unless
+# SISO_AGENT_SCOPE_PASSTHROUGH=1 (then it execs COMMAND unbounded and says so on stderr).
+# Env defaults: SISO_AGENT_MEMORY_HIGH (2G), SISO_AGENT_MEMORY_MAX (3G). Check: systemctl --user list-units 'siso-agent-*'
+set -euo pipefail
+export GIT_PAGER=cat PAGER=cat LESS=-FRX
+high=${SISO_AGENT_MEMORY_HIGH:-2G}; max=${SISO_AGENT_MEMORY_MAX:-3G}; name=""; dry=0
+usage() { sed -n '2,3p' "$0" | sed 's/^# //' >&2; exit 2; }
+size_ok() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)?[KMGT]?$|^[0-9]{1,2}%$ ]]; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry=1 ;;
+    --name) name=${2:-}; shift ;;
+    --memory-high) high=${2:-}; shift ;;
+    --memory-max) max=${2:-}; shift ;;
+    --) shift; break ;;
+    -h|--help) usage ;;
+    *) echo "siso-agent-scope: unknown option $1" >&2; usage ;;
+  esac
+  shift
+done
+[ $# -gt 0 ] || usage
+size_ok "$high" && size_ok "$max" || { echo "siso-agent-scope: memory sizes look like 2G, 3072M or 40%" >&2; exit 2; }
+[ -n "$name" ] || name=$(basename -- "$1")
+name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.-' '-' | cut -c1-40)
+unit="siso-agent-${name}-$$"
+argv=(systemd-run --user --scope --quiet --collect "--unit=$unit" --slice=siso-agents.slice
+      -p "MemoryHigh=$high" -p "MemoryMax=$max" -p OOMPolicy=kill -- "$@")
+if [ "$dry" = 1 ]; then printf '%q ' "${argv[@]}"; echo; exit 0; fi
+user_systemd() {
+  [ "$(uname -s)" = Linux ] && command -v systemd-run >/dev/null 2>&1 \
+    && systemctl --user show-environment >/dev/null 2>&1
+}
+if ! user_systemd; then
+  if [ "${SISO_AGENT_SCOPE_PASSTHROUGH:-0}" = 1 ]; then
+    echo "siso-agent-scope: no user systemd here; running UNBOUNDED by request" >&2
+    exec "$@"
+  fi
+  echo "siso-agent-scope: no user systemd here; refusing (SISO_AGENT_SCOPE_PASSTHROUGH=1 runs unbounded)" >&2
+  exit 69
+fi
+exec "${argv[@]}"

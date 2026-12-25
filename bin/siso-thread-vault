@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+# siso-runtime-sync: link (the handbook names it)
+"""siso-thread-vault: lossless T3 & Codex thread vault + sub-10ms FTS5 search.
+
+Captures every T3 Code thread the fence allows (threads + messages + turn_items tool/diff
+summaries) and Codex thread into compressed immutable bundles + a secret-redacted
+SQLite FTS5 catalog (`~/.local/share/siso-thread-vault/catalog.sqlite`) and syncs
+additively (never deleting) onto the Mac Mini external drive:
+  /Volumes/SISO-STORAGE-VAULT/SISO-VAULT/thread-vault/<laptop|mini>/
+
+Walls enforced at source:
+- The fence: a seat, workspace or provider that the private overlay names (bin-siso-thread-vault.json, `fence`) is NEVER
+  exported. A private checkout with no fence refuses to ingest.
+- Secret redaction: PEM keys, API tokens, JWTs, Bearer headers, and URL credentials
+  are redacted before inserting into the FTS5 index.
+- Zero destructive pruning of live T3 threads (every thread stays
+  in T3's sidebar; `compact-offline` only runs `wal_checkpoint(TRUNCATE)` + `VACUUM INTO`
+  when 0 open FDs hold the DB).
+
+Commands:
+  siso-thread-vault ingest [--t3-db PATH] [--codex-db PATH] [--limit N] [--quiet] [--json]
+  siso-thread-vault search <QUERY> [--limit 20] [--house HOUSE] [--remote] [--json]
+  siso-thread-vault show <THREAD_ID_OR_PREFIX> [--turns] [--json]
+  siso-thread-vault sync [--dry-run] [--quiet] [--json]
+  siso-thread-vault stats [--json]
+  siso-thread-vault compact-offline [--db PATH] [--apply] [--json]
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+HOME = Path.home()
+MAC = platform.system() == "Darwin"
+MACHINE = os.environ.get("SISO_THREAD_VAULT_MACHINE") or ("mini" if MAC else "laptop")
+VOLUME = "/Volumes/SISO-STORAGE-VAULT"
+EXT_ROOT = os.environ.get("SISO_THREAD_VAULT_EXT_ROOT", f"{VOLUME}/SISO-VAULT/thread-vault")
+LOCAL_DIR = Path(os.environ.get("SISO_THREAD_VAULT_DIR", str(HOME / ".local" / "share" / "siso-thread-vault")))
+
+ROOT = Path(__file__).resolve().parent.parent
+
+sys.path.insert(0, str(ROOT) + "/tools")
+from control_plane.overlay import load_overlay_json  # noqa: E402
+
+PRIVATE = load_overlay_json("factory/overlay/bin-siso-thread-vault.json", {})
+HOST = os.environ.get("TRANSCRIPT_VAULT_HOST", PRIVATE.get("host", "mac-mini"))
+FENCE_RE = re.compile(PRIVATE.get("fence") or r"(?!)", re.I)  # no fence: matches nothing
+HOUSES = {name: re.compile(pattern, re.I) for name, pattern in PRIVATE.get("houses", {}).items()}
+
+
+def house_of(text: str) -> str:
+    return next((name for name, pattern in HOUSES.items() if pattern.search(text)), "siso")
+
+
+SECRET_RES = [
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{25,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]{18,}=*"),
+    re.compile(r"://([^/\s:@]+):([^/\s@]+)@"),
+]
+
+
+def redact(text: str) -> str:
+    if not text:
+        return ""
+    s = text
+    s = SECRET_RES[0].sub("[REDACTED_PRIVATE_KEY]", s)
+    s = SECRET_RES[1].sub("[REDACTED_TOKEN]", s)
+    s = SECRET_RES[2].sub("[REDACTED_JWT]", s)
+    s = SECRET_RES[3].sub(r"\1[REDACTED_BEARER]", s)
+    s = SECRET_RES[4].sub(r"://\1:[REDACTED_PASS]@", s)
+    return s
+
+
+def uid_for(source: str, thread_id: str) -> str:
+    tail = re.sub(r"[^A-Za-z0-9._-]+", "-", thread_id)[-64:].strip("-.")
+    h = hashlib.sha256(f"{source}:{thread_id}".encode("utf-8")).hexdigest()[:12]
+    return f"{source}-{tail}-{h}" if tail else f"{source}-{h}"
+
+
+def open_catalog(base_dir: Path | None = None) -> sqlite3.Connection:
+    root = base_dir or LOCAL_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    db_path = root / "catalog.sqlite"
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            val TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS threads (
+            thread_uid TEXT PRIMARY KEY,
+            machine TEXT NOT NULL,
+            house TEXT NOT NULL,
+            source TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            workspace TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            msg_count INTEGER NOT NULL DEFAULT 0,
+            turn_count INTEGER NOT NULL DEFAULT 0,
+            bundle_rel TEXT NOT NULL DEFAULT '',
+            bundle_sha256 TEXT NOT NULL DEFAULT '',
+            raw_bytes INTEGER NOT NULL DEFAULT 0,
+            vaulted_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_threads_tid ON threads(thread_id);
+        CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at DESC);
+        CREATE TABLE IF NOT EXISTS docs (
+            id INTEGER PRIMARY KEY,
+            thread_uid TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            project TEXT NOT NULL DEFAULT '',
+            house TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_docs_uid ON docs(thread_uid);
+        CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
+            body,
+            title,
+            project,
+            content='docs',
+            content_rowid='id',
+            tokenize='unicode61 remove_diacritics 2'
+        );
+        """
+    )
+    return conn
+
+
+def extract_text_from_payload(obj, max_chars: int = 12000) -> str:
+    if obj is None:
+        return ""
+    if isinstance(obj, str):
+        try:
+            parsed = json.loads(obj)
+        except Exception:
+            return obj[:max_chars]
+        obj = parsed
+    chunks: list[str] = []
+
+    def walk(v, depth: int = 0) -> None:
+        if depth > 6 or sum(len(x) for x in chunks) >= max_chars:
+            return
+        if isinstance(v, str):
+            # Skip base64 image/audio data URIs or giant opaque hex/base64 blobs
+            if len(v) > 512 and (" " not in v[:256]) and ("\n" not in v[:256]):
+                return
+            chunks.append(v)
+        elif isinstance(v, dict):
+            for k in ("title", "text", "content", "summary", "command", "commandLine", "path", "filePath", "output", "stdout", "stderr", "message", "prompt"):
+                if k in v:
+                    walk(v[k], depth + 1)
+            for k, sub in v.items():
+                if k not in ("title", "text", "content", "summary", "command", "commandLine", "path", "filePath", "output", "stdout", "stderr", "message", "prompt", "data", "image", "base64", "bytes"):
+                    if isinstance(sub, (dict, list)):
+                        walk(sub, depth + 1)
+        elif isinstance(v, list):
+            for item in v[:40]:
+                walk(item, depth + 1)
+
+    walk(obj)
+    joined = "\n".join(c.strip() for c in chunks if c and c.strip())
+    return joined[:max_chars]
+
+
+def write_bundle(base_dir: Path, machine: str, house: str, thread_uid: str, record: dict) -> tuple[str, str, int]:
+    rel = f"bundles/{machine}/{house}/{thread_uid}.json.gz"
+    full = base_dir / rel
+    full.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    tmp = full.with_suffix(".gz.tmp")
+    with gzip.open(tmp, "wb", compresslevel=6) as gz:
+        gz.write(raw)
+    os.replace(tmp, full)
+    return rel, digest, len(raw)
+
+
+def upsert_thread_docs(conn: sqlite3.Connection, meta_row: dict, doc_rows: list[tuple[str, str, str]]) -> None:
+    tuid = meta_row["thread_uid"]
+    old_ids = [r[0] for r in conn.execute("SELECT id FROM docs WHERE thread_uid = ?", (tuid,)).fetchall()]
+    for oid in old_ids:
+        old = conn.execute("SELECT body, title, project FROM docs WHERE id = ?", (oid,)).fetchone()
+        if old:
+            conn.execute(
+                "INSERT INTO docs_fts(docs_fts, rowid, body, title, project) VALUES('delete', ?, ?, ?, ?)",
+                (oid, old["body"], old["title"], old["project"]),
+            )
+    conn.execute("DELETE FROM docs WHERE thread_uid = ?", (tuid,))
+    conn.execute(
+        """
+        INSERT INTO threads(
+            thread_uid, machine, house, source, thread_id, project, title, workspace,
+            created_at, updated_at, msg_count, turn_count, bundle_rel, bundle_sha256, raw_bytes, vaulted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(thread_uid) DO UPDATE SET
+            house=excluded.house, project=excluded.project, title=excluded.title,
+            workspace=excluded.workspace, updated_at=excluded.updated_at,
+            msg_count=excluded.msg_count, turn_count=excluded.turn_count,
+            bundle_rel=excluded.bundle_rel, bundle_sha256=excluded.bundle_sha256,
+            raw_bytes=excluded.raw_bytes, vaulted_at=excluded.vaulted_at
+        """,
+        (
+            tuid, meta_row["machine"], meta_row["house"], meta_row["source"], meta_row["thread_id"],
+            meta_row["project"], meta_row["title"], meta_row["workspace"], meta_row["created_at"],
+            meta_row["updated_at"], meta_row["msg_count"], meta_row["turn_count"],
+            meta_row["bundle_rel"], meta_row["bundle_sha256"], meta_row["raw_bytes"], meta_row["vaulted_at"],
+        ),
+    )
+    for role, cat, body in doc_rows:
+        clean = redact(body).strip()
+        if not clean:
+            continue
+        cur = conn.execute(
+            "INSERT INTO docs(thread_uid, role, created_at, title, project, house, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (tuid, role, cat, meta_row["title"], meta_row["project"], meta_row["house"], clean),
+        )
+        rid = cur.lastrowid
+        conn.execute(
+            "INSERT INTO docs_fts(rowid, body, title, project) VALUES (?, ?, ?, ?)",
+            (rid, clean, meta_row["title"], meta_row["project"]),
+        )
+
+
+def ingest_t3(conn: sqlite3.Connection, base_dir: Path, db_path: Path, limit: int | None = None) -> dict:
+    if not db_path.is_file():
+        return {"present": False, "ingested": 0, "skipped_fenced": 0}
+    wm_row = conn.execute("SELECT val FROM meta WHERE key = 't3_watermark'").fetchone()
+    wm = wm_row[0] if wm_row else ""
+
+    ro_uri = "file:" + urllib.parse.quote(str(db_path)) + "?mode=ro"
+    src = sqlite3.connect(ro_uri, uri=True, timeout=15.0)
+    src.row_factory = sqlite3.Row
+    src.execute("PRAGMA query_only = ON;")
+
+    tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "orchestration_v2_projection_threads" not in tables:
+        src.close()
+        return {"present": True, "ingested": 0, "skipped_fenced": 0}
+
+    has_projects = "projection_projects" in tables
+    has_msgs = "orchestration_v2_projection_messages" in tables
+    has_turns = "orchestration_v2_projection_turn_items" in tables
+
+    sql_ids = "SELECT thread_id, updated_at FROM orchestration_v2_projection_threads WHERE updated_at > ?"
+    params: list = [wm]
+    if has_msgs:
+        sql_ids += " UNION SELECT thread_id, max(updated_at) FROM orchestration_v2_projection_messages WHERE updated_at > ? GROUP BY thread_id"
+        params.append(wm)
+    rows = src.execute(sql_ids, params).fetchall()
+    by_tid: dict[str, str] = {}
+    for tid, uat in rows:
+        if tid and (tid not in by_tid or str(uat or "") > by_tid[tid]):
+            by_tid[tid] = str(uat or "")
+
+    ordered = sorted(by_tid.items(), key=lambda kv: kv[1])
+    if limit:
+        ordered = ordered[:limit]
+
+    ingested = 0
+    skipped_fenced = 0
+    max_wm = wm
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    for tid, uat in ordered:
+        if has_projects:
+            t = src.execute(
+                "SELECT t.*, coalesce(p.title,'') AS project_title, coalesce(p.workspace_root,'') AS workspace_root "
+                "FROM orchestration_v2_projection_threads t "
+                "LEFT JOIN projection_projects p ON p.project_id = t.project_id WHERE t.thread_id = ?",
+                (tid,),
+            ).fetchone()
+        else:
+            t = src.execute("SELECT * FROM orchestration_v2_projection_threads WHERE thread_id = ?", (tid,)).fetchone()
+        if t is None:
+            continue
+        tdict = {k: t[k] for k in t.keys()}
+        pjson = tdict.get("payload_json")
+        try:
+            parsed_p = json.loads(pjson) if isinstance(pjson, str) else (pjson or {})
+        except Exception:
+            parsed_p = {}
+        tdict["payload_json"] = parsed_p
+
+        wt_path = parsed_p.get("worktreePath") if isinstance(parsed_p, dict) else ""
+        title = str(tdict.get("title") or (parsed_p.get("title") if isinstance(parsed_p, dict) else "") or "")
+        proj_title = str(tdict.get("project_title") or "")
+        ws_root = str(tdict.get("workspace_root") or wt_path or "")
+        probe = " ".join([str(tdict.get("provider_instance_id") or ""), proj_title, ws_root, str(wt_path or ""), title])
+        if FENCE_RE.search(probe):
+            skipped_fenced += 1
+            if uat > max_wm:
+                max_wm = uat
+            continue
+
+        house = house_of(probe)
+        msgs = []
+        doc_rows: list[tuple[str, str, str]] = []
+        if title:
+            doc_rows.append(("title", str(tdict.get("created_at") or ""), f"{title}\n{proj_title}\n{ws_root}"))
+
+        if has_msgs:
+            for m in src.execute(
+                "SELECT message_id, role, created_at, updated_at, payload_json "
+                "FROM orchestration_v2_projection_messages WHERE thread_id = ? AND coalesce(streaming,0) = 0 "
+                "ORDER BY created_at, message_id",
+                (tid,),
+            ):
+                txt = extract_text_from_payload(m["payload_json"], max_chars=16000)
+                msgs.append({
+                    "id": m["message_id"],
+                    "role": m["role"],
+                    "created_at": m["created_at"],
+                    "updated_at": m["updated_at"],
+                    "text": txt,
+                })
+                if txt:
+                    doc_rows.append((str(m["role"] or "msg"), str(m["created_at"] or ""), txt))
+
+        turns = []
+        if has_turns:
+            cols = {r[1] for r in src.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)")}
+            type_col = "type" if "type" in cols else "'' AS type"
+            cat_col = "created_at" if "created_at" in cols else "'' AS created_at"
+            id_col = "turn_item_id" if "turn_item_id" in cols else "rowid AS turn_item_id"
+            for ti in src.execute(
+                f"SELECT {id_col}, {type_col}, {cat_col}, payload_json "
+                "FROM orchestration_v2_projection_turn_items WHERE thread_id = ? LIMIT 800",
+                (tid,),
+            ):
+                summary = extract_text_from_payload(ti["payload_json"], max_chars=4000)
+                ttype = str(ti[1] or "turn_item")
+                tcat = str(ti[2] or "")
+                turns.append({"id": str(ti[0]), "type": ttype, "created_at": tcat, "summary": summary})
+                if summary and ttype in ("command_execution", "file_change", "assistant_message", "user_message", "dynamic_tool"):
+                    doc_rows.append((f"turn:{ttype}", tcat, summary[:2500]))
+
+        tuid = uid_for("t3", tid)
+        bundle = {
+            "schema": "siso.thread-vault.bundle/1",
+            "machine": MACHINE,
+            "house": house,
+            "source": "t3",
+            "thread_id": tid,
+            "title": redact(title),
+            "project": redact(proj_title),
+            "workspace": ws_root,
+            "thread": tdict,
+            "messages": msgs,
+            "turn_items": turns,
+        }
+        rel, sha, raw_b = write_bundle(base_dir, MACHINE, house, tuid, bundle)
+        upsert_thread_docs(
+            conn,
+            {
+                "thread_uid": tuid,
+                "machine": MACHINE,
+                "house": house,
+                "source": "t3",
+                "thread_id": tid,
+                "project": redact(proj_title),
+                "title": redact(title),
+                "workspace": ws_root,
+                "created_at": str(tdict.get("created_at") or ""),
+                "updated_at": str(tdict.get("updated_at") or uat),
+                "msg_count": len(msgs),
+                "turn_count": len(turns),
+                "bundle_rel": rel,
+                "bundle_sha256": sha,
+                "raw_bytes": raw_b,
+                "vaulted_at": now_iso,
+            },
+            doc_rows,
+        )
+        ingested += 1
+        if uat > max_wm:
+            max_wm = uat
+
+    if max_wm and max_wm != wm:
+        conn.execute("INSERT INTO meta(key, val) VALUES('t3_watermark', ?) ON CONFLICT(key) DO UPDATE SET val=excluded.val", (max_wm,))
+    conn.commit()
+    src.close()
+    return {"present": True, "ingested": ingested, "skipped_fenced": skipped_fenced, "watermark": max_wm}
+
+
+def ingest_codex(conn: sqlite3.Connection, base_dir: Path, db_path: Path, limit: int | None = None) -> dict:
+    if not db_path.is_file():
+        return {"present": False, "ingested": 0, "skipped_fenced": 0}
+    wm_row = conn.execute("SELECT val FROM meta WHERE key = 'codex_watermark_ms'").fetchone()
+    wm_ms = int(wm_row[0]) if (wm_row and str(wm_row[0]).isdigit()) else 0
+
+    ro_uri = "file:" + urllib.parse.quote(str(db_path)) + "?mode=ro"
+    src = sqlite3.connect(ro_uri, uri=True, timeout=15.0)
+    src.row_factory = sqlite3.Row
+    src.execute("PRAGMA query_only = ON;")
+    tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "thread_items" not in tables:
+        src.close()
+        return {"present": True, "ingested": 0, "skipped_fenced": 0}
+
+    rows = src.execute(
+        "SELECT thread_id, max(created_at_ms) AS max_ms FROM thread_items WHERE created_at_ms > ? GROUP BY thread_id ORDER BY max_ms ASC",
+        (wm_ms,),
+    ).fetchall()
+    if limit:
+        rows = rows[:limit]
+
+    ingested = 0
+    skipped_fenced = 0
+    max_ms = wm_ms
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    for r in rows:
+        tid = str(r["thread_id"])
+        tms = int(r["max_ms"] or 0)
+        items = src.execute(
+            "SELECT item_id, turn_id, item_type, created_at_ms, item_json FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal ASC LIMIT 600",
+            (tid,),
+        ).fetchall()
+        sample_texts = [extract_text_from_payload(it["item_json"], max_chars=3000) for it in items]
+        full_probe = "\n".join(sample_texts[:8])
+        if FENCE_RE.search(full_probe):
+            skipped_fenced += 1
+            if tms > max_ms:
+                max_ms = tms
+            continue
+        house = house_of(full_probe)
+        first_user = next((txt.splitlines()[0][:120] for it, txt in zip(items, sample_texts) if txt and "user" in str(it["item_type"]).lower()), "")
+        title = first_user or (sample_texts[0].splitlines()[0][:120] if sample_texts and sample_texts[0] else f"codex:{tid[:12]}")
+
+        doc_rows: list[tuple[str, str, str]] = []
+        serialized_items = []
+        for it, txt in zip(items, sample_texts):
+            itype = str(it["item_type"] or "item")
+            cms = str(it["created_at_ms"] or "")
+            serialized_items.append({"id": it["item_id"], "turn_id": it["turn_id"], "type": itype, "created_at_ms": cms, "text": txt})
+            if txt and "image" not in itype.lower():
+                doc_rows.append((f"codex:{itype}", cms, txt[:3000]))
+
+        tuid = uid_for("codex", tid)
+        iso_updated = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(tms / 1000.0)) if tms > 0 else now_iso
+        bundle = {
+            "schema": "siso.thread-vault.bundle/1",
+            "machine": MACHINE,
+            "house": house,
+            "source": "codex",
+            "thread_id": tid,
+            "title": redact(title),
+            "items": serialized_items,
+        }
+        rel, sha, raw_b = write_bundle(base_dir, MACHINE, house, tuid, bundle)
+        upsert_thread_docs(
+            conn,
+            {
+                "thread_uid": tuid,
+                "machine": MACHINE,
+                "house": house,
+                "source": "codex",
+                "thread_id": tid,
+                "project": "codex",
+                "title": redact(title),
+                "workspace": "",
+                "created_at": "",
+                "updated_at": iso_updated,
+                "msg_count": len(serialized_items),
+                "turn_count": len(serialized_items),
+                "bundle_rel": rel,
+                "bundle_sha256": sha,
+                "raw_bytes": raw_b,
+                "vaulted_at": now_iso,
+            },
+            doc_rows,
+        )
+        ingested += 1
+        if tms > max_ms:
+            max_ms = tms
+
+    if max_ms > wm_ms:
+        conn.execute("INSERT INTO meta(key, val) VALUES('codex_watermark_ms', ?) ON CONFLICT(key) DO UPDATE SET val=excluded.val", (str(max_ms),))
+    conn.commit()
+    src.close()
+    return {"present": True, "ingested": ingested, "skipped_fenced": skipped_fenced, "watermark_ms": max_ms}
+
+
+def _fts_query(raw: str) -> str:
+    q = (raw or "").strip()
+    if not q or '"' in q:
+        return q
+    out: list[str] = []
+    for tok in q.split():
+        if tok in ("AND", "OR", "NOT") or tok.isalnum():
+            out.append(tok)
+        elif tok.endswith("*") and tok[:-1].isalnum():
+            out.append(tok)
+        else:
+            out.append('"' + tok.replace('"', '""') + '"')
+    return " ".join(out)
+
+
+def search_catalog(conn: sqlite3.Connection, query: str, limit: int = 20, house: str | None = None) -> list[dict]:
+    fts_q = _fts_query(query)
+    sql = """
+        SELECT t.thread_uid, t.machine, t.house, t.source, t.thread_id, t.project, t.title,
+               t.updated_at, t.msg_count, t.turn_count, t.bundle_rel,
+               d.role, snippet(docs_fts, 0, '[', ']', ' … ', 24) AS snippet, bm25(docs_fts) AS score
+        FROM docs_fts
+        JOIN docs d ON d.id = docs_fts.rowid
+        JOIN threads t ON t.thread_uid = d.thread_uid
+        WHERE docs_fts MATCH ?
+    """
+    params: list = [fts_q]
+    if house:
+        sql += " AND t.house = ?"
+        params.append(house)
+    sql += " ORDER BY score ASC LIMIT ?"
+    params.append(limit)
+    out = []
+    for r in conn.execute(sql, params).fetchall():
+        out.append({k: r[k] for k in r.keys()})
+    return out
+
+
+def show_thread(conn: sqlite3.Connection, base_dir: Path, needle: str, include_turns: bool = False) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM threads WHERE thread_uid = ? OR thread_id = ? OR thread_id LIKE ? OR thread_uid LIKE ? ORDER BY updated_at DESC LIMIT 1",
+        (needle, needle, f"%{needle}%", f"%{needle}%"),
+    ).fetchone()
+    if not row:
+        return None
+    meta = {k: row[k] for k in row.keys()}
+    bpath = base_dir / meta["bundle_rel"]
+    if bpath.is_file():
+        with gzip.open(bpath, "rb") as gz:
+            bundle = json.loads(gz.read().decode("utf-8"))
+        if not include_turns and "turn_items" in bundle:
+            bundle["turn_items_count"] = len(bundle.pop("turn_items"))
+        return {"meta": meta, "bundle": bundle}
+    return {"meta": meta, "bundle": None}
+
+
+def snapshot_catalog(catalog: Path, snap: Path, wait: float = 15.0) -> str:
+    """One consistent file to send. The catalog is over 1 GB, and `backup()` onto the last snapshot wrote it twice
+    (its pages, plus a journal of the ones it replaced) at every sync, so the file system clones it instead: no bytes
+    written, and the date stays the catalog's, so rsync skips one that did not change. `backup()` only where the file
+    system cannot clone, or someone is reading an older version so the WAL cannot be folded in."""
+    snap.unlink(missing_ok=True)
+    conn = sqlite3.connect(str(catalog), timeout=wait, isolation_level=None)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        conn.execute("BEGIN IMMEDIATE")  # no writer from here on, so an empty WAL stays empty while the file is cloned
+        wal = Path(f"{catalog}-wal")
+        folded = not wal.exists() or wal.stat().st_size == 0
+        clone = ["/bin/cp", "-c", "-p"] if MAC else ["cp", "--reflink=always", "-p"]
+        cloned = folded and subprocess.run([*clone, str(catalog), str(snap)], capture_output=True).returncode == 0
+        conn.execute("ROLLBACK")
+        if cloned:
+            return "clone"
+        snap.unlink(missing_ok=True)
+        date = catalog.stat()
+        dst = sqlite3.connect(str(snap))
+        try:
+            conn.backup(dst)
+        finally:
+            dst.close()
+        # the copy keeps the catalog's date as a clone does, but only where the catalog's file holds every row it has
+        if folded and (not wal.exists() or wal.stat().st_size == 0) and catalog.stat().st_mtime_ns == date.st_mtime_ns:
+            os.utime(snap, ns=(date.st_atime_ns, date.st_mtime_ns))
+        return "copy"
+    finally:
+        conn.close()
+
+
+def sync_external(base_dir: Path, dry_run: bool = False) -> dict:
+    dest_dir = f"{EXT_ROOT}/{MACHINE}"
+    guard_cmd = (
+        f'set -e; V="{VOLUME}"; [ -d "$V" ] && [ "$(stat -f %d "$V")" != "$(stat -f %d /)" ] '
+        f'|| {{ echo "external drive not mounted: $V"; exit 9; }}; mkdir -p "{dest_dir}/bundles"'
+    )
+    env = dict(os.environ, GIT_PAGER="cat", PAGER="cat", LESS="-FRX")
+    if os.environ.get("SISO_THREAD_VAULT_EXT_LOCAL") == "1":
+        Path(dest_dir, "bundles").mkdir(parents=True, exist_ok=True)
+        rsync_target = f"{dest_dir}/"
+        ssh_args: list[str] = []
+    elif MAC:
+        # macOS TCC requires `ssh localhost` for LaunchAgents writing to /Volumes/SISO-STORAGE-VAULT
+        g = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "localhost",
+                            "export GIT_PAGER=cat PAGER=cat LESS=-FRX; " + guard_cmd],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+        if g.returncode != 0:
+            return {"ok": False, "error": (g.stdout + g.stderr).strip()}
+        rsync_target = f"localhost:{dest_dir}/"
+        ssh_args = ["-e", "ssh -T -o BatchMode=yes -o ConnectTimeout=10"]
+    else:
+        g = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOST,
+                            "export GIT_PAGER=cat PAGER=cat LESS=-FRX; " + guard_cmd],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
+        if g.returncode != 0:
+            return {"ok": False, "error": (g.stdout + g.stderr).strip()}
+        rsync_target = f"{HOST}:{dest_dir}/"
+        ssh_args = ["-z", "--bwlimit=4000", "-e", "ssh -T -o BatchMode=yes -o ConnectTimeout=15"]
+
+    catalog = base_dir / "catalog.sqlite"
+    snap_catalog = base_dir / f"catalog-{MACHINE}.sqlite"
+    cmd = ["rsync", "-rlt", "--partial", "--timeout=600", *ssh_args]
+    if dry_run:
+        cmd.append("--dry-run")
+    if (base_dir / "bundles").is_dir():
+        r1 = subprocess.run([*cmd, str(base_dir / "bundles") + "/", rsync_target + "bundles/"], capture_output=True, text=True)
+        if r1.returncode not in (0, 24):
+            return {"ok": False, "error": r1.stderr.strip()[-400:]}
+    if catalog.is_file():
+        try:
+            if not dry_run:
+                snapshot_catalog(catalog, snap_catalog)
+            r2 = subprocess.run([*cmd, str(catalog if dry_run else snap_catalog), rsync_target + snap_catalog.name],
+                                capture_output=True, text=True)
+        finally:
+            if not dry_run:
+                snap_catalog.unlink(missing_ok=True)
+        if r2.returncode not in (0, 24):
+            return {"ok": False, "error": r2.stderr.strip()[-400:]}
+    return {"ok": True, "dest": rsync_target, "dry_run": dry_run}
+
+
+def check_zero_open_holders(db_path: Path) -> tuple[bool, list[str]]:
+    targets = {str(db_path.resolve()), str(db_path.resolve()) + "-wal", str(db_path.resolve()) + "-shm"}
+    holders: list[str] = []
+    if Path("/proc").is_dir():
+        my_pid = str(os.getpid())
+        for pdir in Path("/proc").iterdir():
+            if not pdir.name.isdigit() or pdir.name == my_pid:
+                continue
+            fddir = pdir / "fd"
+            try:
+                for fd in fddir.iterdir():
+                    try:
+                        if os.readlink(fd) in targets:
+                            holders.append(f"pid:{pdir.name}")
+                            break
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+        return (len(holders) == 0, holders)
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    existing = [t for t in targets if Path(t).exists()]
+    if not existing:
+        return (True, [])
+    r = subprocess.run([lsof, "-nP", "-Fp", "--", *existing], capture_output=True, text=True, check=False)
+    pids = [ln[1:] for ln in r.stdout.splitlines() if ln.startswith("p") and ln[1:] != str(os.getpid())]
+    return (len(pids) == 0, [f"pid:{p}" for p in pids])
+
+
+def compact_offline(db_path: Path, apply: bool = False) -> dict:
+    if not db_path.is_file():
+        return {"ok": False, "error": f"not found: {db_path}"}
+    idle, holders = check_zero_open_holders(db_path)
+    before = db_path.stat().st_size + (Path(str(db_path) + "-wal").stat().st_size if Path(str(db_path) + "-wal").exists() else 0)
+    if not idle:
+        return {"ok": False, "error": "db-in-use-stop-app-first", "holders": holders, "before_bytes": before}
+    if not apply:
+        return {"ok": True, "dry_run": True, "idle": True, "before_bytes": before}
+    out_tmp = db_path.with_suffix(".sqlite.vacuum-tmp")
+    bak = db_path.with_suffix(f".sqlite.pre-vacuum-{int(time.time())}.bak")
+    if out_tmp.exists():
+        out_tmp.unlink()
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    conn.execute(f"VACUUM INTO '{str(out_tmp).replace(chr(39), chr(39)*2)}';")
+    conn.close()
+    chk = sqlite3.connect(str(out_tmp))
+    ic = chk.execute("PRAGMA quick_check;").fetchone()[0]
+    chk.close()
+    if ic != "ok":
+        out_tmp.unlink(missing_ok=True)
+        return {"ok": False, "error": f"quick_check_failed:{ic}"}
+    shutil.move(str(db_path), str(bak))
+    for suf in ("-wal", "-shm"):
+        Path(str(db_path) + suf).unlink(missing_ok=True)
+    os.replace(str(out_tmp), str(db_path))
+    after = db_path.stat().st_size
+    return {"ok": True, "before_bytes": before, "after_bytes": after, "saved_bytes": before - after, "backup_path": str(bak)}
+
+
+def t3_db() -> Path:
+    """T3's database: state.sqlite, or statev<N>.sqlite after a schema change. The newest one."""
+    data = HOME / ".t3" / "userdata"
+    return max([*data.glob("state.sqlite"), *data.glob("statev[0-9].sqlite")], default=data / "state.sqlite")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Lossless T3 & Codex Thread Vault + Sub-10ms FTS5 Search.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_ing = sub.add_parser("ingest", help="Incrementally capture & FTS5-index changed T3 and Codex threads")
+    p_ing.add_argument("--t3-db", default=str(t3_db()))
+    p_ing.add_argument("--codex-db", default=str(HOME / ".codex" / "thread_history_1.sqlite"))
+    p_ing.add_argument("--limit", type=int, default=None)
+    p_ing.add_argument("--quiet", action="store_true")
+    p_ing.add_argument("--json", action="store_true")
+
+    p_srch = sub.add_parser("search", help="Sub-10ms FTS5 search across vaulted threads")
+    p_srch.add_argument("query")
+    p_srch.add_argument("--limit", type=int, default=15)
+    p_srch.add_argument("--house", choices=("siso", *HOUSES), default=None)
+    p_srch.add_argument("--remote", action="store_true", help="Also query Mac Mini vault over SSH when on laptop")
+    p_srch.add_argument("--json", action="store_true")
+
+    p_show = sub.add_parser("show", help="Hydrate a vaulted thread bundle by thread_id or thread_uid")
+    p_show.add_argument("thread_id")
+    p_show.add_argument("--turns", action="store_true", help="Include full turn_items tool/command summaries")
+    p_show.add_argument("--json", action="store_true")
+
+    p_sync = sub.add_parser("sync", help="Sync bundles & FTS5 catalog additively to external SISO-STORAGE-VAULT")
+    p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.add_argument("--quiet", action="store_true")
+    p_sync.add_argument("--json", action="store_true")
+
+    p_stats = sub.add_parser("stats", help="Show thread vault statistics")
+    p_stats.add_argument("--json", action="store_true")
+
+    p_comp = sub.add_parser("compact-offline", help="Fail-closed offline SQLite WAL truncate + VACUUM INTO")
+    p_comp.add_argument("--db", default=str(t3_db()))
+    p_comp.add_argument("--apply", action="store_true")
+    p_comp.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+    base_dir = Path(os.environ.get("SISO_THREAD_VAULT_DIR", str(LOCAL_DIR)))
+
+    if args.cmd == "ingest":
+        if not PRIVATE.get("fence") and (ROOT / "factory/overlay").is_dir():
+            print("siso-thread-vault: this private checkout has no fence (factory/overlay/bin-siso-thread-vault.json or "
+                  "SISO_OVERLAY), so nothing is ingested", file=sys.stderr)
+            return 2
+        t0 = time.monotonic()
+        conn = open_catalog(base_dir)
+        r_t3 = ingest_t3(conn, base_dir, Path(args.t3_db).expanduser(), limit=args.limit)
+        r_cx = ingest_codex(conn, base_dir, Path(args.codex_db).expanduser(), limit=args.limit)
+        conn.close()
+        res = {"ok": True, "machine": MACHINE, "elapsed_ms": int((time.monotonic() - t0) * 1000), "t3": r_t3, "codex": r_cx}
+        if args.json:
+            print(json.dumps(res, indent=2))
+        elif not args.quiet:
+            print(f"siso-thread-vault ingest ({MACHINE}): t3={r_t3['ingested']} codex={r_cx['ingested']} ({res['elapsed_ms']}ms)")
+        return 0
+
+    if args.cmd == "search":
+        t0 = time.monotonic()
+        conn = open_catalog(base_dir)
+        hits = search_catalog(conn, args.query, limit=args.limit, house=args.house)
+        conn.close()
+        if args.remote and not MAC:
+            rcmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", HOST,
+                    "export GIT_PAGER=cat PAGER=cat LESS=-FRX; ~/.local/bin/siso-thread-vault", "search", args.query, "--limit", str(args.limit), "--json"]
+            if args.house:
+                rcmd.extend(["--house", args.house])
+            rr = subprocess.run(rcmd, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
+                                env=dict(os.environ, GIT_PAGER="cat", PAGER="cat", LESS="-FRX"))
+            if rr.returncode == 0:
+                try:
+                    hits.extend(json.loads(rr.stdout).get("hits", []))
+                except Exception:
+                    pass
+        ms = round((time.monotonic() - t0) * 1000, 2)
+        if args.json:
+            print(json.dumps({"query": args.query, "elapsed_ms": ms, "count": len(hits), "hits": hits}, indent=2))
+        else:
+            print(f"=== siso-thread-vault search · {len(hits)} hit(s) in {ms}ms ===")
+            for h in hits:
+                print(f"[{h['machine']}/{h['house']}/{h['source']}] {h['updated_at'][:16]} {h['thread_uid']} :: {h['title'][:70]}")
+                print(f"    ({h['role']}) {h['snippet']}")
+        return 0
+
+    if args.cmd == "show":
+        conn = open_catalog(base_dir)
+        data = show_thread(conn, base_dir, args.thread_id, include_turns=args.turns)
+        conn.close()
+        if not data:
+            print(f"thread not found: {args.thread_id}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            m = data["meta"]
+            print(f"=== {m['title']} ({m['thread_uid']}) ===")
+            print(f"machine={m['machine']} house={m['house']} source={m['source']} updated={m['updated_at']} msgs={m['msg_count']} turns={m['turn_count']}")
+            b = data.get("bundle") or {}
+            for msg in (b.get("messages") or b.get("items") or [])[:40]:
+                role = msg.get("role") or msg.get("type") or "item"
+                txt = (msg.get("text") or msg.get("summary") or "")[:400].replace("\n", " ")
+                print(f"  [{role}] {txt}")
+        return 0
+
+    if args.cmd == "sync":
+        res = sync_external(base_dir, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        elif not args.quiet:
+            print(f"siso-thread-vault sync: ok={res['ok']} {res.get('dest') or res.get('error')}")
+        return 0 if res["ok"] else 1
+
+    if args.cmd == "stats":
+        conn = open_catalog(base_dir)
+        by_src = [dict(r) for r in conn.execute("SELECT machine, house, source, count(*) AS threads, sum(raw_bytes) AS raw_bytes FROM threads GROUP BY 1,2,3").fetchall()]
+        docs_n = conn.execute("SELECT count(*) FROM docs").fetchone()[0]
+        conn.close()
+        cat_file = base_dir / "catalog.sqlite"
+        out = {
+            "machine": MACHINE,
+            "vault_dir": str(base_dir),
+            "catalog_bytes": cat_file.stat().st_size if cat_file.exists() else 0,
+            "indexed_docs": docs_n,
+            "breakdown": by_src,
+        }
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"=== siso-thread-vault stats ({MACHINE}) · docs={docs_n} · catalog={out['catalog_bytes'] // 1024} KiB ===")
+            for row in by_src:
+                print(f"  {row['machine']}/{row['house']}/{row['source']}: {row['threads']} threads ({(row['raw_bytes'] or 0) // 1024} KiB raw)")
+        return 0
+
+    if args.cmd == "compact-offline":
+        res = compact_offline(Path(args.db).expanduser(), apply=args.apply)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

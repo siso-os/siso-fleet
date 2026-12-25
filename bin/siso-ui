@@ -1,0 +1,65 @@
+#!/usr/bin/env sh
+# siso-runtime-sync: copy
+# Deterministic UI front door (smoke, snapshot, aria-click, screenshot, api-get, audit).
+set -eu
+ENTRY="packages/ui-verify/siso-ui.ts"
+REQ="packages/ui-verify/smoke.ts"
+ROOT=""
+
+find_kit_ref() {
+  dir="$PWD"
+  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+    if [ -f "$dir/kit.lock" ]; then
+      ref=$(sed -n 's/.*"bedrockRef"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/kit.lock" | head -n 1)
+      if [ -n "$ref" ]; then
+        printf '%s\n' "$ref"
+        return 0
+      fi
+      return 1
+    fi
+    dir=$(dirname "$dir")
+  done
+  return 1
+}
+
+try_root() {
+  cand="$1"
+  if [ -n "$cand" ] && [ -f "$cand/$ENTRY" ] && [ -f "$cand/$REQ" ]; then
+    ROOT="$cand"
+    return 0
+  fi
+  return 1
+}
+
+if [ -n "${SISO_BEDROCK:-}" ]; then
+  ROOT="$SISO_BEDROCK"
+else
+  REF=$(find_kit_ref 2>/dev/null || true)
+  if [ -n "$REF" ]; then
+    try_root "${SISO_KIT_STORE:-$HOME/.cache/siso-kit}/$REF" \
+      || try_root "$HOME/.cache/siso-kit/$REF" \
+      || true
+  fi
+  if [ -z "$ROOT" ]; then
+    for cand in \
+      "${SISO_KIT:-}" \
+      "$PWD/.bedrock" \
+      "$PWD/../.bedrock" \
+      "$HOME/SISO_Workspace/_data/worktrees/siso-ecosystem/open-core-main" \
+      "$HOME/Projects/siso-os-ecosystem" \
+      "$HOME/Projects/siso-ecosystem" \
+      "$HOME/SISO_Workspace/_data/worktrees/siso-ecosystem/main"
+    do
+      try_root "$cand" && break
+    done
+  fi
+fi
+if [ -z "$ROOT" ] || [ ! -f "$ROOT/$ENTRY" ] || [ ! -f "$ROOT/$REQ" ]; then
+  if [ -n "${REF:-}" ]; then
+    echo "siso-ui: missing $ENTRY or $REQ for kit.lock bedrockRef $REF (hydrate ~/.cache/siso-kit/$REF from siso-os/siso-ecosystem or set SISO_BEDROCK)" >&2
+  else
+    echo "siso-ui: missing $ENTRY or $REQ (set SISO_BEDROCK or clone siso-os/siso-ecosystem into ~/Projects/siso-ecosystem)" >&2
+  fi
+  exit 2
+fi
+exec "${SISO_NODE:-node}" "$ROOT/$ENTRY" "$@"

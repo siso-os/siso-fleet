@@ -1,0 +1,1089 @@
+#!/bin/sh
+""":"
+if [ "${SISO_NATIVE_DISABLE:-}" != "1" ]; then
+  _siso_nb="${SISO_NATIVE_BIN_DIR:-${HOME:-}/.siso/native/bin}/quiet-pass"
+  if [ -x "$_siso_nb" ]; then
+    exec "$_siso_nb" "$@"
+  fi
+fi
+exec python3 -S "$0" "$@"
+":"""
+from __future__ import annotations
+
+if __name__ == "__main__":
+    import os as _os
+    import sys as _sys
+    if _os.environ.get("SISO_NATIVE_DISABLE") != "1":
+        _nb = _os.path.join(
+            _os.environ.get("SISO_NATIVE_BIN_DIR") or _os.path.join(_os.path.expanduser("~"), ".siso", "native", "bin"),
+            "quiet-pass",
+        )
+        if _os.path.isfile(_nb) and _os.access(_nb, _os.X_OK):
+            _os.execv(_nb, [_nb, *_sys.argv[1:]])
+
+__doc__ = """quiet-pass: hide noisy passing output, surface root causes on failure, and queue heavy runs fairly.
+
+  - Exact quiet-pass CLI, output format, fail-closed EMPTY/SKIPPED-ALL (exit 5), and exit codes.
+  - Fair FIFO queue that never refuses: fast commands (<10s recorded) bypass the queue; longer runs
+    wait in FIFO order, print one stderr wait line naming busy holders, and start anyway after max-wait.
+  - Nested quiet-pass runs never wait on their own slot.
+  - While another repo's proof or show holds a Mac (its own mac-turn.sh), only one queued job runs beside it.
+  - Cross-OS child+grandchild death on runner SIGKILL (Linux PDEATHSIG + POSIX pipe-EOF process-group
+    watchdog) + nice 19 on Linux; fail-open on full disk, unwritable state dir, or corrupt durations.
+  - Automatic age & size pruning of logs and duration records.
+
+Usage: quiet-pass [--label NAME] [--tail N] [--max N] [--timeout SEC] [--keep] [--allow-empty] [--format default|siso-run] -- <command...>
+"""
+
+import argparse
+from collections import deque
+from contextlib import suppress
+import ctypes
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+MAX_LINE_BYTES, MAX_STORED_CHARS, CHUNK_BYTES = 4096, 512, 65536
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+LOC = re.compile(
+    r"(?:^|[\s(\[\u2500])[\w@./+-]+\.[A-Za-z0-9]{1,6}(?::\d+(?::\d+)?|\(\d+,\d+\))(?=$|[\s)\],:;])"
+)
+PY_TB = re.compile(r'^\s*File "[^"]+", line \d+')
+TS_RUST_ERR = re.compile(r"(?:\berror\s+TS\d+:|\berror\[E\d+\]:)")
+ASSERT_DIFF = re.compile(
+    r"(?:^\s*E\s+\S|^\s*(?:Expected|Received|actual|expected|left|right|operator)\s*:|"
+    r"^\s*[+-]\s+(?:Expected|Received)\b|AssertionError\b|ERR_ASSERTION|"
+    r"assertion\s+`[^`]+`\s+failed|\bexpected\b.+\b(?:got|to be|to equal|found)\b)",
+    re.I,
+)
+HIGH_ERR = re.compile(
+    r"(?:^(?:ERROR|FAIL|FAILED|FATAL|PANIC|CRITICAL)\b[:\s]|"
+    r"^(?:FAIL\s+\S|---\s+FAIL:|●\s+\S|✖\s+|✗\s+|×\s+|not ok\b)|"
+    r"(?:Assertion|Type|Reference|Syntax|Value|Key|Runtime|Import|ModuleNotFound|"
+    r"ZeroDivision|Attribute|Name|Index|OS|IO|Timeout|Permission|Connection)Error\b|"
+    r"\bException\b|\bpanicked at\b|\bTraceback \(most recent call last\):|"
+    r"\berror\s+TS\d+:|\berror\[E\d+\]:|\berror:\s+\S|\bFATAL:)"
+)
+ERR_KW = re.compile(r"(?:\berror\b|\bfail(?:ed|ure)?\b|\bexception\b|\bassert(?:ionerror)?\b|\bpanic\b|traceback|✖|✗|×)", re.I)
+WARN_PAT = re.compile(r"(?:\bwarning\b|deprecationwarning|resourcewarning|userwarning|pendingdeprecationwarning|\bwarn\b:)", re.I)
+BOILERPLATE = re.compile(
+    r"^(?:npm\s+(?:ERR!|error)\b|yarn\s+error\b|pnpm\s+ERR_PNPM|make(?:\[\d+\])?:\s*\*\*\*|"
+    r"Command failed with exit code|ELIFECYCLE\b|error Command failed|Exited with code\b)",
+    re.I,
+)
+PASS_NOISE = re.compile(r"^(?:PASS\b|ok\s+\d+\b|ok\s+\S+\s+(?:[\d.]+s|\(cached\))|✓|✔|---\s+PASS:)")
+BLOCK_START = re.compile(
+    r"^(?:Traceback \(most recent call last\):|={3,}\s*(?:FAIL|ERROR)\b|={3,}\s*FAILURES\s*={3,}|"
+    r"_{3,}\s+\S+.*_{3,}$|(?:FAIL|ERROR|FATAL|PANIC):|FAIL\s+\S|---\s+FAIL:|"
+    r"✖\s+failing tests:|✖\s+\S|●\s+\S|not ok\b|thread\s+'[^']+'\s+panicked at|"
+    r"error(?:\[E\d+\])?:|×\s+\S)"
+)
+TB_BLOCK_START = re.compile(
+    r"^(?:Traceback \(most recent call last\):|={3,}\s*(?:FAIL|ERROR):|"
+    r"thread\s+'[^']+'\s+panicked at|error\[E\d+\]:)"
+)
+BLOCK_STOP = re.compile(
+    r"^(?:={3,}\s*(?:short test summary|warnings summary|\d+\s+failed)\b|"
+    r"-{10,}$|Ran\s+\d+\s+tests?\b|Test Files\s+|Test Suites:\s+|test result:\s+)"
+)
+
+TAP_TESTS = re.compile(r"^(?:#|ℹ)\s*tests\s+(\d+)\b")
+TAP_PASS = re.compile(r"^(?:#|ℹ)\s*pass\s+(\d+)\b")
+TAP_SKIP = re.compile(r"^(?:#|ℹ)\s*(?:skipped|todo|cancelled)\s+(\d+)\b")
+TAP_PLAN_ZERO = re.compile(r"^1\.\.0\b")
+RAN_N_TESTS = re.compile(r"\bRan\s+(\d+)\s+tests?\b")
+UNITTEST_OK_SKIP = re.compile(r"^OK\s*\([^)]*\bskipped=(\d+)[^)]*\)$")
+UNITTEST_OK_PLAIN = re.compile(r"^OK$")
+PYTEST_ZERO_PATS = (
+    re.compile(r"\bcollected\s+0\s+items?\b", re.I),
+    re.compile(r"\bcollected\s+\d+\s+items?\s*/\s*\d+\s+deselected\s*/\s*0\s+selected\b", re.I),
+    re.compile(r"\bno\s+tests\s+ran\b", re.I),
+)
+PYTEST_SUMMARY = re.compile(r"(?:^=+\s*.*\s*=+$|\bin\s+\d+(?:\.\d+)?s\b)")
+PYTEST_PASSED = re.compile(r"\b(\d+)\s+passed\b")
+PYTEST_SKIPPED = re.compile(r"\b(\d+)\s+skipped\b")
+PYTEST_DESELECTED = re.compile(r"\b(\d+)\s+deselected\b")
+VITEST_NO_FILES = re.compile(r"\bNo test files found\b", re.I)
+VITEST_TESTS = re.compile(r"^\s*Tests\s+(.+)$")
+VITEST_FILES = re.compile(r"^\s*Test Files\s+(.+)$")
+JEST_NO_TESTS = re.compile(r"\bNo tests found\b", re.I)
+JEST_TESTS = re.compile(r"^\s*Tests:\s+(.+)$")
+JEST_SUITES_ZERO = re.compile(r"^\s*Test Suites:\s+0\s+total\b")
+MOCHA_PASS = re.compile(r"\b(\d+)\s+passing\b")
+CARGO_RESULT = re.compile(r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored\b")
+GO_NO_TESTS = re.compile(r"^(?:\?\s+\S+\s+\[no test files\]|testing:\s+warning:\s+no tests to run)$")
+GO_PASS = re.compile(r"^(?:---\s+PASS:|ok\s+\S+\s+(?:[\d.]+s|\(cached\)))")
+_BURST_RUNNERS = frozenset({
+    "pytest", "py.test", "vitest", "jest", "tsc", "tsgo", "oxlint", "eslint",
+    "cargo", "go", "playwright", "turbo", "next", "vite",
+})
+
+
+def _guard_pipefail(cmd: list[str]) -> list[str]:
+    if len(cmd) < 3 or os.path.basename(cmd[0]) not in ("bash", "zsh"):
+        return cmd
+    try:
+        c_idx = cmd.index("-c", 1)
+    except ValueError:
+        return cmd
+    if c_idx + 1 >= len(cmd):
+        return cmd
+    script = cmd[c_idx + 1]
+    if "|" not in script or "pipefail" in script or "-o pipefail" in " ".join(cmd[1:c_idx]):
+        return cmd
+    return [*cmd[:c_idx], "-o", "pipefail", *cmd[c_idx:]]
+
+
+def _clean_line(raw_bytes: bytes) -> str:
+    if b"\r" in raw_bytes:
+        parts = [p for p in raw_bytes.split(b"\r") if p]
+        raw_bytes = parts[-1] if parts else b""
+    if b"\x00" in raw_bytes:
+        raw_bytes = raw_bytes.replace(b"\x00", b"")
+    text = raw_bytes.decode("utf-8", errors="replace")
+    return ANSI_RE.sub("", text) if "\x1b" in text else text
+
+
+def _iter_bounded_lines(log_path: str, max_line_bytes: int = MAX_LINE_BYTES, chunk_bytes: int = CHUNK_BYTES):
+    with open(log_path, "rb") as f:
+        while raw := f.readline(max_line_bytes + 1):
+            if len(raw) > max_line_bytes and not raw.endswith(b"\n"):
+                while rest := f.readline(chunk_bytes):
+                    if rest.endswith(b"\n"):
+                        break
+            yield _clean_line(raw[:max_line_bytes].removesuffix(b"\n"))
+
+
+def _dedup_bucket_add(first: list[str], recent: deque[str], seen_first: set[str], line: str, first_cap: int) -> None:
+    if len(first) < first_cap:
+        if line not in seen_first:
+            seen_first.add(line)
+            first.append(line)
+    elif line not in seen_first and (not recent or recent[-1] != line):
+        recent.append(line)
+
+
+def _stream_analyze(log_path: str, tail: int, maxloc: int, max_warn: int = 5) -> dict:
+    total_lines = 0
+    tail_buf: deque[str] = deque(maxlen=max(tail, 0))
+    first_high_cap, first_err_cap = max(6, maxloc // 2), max(4, maxloc // 3)
+    high_first, high_first_seen, high_recent = [], set(), deque(maxlen=max(maxloc, 8))
+    err_first, err_first_seen, err_recent = [], set(), deque(maxlen=max(maxloc, 8))
+    loc_recent: deque[str] = deque(maxlen=max(maxloc, 8))
+    warnings, warnings_seen = [], set()
+    boilerplate: deque[str] = deque(maxlen=4)
+    block_cap = max(maxloc, 16)
+    last_block, last_tb_block, cur_block = [], [], []
+    cur_is_tb = in_block = zero_signals = ut_saw_ok = False
+    blank_run = passed_total = skipped_total = 0
+    pending_ut_ran: int | None = None
+
+    def close_block() -> None:
+        nonlocal in_block, last_block, last_tb_block, cur_block, cur_is_tb, blank_run
+        if cur_block:
+            last_block = list(cur_block)
+            if cur_is_tb:
+                last_tb_block = list(cur_block)
+        cur_block, cur_is_tb, in_block, blank_run = [], False, False, 0
+
+    inert_line = None
+    for raw_line in _iter_bounded_lines(log_path):
+        total_lines += 1
+        line = raw_line[:MAX_STORED_CHARS]
+        if tail > 0:
+            tail_buf.append(line)
+        if line == inert_line:
+            continue
+        inert_line = None
+        before = (zero_signals, passed_total, skipped_total, pending_ut_ran, ut_saw_ok)
+        s = line.strip()
+
+        if TAP_PLAN_ZERO.match(s) or ((m := TAP_TESTS.match(s)) and int(m.group(1)) == 0):
+            zero_signals = True
+        if m := TAP_PASS.match(s):
+            passed_total += int(m.group(1))
+        if m := TAP_SKIP.match(s):
+            skipped_total += int(m.group(1))
+
+        if m := RAN_N_TESTS.search(s):
+            n_ran = int(m.group(1))
+            if n_ran == 0:
+                zero_signals, pending_ut_ran = True, 0
+            else:
+                if pending_ut_ran is not None and not ut_saw_ok:
+                    passed_total += pending_ut_ran
+                pending_ut_ran, ut_saw_ok = n_ran, False
+        if m := UNITTEST_OK_SKIP.match(s):
+            n_skip = int(m.group(1))
+            skipped_total += n_skip
+            if pending_ut_ran is not None:
+                passed_total += max(0, pending_ut_ran - n_skip)
+                ut_saw_ok = True
+        elif UNITTEST_OK_PLAIN.match(s) and pending_ut_ran is not None and not ut_saw_ok:
+            passed_total += pending_ut_ran
+            ut_saw_ok = True
+
+        if any(p.search(s) for p in PYTEST_ZERO_PATS):
+            zero_signals = True
+        if PYTEST_SUMMARY.search(s):
+            mp, ms, md = PYTEST_PASSED.search(s), PYTEST_SKIPPED.search(s), PYTEST_DESELECTED.search(s)
+            passed_total += int(mp.group(1)) if mp else 0
+            skipped_total += int(ms.group(1)) if ms else 0
+            if md and not mp and int(md.group(1)) > 0:
+                zero_signals = True
+
+        if VITEST_NO_FILES.search(s):
+            zero_signals = True
+        if m := VITEST_TESTS.match(line):
+            body = m.group(1)
+            if mp := PYTEST_PASSED.search(body):
+                val = int(mp.group(1))
+                zero_signals = zero_signals or val == 0
+                passed_total += val
+            if ms := re.search(r"\b(\d+)\s+(?:skipped|todo)\b", body):
+                skipped_total += int(ms.group(1))
+        if (m := VITEST_FILES.match(line)) and (mp := PYTEST_PASSED.search(m.group(1))) and int(mp.group(1)) == 0:
+            zero_signals = True
+
+        if JEST_NO_TESTS.search(s) or JEST_SUITES_ZERO.match(line):
+            zero_signals = True
+        if m := JEST_TESTS.match(line):
+            body = m.group(1)
+            if mp := PYTEST_PASSED.search(body):
+                passed_total += int(mp.group(1))
+            if ms := re.search(r"\b(\d+)\s+(?:skipped|todo|pending)\b", body):
+                skipped_total += int(ms.group(1))
+            if re.search(r"\b0\s+total\b", body):
+                zero_signals = True
+
+        if m := MOCHA_PASS.search(s):
+            val = int(m.group(1))
+            zero_signals = zero_signals or val == 0
+            passed_total += val
+
+        if m := CARGO_RESULT.match(s):
+            c_pass, c_ign = int(m.group(1)), int(m.group(3))
+            passed_total += c_pass
+            skipped_total += c_ign
+            if c_pass == 0 and c_ign == 0:
+                zero_signals = True
+
+        if GO_NO_TESTS.match(s):
+            zero_signals = True
+        elif GO_PASS.match(s):
+            passed_total += 1
+
+        is_boiler = bool(BOILERPLATE.search(s))
+        is_pass_noise = bool(PASS_NOISE.search(s))
+        is_high = bool(HIGH_ERR.search(s) or ASSERT_DIFF.search(line) or PY_TB.search(line) or TS_RUST_ERR.search(line))
+        is_warn = bool(WARN_PAT.search(line)) and not PY_TB.search(line) and not BLOCK_START.search(s) and not is_high
+
+        if not is_boiler and not is_warn and BLOCK_START.search(s):
+            close_block()
+            cur_block, cur_is_tb, in_block, blank_run = [line], bool(TB_BLOCK_START.search(s)), True, 0
+        elif in_block:
+            if is_boiler or is_pass_noise or BLOCK_STOP.search(s):
+                close_block()
+            elif not s:
+                blank_run += 1
+                if blank_run >= 2:
+                    close_block()
+            else:
+                blank_run = 0
+                if len(cur_block) < block_cap:
+                    cur_block.append(line)
+                    if PY_TB.search(line) or ASSERT_DIFF.search(line):
+                        cur_is_tb = True
+                else:
+                    close_block()
+
+        if not s:
+            continue
+        if is_boiler:
+            if not boilerplate or boilerplate[-1] != line:
+                boilerplate.append(line)
+        elif is_warn:
+            if len(warnings) < max_warn and line not in warnings_seen:
+                warnings_seen.add(line)
+                warnings.append(line)
+        elif is_high:
+            _dedup_bucket_add(high_first, high_recent, high_first_seen, line, first_high_cap)
+        elif not is_pass_noise and ERR_KW.search(line):
+            _dedup_bucket_add(err_first, err_recent, err_first_seen, line, first_err_cap)
+        elif not is_pass_noise and LOC.search(line):
+            if not loc_recent or loc_recent[-1] != line:
+                loc_recent.append(line)
+        elif not in_block and before == (zero_signals, passed_total, skipped_total, pending_ut_ran, ut_saw_ok):
+            inert_line = line
+
+    close_block()
+    if pending_ut_ran is not None and pending_ut_ran > 0 and not ut_saw_ok:
+        passed_total += pending_ut_ran
+    zero_tests = passed_total == 0 and zero_signals
+    all_skipped = passed_total == 0 and not zero_tests and skipped_total > 0
+    return {
+        "total_lines": total_lines, "tail": list(tail_buf),
+        "last_tb_block": last_tb_block, "last_block": last_block,
+        "high_errors": high_first + list(high_recent),
+        "err_lines": err_first + list(err_recent),
+        "loc_lines": list(loc_recent), "warnings": warnings,
+        "boilerplate": list(boilerplate), "zero_tests": zero_tests, "all_skipped": all_skipped,
+    }
+
+
+def _select_failure_lines(info: dict, maxloc: int) -> list[str]:
+    selected: list[str] = []
+    seen: set[str] = set()
+
+    def add(lines: list[str], cap: int | None = None) -> None:
+        added = 0
+        for ln in lines:
+            if cap is not None and added >= cap:
+                break
+            if ln not in seen:
+                seen.add(ln)
+                selected.append(ln)
+                added += 1
+
+    add(info.get("last_tb_block", []), maxloc)
+    for key in ("last_block", "high_errors", "err_lines", "loc_lines"):
+        add(info.get(key, []), max(0, maxloc - len(selected)))
+    add(info.get("warnings", []), 5)
+    add(info.get("tail", []))
+    if not selected:
+        add(info.get("boilerplate", []), 4)
+    return selected
+
+
+def _signal_name(sig_num: int) -> str:
+    try:
+        return signal.Signals(sig_num).name
+    except ValueError:
+        return f"SIG{sig_num}"
+
+
+def _terminate_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        with suppress(OSError):
+            proc.terminate()
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=0.5)
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        with suppress(OSError):
+            proc.kill()
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=1.0)
+
+
+# ---- Queue, local duration record, pruning, and cross-OS watchdog ----
+def _state_root() -> Path:
+    ov = os.environ.get("SISO_RUN_STATE_DIR") or os.environ.get("SISO_RUN_CACHE_DIR")
+    return Path(ov) if ov else (Path.home() / ".local" / "state" / "siso" / "run-v2")
+
+
+def _slots_dir() -> Path:
+    ov = os.environ.get("SISO_RUN_STATE_DIR") or os.environ.get("SISO_RUN_CACHE_DIR")
+    return (Path(ov) / "slots") if ov else (Path.home() / ".local" / "state" / "siso" / "room-v1" / "burst-slots")
+
+
+def _default_slots() -> int:
+    if raw := os.environ.get("SISO_RUN_SLOTS"):
+        with suppress(ValueError):
+            return max(1, int(raw))
+    ram_gb = 16
+    with suppress(Exception):
+        if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:
+            ram_gb = int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 ** 3))
+        elif sys.platform == "darwin":
+            ram_gb = int(int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=2).strip()) // (1024 ** 3))
+    return 2 if ram_gb <= 20 else min(4, max(2, ram_gb // 8))
+
+
+def _env_num(name: str, default: float, cast=float):
+    try:
+        return max(cast(0), cast(os.environ.get(name, str(default))))
+    except ValueError:
+        return cast(default)
+
+
+def _burst_wait() -> float:
+    raw = os.environ.get("SISO_QUIET_PASS_BURST_WAIT") or os.environ.get("SISO_RUN_MAX_WAIT") or "180"
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 180.0
+
+
+def _repo_root(cwd: Path) -> Path:
+    real = Path(os.path.realpath(cwd))
+    for p in (real, *real.parents):
+        try:
+            if (p / ".git").exists():
+                return p
+        except OSError:
+            break
+    return real
+
+
+def _dur_key(cmd: list[str], cwd: Path) -> str:
+    sig = json.dumps([str(_repo_root(cwd)), cmd[:6]], separators=(",", ":"))
+    return hashlib.sha256(sig.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def _valid_num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+
+
+def _load_durations_unlocked(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _prune_durations_dict(data: dict, now: float) -> dict:
+    max_age = _env_num("SISO_RUN_DUR_MAX_AGE_SEC", 14 * 86400)
+    max_entries = max(1, _env_num("SISO_RUN_DUR_MAX_ENTRIES", 500, int))
+    max_bytes = max(128, _env_num("SISO_RUN_DUR_MAX_BYTES", 256 * 1024, int))
+    fresh: dict = {}
+    for k, v in data.items():
+        if not (isinstance(k, str) and isinstance(v, dict) and _valid_num(v.get("ts")) and isinstance(v.get("durs"), list)):
+            continue
+        ts = float(v["ts"])
+        durs = [float(x) for x in v["durs"] if _valid_num(x) and float(x) >= 0.0][-5:]
+        if durs and (now - ts) <= max_age:
+            fresh[k] = {"durs": durs, "ts": ts}
+    out = dict(sorted(fresh.items(), key=lambda kv: kv[1]["ts"], reverse=True)[:max_entries])
+    while len(out) > 1 and len(json.dumps(out, separators=(",", ":")).encode("utf-8")) > max_bytes:
+        del out[min(out, key=lambda k: out[k]["ts"])]
+    return out
+
+
+def _expected_duration(state_dir: Path, dkey: str) -> float | None:
+    rec = _load_durations_unlocked(state_dir / "durations.json").get(dkey)
+    if not isinstance(rec, dict) or not isinstance(rec.get("durs"), list):
+        return None
+    durs = [float(x) for x in rec["durs"] if _valid_num(x) and float(x) >= 0.0]
+    return statistics.median(durs) if durs else None
+
+
+def _update_durations(state_dir: Path, mutator) -> None:
+    """Atomically load, mutate, prune, and replace durations.json under an exclusive flock; fail-open."""
+    tmp: Path | None = None
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(state_dir / "durations.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            dur_p = state_dir / "durations.json"
+            data = _load_durations_unlocked(dur_p)
+            updated = mutator(data, time.time())
+            if updated is not None:
+                tmp = state_dir / f".durations.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+                tmp.write_text(json.dumps(updated, separators=(",", ":")), "utf-8")
+                os.replace(tmp, dur_p)
+                tmp = None
+        finally:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(fd)
+    except OSError:
+        if tmp is not None:
+            with suppress(OSError):
+                tmp.unlink()
+
+
+def _record_duration(state_dir: Path, dkey: str, secs: float) -> None:
+    def _add(data: dict, now: float) -> dict:
+        prev = data.get(dkey) if isinstance(data.get(dkey), dict) else {}
+        raw = prev.get("durs") if isinstance(prev.get("durs"), list) else []
+        durs = [float(x) for x in raw if _valid_num(x) and float(x) >= 0.0][-4:]
+        durs.append(round(max(0.0, secs), 3))
+        data[dkey] = {"durs": durs, "ts": round(now, 1)}
+        return _prune_durations_dict(data, now)
+    _update_durations(state_dir, _add)
+
+
+def _needs_burst_slot(cmd: list[str]) -> bool:
+    if not cmd:
+        return False
+    head, rest = os.path.basename(cmd[0]), cmd[1:]
+    if head in _BURST_RUNNERS or (head in ("node", "tsx", "bun") and "--test" in rest):
+        return True
+    if head.startswith("python") and ("unittest" in rest or "pytest" in rest):
+        return True
+    return head in ("npm", "pnpm", "yarn", "bun") and any(
+        t in rest or t.startswith(("check:", "verify:", "test:", "lint:"))
+        for t in ("test", "build", "typecheck", "verify", "check", "lint")
+    )
+
+
+def _in_mac_turn() -> bool:
+    """Whether the job that started us holds this Mac's turn: `<REPO>_MAC_TURN` is its process number, or 1 from older checkouts."""
+    return any(_turn_holder_alive(holder) for name, holder in os.environ.items() if name.endswith("_MAC_TURN"))
+
+
+def _turn_holder_alive(holder: str) -> bool:
+    if holder == "1":
+        return True
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", holder):
+        return False
+    try:
+        os.kill(int(holder), 0)
+    except PermissionError:  # alive, and someone else's
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def _should_queue(cmd: list[str], state_dir: Path, dkey: str) -> bool:
+    mode = os.environ.get("SISO_QUIET_PASS_BURST", "auto").lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if os.environ.get("SISO_IN_BURST_SLOT") == "1" or os.environ.get("SISO_IN_QUEUE_SLOT") == "1":
+        return False
+    if _in_mac_turn():
+        return False
+    if mode in ("1", "true", "yes", "force") or os.environ.get("SISO_RUN_QUEUE_ALL") == "1":
+        return True
+    est = _expected_duration(state_dir, dkey)
+    return (est >= _env_num("SISO_RUN_FAST_SEC", 10.0)) if est is not None else _needs_burst_slot(cmd)
+
+
+def _open_safe_slot_lock(path: Path):
+    """Open 0-byte 0o600 O_NOFOLLOW regular lockfile (matches BurstPermissions contract)."""
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fh = os.fdopen(fd, "r+b")
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size != 0:
+        fh.close()
+        return None
+    if info.st_mode & 0o077:
+        os.fchmod(fd, 0o600)
+    return fh
+
+
+def _mac_turn_held() -> bool:
+    """True while another repo's proof or show holds this Mac: somebody has a lock on its ~/.local/state/<repo>-mac.turn."""
+    if sys.platform != "darwin":
+        return False
+    state = Path.home() / ".local/state"
+    try:
+        turns = [name for name in os.listdir(state) if name.endswith("-mac.turn")]
+    except OSError:
+        return False
+    return any(_turn_file_locked(state / name) for name in turns)
+
+
+def _turn_file_locked(turn: Path) -> bool:
+    """Whether somebody holds this one turn.
+
+    The repo's mac-turn.sh gives up at once when it finds the lock taken, so never take it here, not even for a moment:
+    F_GETLK asks macOS whether somebody holds it. (Linux does not report flock locks this way, and has no such turn.)
+    """
+    try:
+        fd = os.open(turn, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        # struct flock on macOS: start, length, pid, type, whence
+        query = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        return struct.unpack("qqihh", fcntl.fcntl(fd, fcntl.F_GETLK, query))[3] != fcntl.F_UNLCK
+    except (OSError, struct.error):
+        return False
+    finally:
+        os.close(fd)
+
+
+def _other_slot_busy(slots_dir: Path, slots: int, mine: int) -> bool:
+    for idx in range(slots):
+        if idx == mine or (fh := _open_safe_slot_lock(slots_dir / f"slot-{idx}.lock")) is None:
+            continue
+        with fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    return False
+
+
+def _describe_busy_slots(meta_dir: Path, slots: int) -> str:
+    now, parts = time.time(), ["a proof or show has a turn"] if _mac_turn_held() else []
+    for idx in range(slots):
+        with suppress(OSError, ValueError, TypeError):
+            m = json.loads((meta_dir / f"slot-{idx}.meta").read_text("utf-8"))
+            el = max(0, int(now - float(m.get("started", now))))
+            parts.append(f"slot-{idx}:{str(m.get('cmd', '?'))[:72]} pid={m.get('pid', '?')} {el}s")
+    return ", ".join(parts) if parts else f"all {slots} slots busy"
+
+
+def _has_live_ticket(qdir: Path, before_name: str | None = None) -> bool:
+    for entry in sorted(qdir.iterdir()):
+        if not entry.name.endswith(".ticket") or (before_name is not None and entry.name >= before_name):
+            continue
+        try:
+            efd = os.open(entry, os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(efd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with suppress(OSError):
+                entry.unlink()
+            fcntl.flock(efd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            return True
+        except OSError:
+            continue
+        finally:
+            os.close(efd)
+    return False
+
+
+def _acquire_queue_slot(cmd: list[str] | None = None, max_wait: float | None = None, quiet: bool = False, err_out=None):
+    """Acquire one FIFO queue slot; returns (slot_fh, meta_path) or (None, None) on timeout/error."""
+    tfd: int | None = None
+    tmp_t = tpath = None
+    try:
+        sdir, stdir = _slots_dir(), _state_root()
+        qdir, mdir = stdir / "queue", stdir / "slot-meta"
+        os.makedirs(sdir, mode=0o700, exist_ok=True)
+        if not (os.environ.get("SISO_RUN_STATE_DIR") or os.environ.get("SISO_RUN_CACHE_DIR")):
+            want_real = os.path.join(os.path.realpath(os.path.expanduser("~")), ".local/state/siso/room-v1/burst-slots")
+            if os.path.realpath(str(sdir)) != want_real:
+                return None, None
+        qdir.mkdir(parents=True, exist_ok=True)
+        mdir.mkdir(parents=True, exist_ok=True)
+        slots = _default_slots()
+        wait_limit = _burst_wait() if max_wait is None else max_wait
+
+        def _try_any_slot():
+            opened_any = False
+            for idx in range(slots):
+                fh = _open_safe_slot_lock(sdir / f"slot-{idx}.lock")
+                if fh is None:
+                    continue
+                opened_any = True
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if _mac_turn_held() and _other_slot_busy(sdir, slots, idx):
+                        fh.close()
+                        break
+                    mp = mdir / f"slot-{idx}.meta"
+                    if cmd is not None:
+                        tmp_m = mdir / f".slot-{idx}.{os.getpid()}.tmp"
+                        try:
+                            short = " ".join([os.path.basename(cmd[0]), *cmd[1:]])[:80] if cmd else "?"
+                            tmp_m.write_text(json.dumps({"pid": os.getpid(), "cmd": short, "started": time.time()}), "utf-8")
+                            os.replace(tmp_m, mp)
+                        except OSError:
+                            with suppress(OSError):
+                                tmp_m.unlink()
+                    return fh, mp, True
+                except BlockingIOError:
+                    fh.close()
+            return None, None, opened_any
+
+        if not _has_live_ticket(qdir):
+            fh, mp, ok = _try_any_slot()
+            if fh is not None or not ok:
+                return fh, mp
+
+        tname = f"{time.time_ns():020d}-{os.getpid():08d}-{uuid.uuid4().hex[:6]}.ticket"
+        tmp_t = qdir / f".{tname}.tmp"
+        tfd = os.open(tmp_t, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(tfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.replace(tmp_t, qdir / tname)
+        tpath, tmp_t = qdir / tname, None
+
+        announced, deadline, ew = False, time.monotonic() + wait_limit, err_out or sys.stderr
+        while True:
+            if not _has_live_ticket(qdir, before_name=tname):
+                fh, mp, ok = _try_any_slot()
+                if fh is not None or not ok:
+                    return fh, mp
+            if not announced and not quiet:
+                announced = True
+                print(f"quiet-pass: waiting for slot ({_describe_busy_slots(mdir, slots)}; max-wait {wait_limit:g}s)",
+                      file=ew, flush=True)
+            if time.monotonic() >= deadline:
+                if announced and not quiet:
+                    print(f"quiet-pass: max-wait {wait_limit:g}s reached, starting anyway", file=ew, flush=True)
+                return None, None
+            time.sleep(0.05)
+    except OSError:
+        return None, None
+    finally:
+        for p in (tpath, tmp_t):
+            if p is not None:
+                with suppress(OSError):
+                    p.unlink()
+        if tfd is not None:
+            with suppress(OSError):
+                fcntl.flock(tfd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(tfd)
+
+
+def _acquire_burst_slot():
+    """Backwards-compatible helper tested directly by test_quiet_pass.py (BurstPermissions / BurstWait)."""
+    return _acquire_queue_slot(cmd=None, max_wait=_burst_wait(), quiet=True)[0]
+
+
+def prune_state(state_dir: Path, log_dir: Path | None = None, force: bool = False) -> None:
+    """Prune old/oversized logs and duration records (throttled to 60s)."""
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        stamp, now = state_dir / ".prune-stamp", time.time()
+        if not force and os.environ.get("SISO_RUN_PRUNE_NOW") != "1":
+            with suppress(OSError):
+                if (now - stamp.stat().st_mtime) < 60.0:
+                    return
+        with suppress(OSError):
+            stamp.write_text(str(int(now)), "utf-8")
+
+        ldir = log_dir or (state_dir / "logs")
+        if ldir.is_dir():
+            max_age = _env_num("SISO_RUN_LOG_MAX_AGE_SEC", 7 * 86400)
+            max_bytes = _env_num("SISO_RUN_LOG_MAX_BYTES", 50 * 1024 * 1024, int)
+            uid, logs = os.getuid(), []
+            for p in ldir.iterdir():
+                if not p.name.startswith("quiet-pass-") or not p.name.endswith(".log"):
+                    continue
+                try:
+                    st = p.stat()
+                    if st.st_uid != uid or not stat.S_ISREG(st.st_mode):
+                        continue
+                except OSError:
+                    continue
+                if (now - st.st_mtime) > max_age:
+                    with suppress(OSError):
+                        p.unlink()
+                else:
+                    logs.append((st.st_mtime, st.st_size, p))
+            logs.sort()
+            total = sum(sz for _, sz, _ in logs)
+            for _mt, sz, p in logs:
+                if total <= max_bytes:
+                    break
+                with suppress(OSError):
+                    p.unlink()
+                    total -= sz
+
+        if (state_dir / "durations.json").is_file():
+            def _prune(data: dict, ts: float):
+                pruned = _prune_durations_dict(data, ts)
+                return pruned if pruned != data else None
+            _update_durations(state_dir, _prune)
+
+        for sub in (state_dir, state_dir / "queue", state_dir / "slot-meta"):
+            if sub.is_dir():
+                for p in sub.iterdir():
+                    if p.name.endswith(".tmp"):
+                        with suppress(OSError):
+                            if (now - p.stat().st_mtime) > 300:
+                                p.unlink()
+    except OSError:
+        pass
+
+
+def _make_preexec(low_priority: bool):
+    def _preexec():
+        os.setsid()
+        if low_priority:
+            with suppress(OSError):
+                cur = os.nice(0)
+                if cur < 19:
+                    os.nice(19 - cur)
+        if sys.platform.startswith("linux"):
+            with suppress(Exception):
+                ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    return _preexec
+
+
+def _memory_kills() -> tuple[int, str]:
+    """How many processes the kernel has stopped in this command's own memory group, and the group's limit.
+
+    Agents' commands on the laptop each have such a group (agent-command-group.sh, EDGE-CASES 139). Elsewhere: 0."""
+    try:
+        group = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().removeprefix("0::"))
+        if not group.name.startswith("cmd-"):
+            return 0, ""
+        events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
+        limit = (group / "memory.max").read_text().strip()
+        return int(events["oom_kill"]), f" (one command may use {int(limit) / 2**30:.3g} GB here)" if limit.isdigit() else ""
+    except (OSError, ValueError, KeyError):
+        return 0, ""
+
+
+def _exec_with_watchdog(cmd: list[str], log_path: str | None, child_env: dict[str, str],
+                        timeout: float | None, low_priority: bool, out=None) -> tuple[int, bool, float]:
+    """Run cmd in its own process group with a pipe-EOF watchdog so child+grandchildren die on runner SIGKILL."""
+    t0, timed_out, log_fh = time.monotonic(), False, None
+    kills_before = _memory_kills()[0]
+    try:
+        if log_path is not None:
+            with suppress(OSError):
+                log_fh = open(log_path, "wb")
+        r_fd, w_fd = os.pipe()
+        os.set_inheritable(w_fd, False)
+        wd = proc = None
+        try:
+            def _note(msg: str) -> None:
+                if log_fh is not None:
+                    try:
+                        log_fh.write(msg.encode())
+                        return
+                    except OSError:
+                        pass
+                print(msg.rstrip("\n"), file=out or sys.stderr)
+
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=log_fh, stderr=subprocess.STDOUT if log_fh is not None else None,
+                    stdin=subprocess.DEVNULL, env=child_env,
+                    preexec_fn=_make_preexec(low_priority), close_fds=True,
+                )
+            except FileNotFoundError:
+                _note(f"quiet-pass: command not found: {cmd[0]}\n")
+                return 127, False, time.monotonic() - t0
+            except (PermissionError, IsADirectoryError):
+                _note(f"quiet-pass: not executable: {cmd[0]}\n")
+                return 126, False, time.monotonic() - t0
+
+            with suppress(OSError):
+                wd = subprocess.Popen(
+                    [
+                        "/bin/sh", "-c",
+                        'IFS= read -r s; [ "$s" = OK ] || { kill -TERM -"$1" 2>/dev/null; sleep 0.1; kill -KILL -"$1" 2>/dev/null; }',
+                        "_", str(proc.pid),
+                    ],
+                    stdin=r_fd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    close_fds=True, start_new_session=True,
+                )
+            os.close(r_fd)
+            r_fd = -1
+
+            def _on_term(_signum, _frame):
+                if proc is not None:
+                    _terminate_group(proc)
+                raise SystemExit(143)
+
+            prev_term = signal.signal(signal.SIGTERM, _on_term)
+            try:
+                try:
+                    rc = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _terminate_group(proc)
+                    _note(f"\nquiet-pass: timed out after {timeout:g}s\n")
+                    rc, timed_out = 124, True
+                except KeyboardInterrupt:
+                    _terminate_group(proc)
+                    _note("\nquiet-pass: interrupted\n")
+                    rc = 130
+            finally:
+                signal.signal(signal.SIGTERM, prev_term)
+            kills, limit = _memory_kills()
+            if rc and kills > kills_before:
+                _note(f"\nquiet-pass: ran out of memory{limit}; the kernel stopped {kills - kills_before} process(es). "
+                      "Use fewer workers, or run it on the Mini or the worker: heavy -- <cmd>\n")
+            return rc, timed_out, time.monotonic() - t0
+        finally:
+            if r_fd >= 0:
+                with suppress(OSError):
+                    os.close(r_fd)
+            with suppress(OSError):
+                os.write(w_fd, b"OK\n")
+            with suppress(OSError):
+                os.close(w_fd)
+            if wd is not None:
+                try:
+                    wd.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        wd.kill()
+                        wd.wait(timeout=0.5)
+    finally:
+        if log_fh is not None:
+            with suppress(OSError):
+                log_fh.close()
+
+
+def _try_mkstemp(directory: str | Path) -> str | None:
+    """Create a temp log file and probe 1 byte so a full/unwritable dir fails over before running cmd."""
+    log, fd = None, -1
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with suppress(AttributeError, OSError):
+            st = os.statvfs(directory)
+            if st.f_bavail * st.f_frsize < 65536:
+                return None
+        fd, log = tempfile.mkstemp(prefix="quiet-pass-", suffix=".log", dir=str(directory))
+        os.write(fd, b"\n")
+        os.ftruncate(fd, 0)
+        os.close(fd)
+        return log
+    except OSError:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+        if log is not None:
+            with suppress(OSError):
+                os.unlink(log)
+        return None
+
+
+def _make_log_path(state_dir: Path, fmt: str) -> str | None:
+    if fmt == "siso-run" and os.environ.get("SISO_RUN_LOG_DIR"):
+        if p := _try_mkstemp(os.environ["SISO_RUN_LOG_DIR"]):
+            return p
+    if p := _try_mkstemp(state_dir / "logs"):
+        return p
+    return _try_mkstemp(tempfile.gettempdir())
+
+
+def _emit_result(cmd: list[str], rc: int, timed_out: bool, secs: float, log: str | None,
+                 label: str | None, tail: int, maxloc: int, keep: bool, allow_empty: bool, fmt: str, out) -> int:
+    sig_detail: str | None = None
+    if rc < 0:
+        sig_num = -rc
+        sig_detail, rc = f"signal {_signal_name(sig_num)}", 128 + sig_num
+    elif timed_out:
+        sig_detail = "timeout"
+
+    if log is None:
+        return rc
+    try:
+        info = _stream_analyze(log, tail=tail, maxloc=maxloc)
+    except OSError:
+        return rc
+
+    nlines = info["total_lines"]
+    if label:
+        shown_label = " ".join(label.split())
+    elif fmt == "siso-run":
+        raw_lbl = " ".join(" ".join(cmd[:4]).split())
+        shown_label = (raw_lbl[:120] + "...") if len(raw_lbl) > 120 else (raw_lbl + (" ..." if len(cmd) > 4 else ""))
+    else:
+        shown_label = os.path.basename(cmd[0])
+
+    if rc == 0 and not allow_empty and (info["zero_tests"] or info["all_skipped"]):
+        tag = "EMPTY" if info["zero_tests"] else "SKIPPED-ALL"
+        why = "0 tests ran" if info["zero_tests"] else "0 passed, all tests skipped"
+        print(f"{tag} {shown_label} ({why}, exit 5, {secs:.1f}s)", file=out)
+        for ln in _select_failure_lines(info, maxloc)[:maxloc]:
+            print(ln.rstrip()[:240], file=out)
+        print(f"log: {log}", file=out)
+        return 5
+
+    if rc == 0:
+        if fmt == "siso-run":
+            print(f"PASS ({secs:.1f}s, {nlines} lines) {shown_label} -> {log}", file=out)
+        else:
+            print(f"PASS {shown_label} ({nlines} lines hidden, {secs:.1f}s)", file=out)
+            if keep:
+                print(f"log: {log}", file=out)
+        if not keep:
+            with suppress(OSError):
+                os.unlink(log)
+        return 0
+
+    lines = _select_failure_lines(info, maxloc)
+    if not lines and sig_detail:
+        lines = [f"quiet-pass: process terminated ({sig_detail}, exit {rc})"]
+    detail_str = f", {sig_detail}" if sig_detail else ""
+    if fmt == "siso-run":
+        print(f"FAIL exit={rc}{detail_str} ({secs:.1f}s, {nlines} lines) {shown_label} -> {log}", file=out)
+        for ln in lines[:33]:
+            print(f"  {ln.rstrip()[:240]}", file=out)
+        return rc
+
+    print(f"FAIL {shown_label} (exit {rc}{detail_str}, {secs:.1f}s)", file=out)
+    for ln in lines:
+        print(ln.rstrip()[:240], file=out)
+    print(f"log: {log}", file=out)
+    return rc
+
+
+def run(cmd: list[str], label: str | None = None, tail: int = 12, maxloc: int = 20, keep: bool = False,
+        allow_empty: bool = False, fmt: str = "default", out=None, timeout: float | None = None) -> int:
+    out = out or sys.stdout
+    cmd = _guard_pipefail(cmd)
+    if not allow_empty and os.environ.get("QUIET_PASS_ALLOW_EMPTY", "").lower() in ("1", "true", "yes"):
+        allow_empty = True
+    if timeout is None and os.environ.get("QUIET_PASS_TIMEOUT"):
+        with suppress(ValueError):
+            timeout = float(os.environ["QUIET_PASS_TIMEOUT"])
+
+    state_dir = _state_root()
+    log = _make_log_path(state_dir, fmt)
+    dkey = _dur_key(cmd, Path.cwd())
+    want_queue = _should_queue(cmd, state_dir, dkey)
+    slot_fh = slot_meta_p = None
+    try:
+        if want_queue:
+            slot_fh, slot_meta_p = _acquire_queue_slot(cmd=cmd)
+
+        child_env = os.environ.copy()
+        child_env.update({"GIT_PAGER": "cat", "PAGER": "cat", "LESS": "-FRX"})
+        if want_queue or slot_fh is not None:
+            child_env["SISO_IN_BURST_SLOT"] = "1"
+            child_env["SISO_IN_QUEUE_SLOT"] = "1"
+
+        low_prio = sys.platform.startswith("linux") and os.environ.get("SISO_RUN_NO_NICE") != "1"
+        rc, timed_out, secs = _exec_with_watchdog(cmd, log, child_env, timeout, low_prio, out=out)
+        _record_duration(state_dir, dkey, secs)
+    finally:
+        if slot_meta_p is not None:
+            with suppress(OSError):
+                slot_meta_p.unlink()
+        if slot_fh is not None:
+            with suppress(OSError):
+                slot_fh.close()
+
+    prune_state(state_dir)
+    return _emit_result(cmd, rc, timed_out, secs, log, label, tail, maxloc, keep, allow_empty, fmt, out)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--label")
+    ap.add_argument("--tail", type=int, default=12)
+    ap.add_argument("--max", type=int, default=20, dest="maxloc")
+    ap.add_argument("--timeout", type=float, default=None, help="kill command after N seconds (exit 124)")
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--allow-empty", action="store_true")
+    ap.add_argument("--format", choices=("default", "siso-run"), default="default")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER)
+    a = ap.parse_args(argv)
+    if a.timeout is not None and a.timeout <= 0:
+        ap.error("--timeout must be > 0")
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not cmd:
+        ap.error("give a command after --")
+    return run(cmd, a.label, a.tail, a.maxloc, a.keep, a.allow_empty, a.format, timeout=a.timeout)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

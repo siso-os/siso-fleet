@@ -1,0 +1,1625 @@
+#!/usr/bin/env python3
+"""siso-kit-rollout: carry each Bedrock release into the repos on factory/kit-rollout.json, with nobody watching.
+
+launchd on the Mini starts a tick every 2 minutes. While a release is on its way a tick goes round and round: at once after a step that moved
+something, after LOOK_S when all wait for their checks. Everything is written down after each step, so a tick may be killed anywhere.
+
+  new release tag -> the `first` repo: deliver, pull request, green on that exact commit, merge, its main green
+                  -> only then the others, all at once
+
+A check that somebody or something cancelled says nothing about the code, so it is run once more; a second cancel counts as a failure.
+A check that main already failed before the update was merged (a signing key that is missing, say) does not count against the update.
+A repo that fails is held with the reason, and its pull request stays open for a person. Once somebody pushes to one it is
+theirs: this job never merges, replaces or closes it. The release stops everywhere
+when the `first` repo is held or when any two are, and a stopped release is never retried: the next tag starts afresh.
+A newer release waits while an upgrade is open, or merged and not yet proven; dropping it would leave the last repos with none.
+`merge: false` opens the pull request and leaves the merge to that repo's owner. `hold` (a reason) skips a repo, with
+`until` (2026-12-25T14:00:00Z) only to that minute, so that nobody has to remember to lift it.
+`every_hours` keeps a small repo to one release in that time: releases can land every hour, and it would be nothing but upgrades.
+Releases before `from` are left alone: their `siso deliver` was not yet safe to run with nobody watching.
+
+Code a repo copied out of the engine (`.upstream-graft.json`) follows once its kit is on the release, in a pull request of
+its own that never stops the release. A draft (both sides changed the same lines, or the copied code's test failed) is left
+to a person, and so is a repo with `merge: false` or no required check. `kit: false` is a repo with copied code and no kit.
+
+`follows` is for the repo that cannot wait for a release: it takes one commit of the engine's main at a time, the newest, once that
+exact commit is proven: green in the merge queue, green on main, and through the certification a release gets, which this job starts.
+That repo's own lander lands the pull request (`omarchy-land`, every ready change, no hand). The next commit is taken when its build
+machine is free: `idle` names the check of everything its main has, green on main's tip for QUIET_MIN minutes. In a repo that never rests
+it is taken `every_hours` all the same. One that its main took back waits those hours too. One nobody took makes way after `every_hours`.
+
+A repo with no `kit.lock` that calls the engine's shared workflows gets the same steps; its upgrade is the pinned line.
+
+`parts` is for a site that runs on copies of SISO's shared code (sisodias/siso): the commands that refresh them there, and rebuild what is
+built from them. `{siso}` is a clone whose origin/HEAD is SISO's main. When the first command changes nothing there is nothing to bring.
+Otherwise the result is a pull request that merges once the site's own checks are green. One that is red stays open and is reported; one
+that a person closes is not offered again until the shared code changes once more. Putting the site live stays with its owner.
+
+It also gives the engine its releases. A change to a check merges there without a version, so that two of them never want the same
+one. When `siso release due` says main holds such changes, this job opens one pull request with the next number for all of them,
+and GitHub merges it once its checks are green. One that is in conflict, or no longer has the right number, is closed and made anew.
+
+  siso-kit-rollout tick      one step for every repo (what launchd runs: files/mini/com.siso.kit-rollout.plist)
+  siso-kit-rollout status    where the release is, per repo, and how long the last ones took
+
+When it looks stuck, `status` names the repo and the reason:
+  held              repair the cause in that repo or in the engine; the next release tries again by itself
+  "... never ran"   a name in `required` that no workflow reports: it must run on pull requests and on main
+  waiting for long  read that pull request's checks; the machine that runs them may be busy or paused
+  nothing moves     ~/Library/Logs/siso/kit-rollout.out on the Mini has one line per tick, and kit-rollout.err each command that took over SLOW_S
+To add a repo, give it a row with the checks its main already has to pass. To stop it all:
+launchctl bootout gui/$(id -u)/com.siso.kit-rollout
+
+State: ~/.local/state/siso-kit-rollout/state.json (factory/keep.json watches it) and history.jsonl.
+The upgrade itself is Bedrock's `siso deliver`; the merge is bin/omarchy-land, which reads the checks again and pins the head.
+"""
+import argparse, collections, contextlib, copy, fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from control_plane import pins  # noqa: E402
+from control_plane.again import AUTHOR, NOW, WHEN_MAIN_MOVES, again  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+HOME = Path.home()
+STATE = Path(os.environ.get('SISO_KIT_ROLLOUT_STATE', HOME / '.local/state/siso-kit-rollout'))
+WORK = Path(os.environ.get('SISO_KIT_ROLLOUT_WORK', HOME / 'SISO_Workspace/_data/kit-rollout'))
+CONFIG = HERE.parent / 'factory/kit-rollout.json'
+BUILD_LIMIT_S = 2700  # installing the engine and one upgrade: minutes on a quiet machine, far longer on a full Mini
+ROOM_GB = 5  # the engine is 0.3 GB installed and the repos are small; the rest is for whatever else the machine is doing
+LIMIT_MIN = 180  # a check with no result by then is held, not waited for
+ABSENT_MIN = 30  # so is a required check that never showed up while all the others finished: the name in the config is wrong
+RELEASE_MIN = 90  # a release pull request open this long is reported: its checks are red, or the queue does not take it
+STALE_HOURS = 48  # a copied-code pull request open this long is reported: the repo gets no newer version until it closes
+MAIN = 'main is at fault, not the change. It goes back into the queue by itself, once, as soon as main has a newer commit.'
+SIGNED = '_Written by `siso-kit-rollout`._'
+COUNTS = re.compile(r'FAIL (run \d|\d+ red file)')  # a red line that only counts the others
+REFUSED = re.compile(r'The requested URL returned error: 403|could not be fetched \(HTTP 403\)')
+CARE_S = 60  # how often the merge queue is looked at while a tick lasts
+FELL_MIN = 360  # a queue run that ended red longer ago than this is history: nobody is told of it now
+FETCH_S = 30  # a fetch, or a question to a remote, takes half a second; tried twice, then the step is left for the next round
+CLONE_S = 120  # the longest first clone took 10 s (25 Dec, load 27)
+GIT_S = 300  # any other git command: some fetch a file they miss, and a push sends one
+TIDY_S = 5  # what git gets to take its own lock files away once it is told to stop; it needs a moment, more on a full machine
+LOCK_S = 900  # no git here lives this long, so an older lock file is nobody's: the machine went off, or git was ended the hard way
+LOOK_S = 25  # between two looks while a release is on its way: one question for each repo that waits, at most 1,000 of the 5,000 an hour
+FULL_S = 120  # how often the rest is done meanwhile: the engine's own next release, copied code, a site's shared parts
+TICK_S, ROUNDS = 1500, 90  # a tick ends then whatever waits, and the next one goes on: it reads this file anew
+AT_ONCE = 4  # repos asked, and merges made, side by side
+SLOW_S = 20  # a command that took longer is written down, with where: on 25 Dec one `git fetch` held a tick for about 100 s and nothing said so
+ASLEEP_MIN = 10  # a check without a machine for this long holds no newer release back (it was 30: one such repo cost v3.30.1 most of that)
+START_S = 240  # no more upgrades are started in a tick older than this; one takes about 35 s, and the other steps wait for it
+QUIET_MIN = 10  # in the busy evening of 24 Dec 2026 the next landing in a repo that `follows` came 1 to 6 minutes after main's green; a kit costs its box 16
+PARTS_MIN = 30  # how often a site's copies are held against the shared code
+SHARED = 'sisodias/siso'  # where the shared code lives
+OVER = ('done', 'held', 'owner')  # nothing more for this job to do
+SECOND_GO = 'green only on the second go'
+GOOD = {'SUCCESS', 'NEUTRAL', 'SKIPPED'}
+REQUIRED_GOOD = {'SUCCESS'}  # a required check must succeed; SKIPPED or NEUTRAL is only acceptable on optional checks
+VERSION = 'file(path:"package.json"){object{...on Blob{text}}}'
+CHECKS = '''statusCheckRollup{contexts(first:100){nodes{
+  ...on CheckRun{name status conclusion startedAt databaseId checkSuite{workflowRun{databaseId}}} ...on StatusContext{context state createdAt}}}}'''
+
+
+class Failed(Exception):
+    """A command did not do its job. The message is what a person reads."""
+
+
+def now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def without_past_holds(conf):
+    """The repos as they are now: a `hold` whose `until` has come is over."""
+    over = lambda r: 'until' in r and minutes(r['until'], now()) >= 0
+    return {**conf, 'repos': [{k: v for k, v in r.items() if k != 'hold'} if over(r) else r for r in conf['repos']]}
+
+
+def minutes(a, b):
+    at = lambda s: datetime.fromisoformat(s.replace('Z', '+00:00'))
+    return round((at(b) - at(a)).total_seconds() / 60, 1)
+
+
+AGAIN = 'again'  # what a tick says that ended with work left
+CALLS = collections.Counter()
+HANDS = threading.Lock()  # one at a time works in the clones: an upgrade, copied code, a site's shared parts
+
+
+def end(p):
+    """End a git that takes too long, with all it started. It is told first: git then takes its lock files away. Ended at once it leaves them, and
+    each git after it gives up on the first. On 25 Dec 2026 two slow minutes left sixteen of them and no release went anywhere for two hours."""
+    os.killpg(p.pid, signal.SIGTERM)
+    try:
+        p.communicate(timeout=TIDY_S)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(p.pid, signal.SIGKILL)  # what git started may not have listened
+    except ProcessLookupError:
+        pass
+
+
+def run(*args, cwd=None, timeout=None, ok=(0,)):
+    env = {**os.environ, 'TZ': 'UTC', 'GIT_TERMINAL_PROMPT': '0', 'GIT_PAGER': 'cat', 'LC_ALL': 'en_US.UTF-8'}
+    git, began = args[0] == 'git', time.monotonic()
+    CALLS[Path(args[0]).name] += 1
+    p = None
+    try:
+        # git asks the network through a program of its own. Ending git alone leaves that one, and the wait for its output goes on: end both.
+        p = subprocess.Popen([str(a) for a in args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=git)
+        out, err = p.communicate(timeout=timeout or (GIT_S if git else 900))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        if p:
+            end(p) if git else p.kill()
+            p.communicate()
+        raise Failed(f'{args[0]} {args[1]}: {e}') from e
+    finally:
+        if (took := time.monotonic() - began) > SLOW_S:
+            print(f"{now()} slow: {took:.0f} s for {' '.join(map(str, args[:3]))} in {Path(cwd or '.').name}", file=sys.stderr, flush=True)
+    if p.returncode not in ok:
+        raise Failed(f'{args[0]} {args[1]} exited {p.returncode}: {(err or out).strip()[-400:]}')
+    return out if out or p.returncode == 0 else err  # an accepted failure that only explained itself
+
+
+def twice(*args, cwd=None):
+    """A question to a remote. One that hangs or fails is asked once more, never waited for."""
+    try:
+        return run(*args, cwd=cwd, timeout=FETCH_S)
+    except Failed:
+        return run(*args, cwd=cwd, timeout=FETCH_S)
+
+
+def clear_old_locks(clone):
+    """Take away the lock files in this clone that nothing can still hold. Only this job works in it, one thing at a time."""
+    git = clone / '.git'
+    for lock in [*git.glob('*.lock'), *(git / 'refs').rglob('*.lock'), git / 'objects/maintenance.lock']:
+        try:
+            if time.time() - lock.stat().st_mtime > LOCK_S:
+                lock.unlink()
+                print(f'{now()} cleared a lock file left in {clone.name}: {lock.relative_to(git)}', file=sys.stderr, flush=True)
+        except FileNotFoundError:
+            pass
+
+
+def number(tag):
+    return tuple(map(int, tag.removeprefix('v').split('.')))
+
+
+def newest_of(nodes):
+    """name -> (when it started, what it said or None while it runs, the check itself): the newest run of each name."""
+    newest = {}
+    for n in nodes:
+        name, at = n.get('name') or n.get('context'), n.get('startedAt') or n.get('createdAt') or ''
+        said = n.get('conclusion') if n.get('status') == 'COMPLETED' else n.get('state')
+        if name not in newest or at >= newest[name][0]:
+            newest[name] = (at, said if said not in ('PENDING', 'EXPECTED') else None, n)
+    return newest
+
+
+def _good_for(name, required):
+    return REQUIRED_GOOD if name in required else GOOD
+
+
+def verdict(nodes, required):
+    """('green' | 'red' | 'wait' | 'absent', why) for one commit's checks. The newest run of a name counts; a required one must exist and succeed."""
+    newest, req = newest_of(nodes), set(required)
+    red = [f'{k} ended {v[1]}' for k, v in newest.items() if v[1] and v[1] not in _good_for(k, req)]
+    if red:
+        return 'red', ', '.join(red)
+    running, absent = [k for k, v in newest.items() if not v[1]], [k for k in required if k not in newest]
+    if absent and newest and not running:
+        return 'absent', f"{', '.join(absent)} never ran; what ran: {', '.join(newest)}"
+    return ('wait', 'no result yet from ' + ', '.join(running + absent)) if running or absent else ('green', '')
+
+
+def red_in(nodes, required=()):
+    """The names of the checks whose newest run says no. One that was stopped has said nothing."""
+    req = set(required)
+    return {k for k, v in newest_of(nodes).items() if v[1] and v[1] not in _good_for(k, req) | {'CANCELLED'}}
+
+
+def asleep(nodes):
+    """Is every check without a result still waiting for a machine to start on? Then that machine is busy or switched off."""
+    left = [n for _, said, n in newest_of(nodes).values() if not said]
+    return bool(left) and all(n.get('status') == 'QUEUED' for n in left)
+
+
+def cancelled(nodes, required=()):
+    """{run id: [check ids]} when being cancelled is all that is wrong with these checks, else {}."""
+    req = set(required)
+    bad, runs = [n for k, (_, said, n) in newest_of(nodes).items() if said and said not in _good_for(k, req)], {}
+    for n in bad:
+        run_id = ((n.get('checkSuite') or {}).get('workflowRun') or {}).get('databaseId')
+        if n.get('conclusion') != 'CANCELLED' or not run_id:
+            return {}
+        runs.setdefault(str(run_id), []).append(n['databaseId'])
+    return runs
+
+
+def failed_runs(nodes, required=()):
+    """{run id: [check ids]} of all that did not end well here, else {} when one of them is no run that can be started again."""
+    req = set(required)
+    bad, runs = [n for k, (_, said, n) in newest_of(nodes).items() if said and said not in _good_for(k, req)], {}
+    for n in bad:
+        run_id = ((n.get('checkSuite') or {}).get('workflowRun') or {}).get('databaseId')
+        if not run_id:
+            return {}
+        runs.setdefault(str(run_id), []).append(n['databaseId'])
+    return runs
+
+
+def once_more(world, repo, row, lost, why, unlike):
+    """Run each of these runs once more, `unlike`: only the jobs that said no to files that were green before. False when they do not go again."""
+    tried = row.setdefault('again', {})
+    twice = any(set(checks) - set(tried[r]) for r, checks in lost.items() if r in tried)
+    if again('machine' if lost and not unlike else 'own check', doubt=unlike, gone=int(twice), most=1) != NOW:
+        return False
+    waits = [r for r, checks in lost.items() if r not in tried and not world.rerun(repo, r, unlike)]
+    tried.update({r: checks for r, checks in lost.items() if r not in tried and r not in waits})
+    row['why'] = f"{why}; " + ('run again once the newer run there is over' if waits else 'running once more')
+    return True
+
+
+class World:
+    """Everything that touches git, GitHub or the disk, so the tests can hand tick() a pretend one."""
+
+    def __init__(self, engine):
+        self.engine_url = f'https://github.com/{engine}.git'
+        self.calls = re.compile(rf'({re.escape(engine)}/\.github/workflows/[\w.-]+@)([0-9a-f]{{40}})\b([ \t]+#[^\n]*)?')
+        self.engine = WORK / 'engine'
+        self.name, self.trunk = engine, WORK / 'engine-main'
+
+    def latest(self):
+        tags = {}
+        for line in twice('git', 'ls-remote', '--tags', '--refs', self.engine_url).splitlines():
+            sha, ref = line.split('\t')
+            v = ref.removeprefix('refs/tags/v').split('.')
+            if len(v) == 3 and all(x.isdigit() for x in v):
+                tags[tuple(map(int, v))] = sha
+        if not tags:
+            raise Failed('the engine has no release tag')
+        top = max(tags)
+        return 'v%d.%d.%d' % top, tags[top]
+
+    def clone(self, where, url, only=()):
+        if not (where / '.git').exists():
+            where.parent.mkdir(parents=True, exist_ok=True)
+            half = where.with_name(where.name + '.half')  # one that was ended half way must not be taken for a clone
+            shutil.rmtree(half, ignore_errors=True)
+            run('git', 'clone', '-q', *(['--filter=tree:0', '--sparse'] if only else ['--filter=blob:none']), url, half, timeout=CLONE_S)
+            half.replace(where)
+        clear_old_locks(where)
+        if only:
+            run('git', 'sparse-checkout', 'set', *only, cwd=where)
+        twice('git', 'fetch', '-q', '--prune', '--tags', '--force', 'origin', cwd=where)
+
+    def prepare(self, sha):
+        """The engine at the release, installed. Returns when that commit reached its main."""
+        WORK.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(WORK).free / 2**30
+        if free < ROOM_GB:
+            raise Failed(f'only {free:.0f} GB free here; an upgrade waits for {ROOM_GB}')
+        self.clone(self.engine, self.engine_url)
+        try:
+            run('git', 'merge-base', '--is-ancestor', sha, 'origin/main', cwd=self.engine)
+        except Failed as e:
+            raise Failed(f'the newest tag ({sha[:12]}) is not on the engine\'s main, so nothing from it will be run') from e
+        mark = self.engine / 'node_modules/.kit-rollout'
+        if not mark.exists() or mark.read_text() != sha:
+            run('git', 'checkout', '-q', '--force', '--detach', sha, cwd=self.engine)
+            run('npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund', cwd=self.engine, timeout=BUILD_LIMIT_S)
+            run('npm', 'rebuild', '@ast-grep/cli', cwd=self.engine)
+            # No repo is moved to a release whose engine cannot be had here: their gates would be red for it. An older release knows no `fetch`.
+            if "'fetch'" in (self.engine / 'bin/siso-one-pass.ts').read_text():
+                run('node', 'bin/siso-one-pass.ts', 'fetch', cwd=self.engine)
+            mark.write_text(sha)
+        return run('git', 'show', '-s', '--format=%cI', sha, cwd=self.engine).strip()
+
+    def due(self):
+        """What the engine's main holds that no tag carries, in its own words, and `of` which commit of main it says so. While main has a version without
+        a tag, that release is on its way and nothing is due."""
+        self.clone(self.trunk, self.engine_url)
+        run('git', 'checkout', '-q', '--force', '--detach', 'origin/main', cwd=self.trunk)
+        of = run('git', 'rev-parse', 'HEAD', cwd=self.trunk).strip()
+        return {**json.loads(run('node', self.trunk / 'bin/siso.ts', 'release', 'due', timeout=120)), 'of': of}
+
+    def hold(self):
+        """A branch on the release that has no tag yet, and none on one that has. GitHub lets the engine's own job tag a commit only while each of its
+        workflow files, as they are in it, is on the tip of some branch. Without this one, the next change to a workflow takes the tag away."""
+        self.clone(self.trunk, self.engine_url)
+        git = lambda *args: run('git', *args, cwd=self.trunk).split()
+        tags = {t.removeprefix('refs/tags/') for t in twice('git', 'ls-remote', '--tags', '--refs', 'origin', cwd=self.trunk).split()}  # what is there, not what this clone remembers
+        held = [b.removeprefix('origin/') for b in git('branch', '-r', '--list', 'origin/untagged/*', '--format=%(refname:short)')]
+        v = 'v' + json.loads(run('git', 'show', 'origin/main:package.json', cwd=self.trunk))['version']
+        if v not in tags:  # the commit that set the version, found the way the engine's `tag` job finds it
+            sha, = git('log', '-1', '--first-parent', '--format=%H', '-G^  "version":', 'origin/main', '--', 'package.json')
+            run('git', 'push', '-q', 'origin', f'{sha}:refs/heads/untagged/{v}', cwd=self.trunk)
+        for b in held:
+            if b.removeprefix('untagged/') in tags:
+                run('git', 'push', '-q', 'origin', '--delete', b, cwd=self.trunk)
+        left = [b for b in held if b.removeprefix('untagged/') not in tags | {v}]
+        if left:
+            raise Failed(f"{', '.join(left)}: main has a newer version and this one never got its tag. Tag it, or remove the branch")
+
+    def head(self):
+        """The newest commit of the engine's main."""
+        return run('git', 'ls-remote', self.engine_url, 'refs/heads/main', timeout=60).split()[0]
+
+    def certify(self):
+        """Start on main what a release goes through before its tag."""
+        run('gh', 'workflow', 'run', 'verify.yml', '-R', self.name, '--ref', 'main', '-f', 'certify=true', timeout=60)
+
+    def certifying(self, since):
+        """The commit that the certification started at `since` is for: main may have moved on before GitHub took it."""
+        found = json.loads(run('gh', 'api', f'repos/{self.name}/actions/workflows/verify.yml/runs?event=workflow_dispatch&branch=main&per_page=20', timeout=60))
+        return next((r['head_sha'] for r in reversed(found['workflow_runs']) if minutes(since, r['created_at']) > -1), None)  # two clocks
+
+    def runs(self, sha):
+        """Every run of the engine's checks on this commit: what started it, how it ended (None while it runs), and whether it certified."""
+        where = f'repos/{self.name}/actions'
+        found = json.loads(run('gh', 'api', f'{where}/workflows/verify.yml/runs?head_sha={sha}&per_page=100', timeout=60))['workflow_runs']
+        jobs = lambda r: json.loads(run('gh', 'api', f"{where}/runs/{r['id']}/jobs?per_page=100", timeout=60))['jobs']
+        return [{'event': r['event'], 'said': r['conclusion'], 'certified': r['conclusion'] == 'success' and any(
+            j['name'] == 'certify-assemble' and j['conclusion'] == 'success' for j in jobs(r))} for r in found]
+
+    def leftovers(self):
+        """The queue's unfinished runs whose group is gone and whose commit never reached main: nobody can use their result."""
+        ask = lambda path: json.loads(run('gh', 'api', f'repos/{self.name}/{path}', timeout=60))
+        going = [r for r in ask('actions/workflows/verify.yml/runs?event=merge_group&per_page=60')['workflow_runs'] if r['status'] != 'completed']
+        there = {b['ref'] for b in ask('git/matching-refs/heads/gh-readonly-queue/?per_page=100')} if going else set()
+        # A group that landed is gone too. Its run is main's proof, and main then holds its commit: compare says main is `ahead` or `identical`.
+        # But when no machine has begun on it, it was the run of a change behind it that landed both.
+        said = lambda r: ask(f"compare/{r['head_sha']}...main")['status']
+        return [r['id'] for r in going if f"refs/heads/{r['head_branch']}" not in there
+                and ((how := said(r)) not in ('ahead', 'identical') or how == 'ahead' and r['run_attempt'] == 1 and self.untouched(r['id']))]
+
+    def cancel(self, run_id):
+        """Did it stop? No when it had its answer already."""
+        where = f'repos/{self.name}/actions/runs/{run_id}'
+        try:
+            run('gh', 'api', '-X', 'POST', f'{where}/force-cancel', timeout=60)  # a plain cancel leaves its `always()` jobs waiting for a machine
+        except Failed:
+            said = json.loads(run('gh', 'api', where, timeout=60))['conclusion']
+            if said is None:
+                raise
+            return said == 'cancelled'
+        return True
+
+    def red_inside(self):
+        """The changes in the queue, first one first, with a failed job on the commit of their group."""
+        got = self.ask(self.name, f'mergeQueue(branch:"main"){{entries(first:50){{nodes{{pullRequest{{number}} headCommit{{{CHECKS}}}}}}}}}')['mergeQueue']
+        return [e['pullRequest']['number'] for e in got['entries']['nodes']
+                if any(n.get('conclusion') in ('FAILURE', 'TIMED_OUT') for n in nodes_of(e['headCommit']))]
+
+    def groups(self):
+        """The changes in the queue that have a group, first one first, with the run of that group. Empty unless main's rule lets one green run land
+        everything before it: under any other rule a stopped run throws its change out."""
+        got = self.ask(self.name, 'defaultBranchRef{target{...on Commit{' + VERSION + '}}} mergeQueue(branch:"main"){configuration{mergingStrategy} '
+                       'entries(first:50){nodes{pullRequest{number headRefOid} headCommit{oid ' + VERSION + ' ' + CHECKS + '}}}}')
+        main, got = got['defaultBranchRef']['target'], got['mergeQueue']
+        built = [e for e in got['entries']['nodes'] if e['headCommit']] if got['configuration']['mergingStrategy'] == 'HEADGREEN' else []
+        if len(built) < 3:
+            return []
+        found = json.loads(run('gh', 'api', f'repos/{self.name}/actions/workflows/verify.yml/runs?event=merge_group&per_page=60', timeout=60))
+        runs = {r['head_sha']: r for r in sorted(found['workflow_runs'], key=lambda r: r['id'])}
+        said = [version_in(c) for c in (main, *(e['headCommit'] for e in built))]
+        # A release is what changes the version, as `verify.yml` asks it too: a revert of one is one, on whatever branch. Unread counts as one, for a release is never stopped.
+        row = lambda e, r, was, now: {'pr': e['pullRequest']['number'], 'head': e['pullRequest']['headRefOid'], 'release': now is None or now != was,
+                            'run': r.get('id'), 'waits': r.get('status') in ('queued', 'pending', 'waiting', 'requested'), 'stopped': r.get('conclusion') == 'cancelled',
+                            'red': r.get('conclusion') not in (None, 'success', 'cancelled')
+                            or any(n.get('conclusion') in ('FAILURE', 'TIMED_OUT') for n in nodes_of(e['headCommit']))}
+        return [row(e, runs.get(e['headCommit']['oid'], {}), *v) for e, *v in zip(built, said, said[1:])]
+
+    def untouched(self, run_id):
+        """No machine has begun on it. A run says `queued` again between two of its jobs, so the jobs are asked."""
+        jobs = json.loads(run('gh', 'api', f'repos/{self.name}/actions/runs/{run_id}/jobs?per_page=100', timeout=60))['jobs']
+        return all(j['status'] in ('queued', 'waiting', 'pending') or j['conclusion'] == 'skipped' for j in jobs)
+
+    def only_waits(self, run_id):
+        """All its other jobs are green and `certified` is at work: it holds a machine to wait for the release before it."""
+        jobs = json.loads(run('gh', 'api', f'repos/{self.name}/actions/runs/{run_id}/jobs?per_page=100', timeout=60))['jobs']
+        last = [j['status'] for j in jobs if j['name'] == 'certified']
+        return last == ['in_progress'] and all(j['conclusion'] in ('success', 'skipped') for j in jobs if j['name'] != 'certified')
+
+    def remember(self, state):
+        save(state, 'queue.json')
+
+    def proof(self, sha):
+        """(change, run, commit) of the first green queue run at or after this commit of main: what proved it. None when there is none."""
+        ask = lambda path: json.loads(run('gh', 'api', f'repos/{self.name}/{path}', timeout=60))
+        found = ask('actions/workflows/verify.yml/runs?event=merge_group&status=success&per_page=60')['workflow_runs']
+        green = {r['head_sha']: r for r in found}
+        after = [sha, *(c['sha'] for c in ask(f'compare/{sha}...main')['commits'])]
+        r = next((green[c] for c in after if c in green), None)
+        return r and (int(re.search(r'/pr-(\d+)-', r['head_branch'])[1]), r['id'], r['head_sha'])
+
+    def out(self, pr):
+        """Out of the queue, if that command agrees that the red is its own."""
+        return run(HERE / 'siso-queue-out', pr, timeout=300, ok=(0, 1)).startswith('out: ')
+
+    def queue_reds(self, gone=()):
+        """The changes whose newest run in the queue ended red, not long ago: {pull request: run}. One that is `gone` from the queue leaves at its
+        first red job, and the rest of its run is stopped: that run says cancelled, and its failed job says why."""
+        found = json.loads(run('gh', 'api', f'repos/{self.name}/actions/workflows/verify.yml/runs?event=merge_group&per_page=60', timeout=60))
+        newest = {}
+        for r in sorted(found['workflow_runs'], key=lambda r: r['id']):
+            pr = re.search(r'/pr-(\d+)-', r['head_branch'])
+            if pr:
+                newest[int(pr[1])] = r
+        failed = lambda r: any(j['conclusion'] in ('failure', 'timed_out') for j in json.loads(
+            run('gh', 'api', f"repos/{self.name}/actions/runs/{r['id']}/jobs?per_page=100", timeout=60))['jobs'])
+        return {pr: r['id'] for pr, r in newest.items() if minutes(r['updated_at'], now()) < FELL_MIN
+                and (r['conclusion'] == 'failure' or (pr in gone and failed(r)))}
+
+    def entry(self, pr):
+        p = self.ask(self.name, f'pullRequest(number:{pr}){{state isDraft headRefOid isInMergeQueue mergeable mergeCommit{{oid}} '
+                     f'timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){{nodes{{...on RemovedFromMergeQueueEvent{{reason}}}}}}}}')['pullRequest']
+        return {'pr': pr, 'open': p['state'] == 'OPEN', 'draft': p['isDraft'], 'queued': p['isInMergeQueue'], 'head': p['headRefOid'],
+                'merged': (p['mergeCommit'] or {}).get('oid'),
+                'out': next((n['reason'] for n in p['timelineItems']['nodes']), None), 'conflict': {'CONFLICTING': True, 'MERGEABLE': False}.get(p['mergeable'])}  # None: GitHub has not worked it out yet
+
+    def queued(self):
+        """The pull requests that are in the merge queue now."""
+        got = self.ask(self.name, 'mergeQueue(branch:"main"){entries(first:100){nodes{pullRequest{number}}}}')['mergeQueue']
+        return [e['pullRequest']['number'] for e in got['entries']['nodes']]
+
+    def clashed(self):
+        """The open changes that GitHub threw out of the queue because they did not merge, so without a run: {pull request: (why, when, head)}."""
+        got = self.ask(self.name, 'pullRequests(states:OPEN,last:100,orderBy:{field:UPDATED_AT,direction:ASC}){nodes{number headRefOid isInMergeQueue '
+                                  'timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{...on RemovedFromMergeQueueEvent{reason createdAt}}}}}')
+        return {p['number']: (e['reason'], e['createdAt'], p['headRefOid']) for p in got['pullRequests']['nodes'] for e in p['timelineItems']['nodes']
+                if not p['isInMergeQueue'] and e['reason'] in ('merge_conflict', 'invalid_merge_commit') and minutes(e['createdAt'], now()) < FELL_MIN}
+
+    def clash(self, pr, stack):
+        """The files in which this change does not merge: with the whole queue as it stands now (`stack`), or with main."""
+        heads = self.ask(self.name, 'mergeQueue(branch:"main"){entries(first:50){nodes{headCommit{oid}}}}')['mergeQueue']['entries']['nodes'] if stack else []
+        onto = next((e['headCommit']['oid'] for e in reversed(heads) if e['headCommit']), None) or self.head()
+        change = json.loads(run('gh', 'api', f'repos/{self.name}/pulls/{pr}', timeout=60))['head']['sha']
+        git = lambda *args, **more: run('env', 'GIT_CONFIG_GLOBAL=/dev/null', 'git', *args, cwd=self.trunk, timeout=120, **more)  # as GitHub merges: without this machine's helpers
+        git('fetch', '-q', '--no-tags', self.engine_url, onto, change)
+        said = git('merge-tree', '--write-tree', '--name-only', '--no-messages', onto, change, ok=(0, 1)).split('\n')
+        return [f for f in said[1:] if f]
+
+    def why_red(self, run_id):
+        """(what a person reads, whether the machine and not the change is at fault, the red lines without their times) for one red run."""
+        where = f'repos/{self.name}/actions'
+        red = [j for j in json.loads(run('gh', 'api', f'{where}/runs/{run_id}/jobs?per_page=100', timeout=60))['jobs']
+               if j['conclusion'] in ('failure', 'timed_out')]
+        red = [j for j in red if j['name'] != 'certified'] or red  # `certified` repeats what another job said, unless it is the only red one
+        said, machine, lines = [], True, set()  # no red job at all: GitHub ended the run, and that is nobody's fault
+        for j in red:
+            steps = [s['name'] for s in j['steps'] if s['conclusion'] == 'failure']
+            # The set-up steps passed on the pull request with the same pins. No failed step at all: the runner went away.
+            late = j['conclusion'] == 'timed_out'
+            log = run('gh', 'api', f"{where}/jobs/{j['id']}/logs", timeout=60) if steps or late else ''
+            machine = machine and not late and (all(s.startswith(('Set up job', 'Install ', 'Run actions/')) for s in steps) or refused(last_words(log))
+                                                    or last_words(log).startswith('FAIL releases-ahead: '))  # the release before it, or the queue's rule
+            said.append(f"**{j['name']}**: {'it ran into its time limit' if late else steps[0] if steps else 'the runner went away'}\n\n````text\n{last_words(log)}\n````")
+            lines |= {re.sub(r'\s+[\d.]+ m?s\b', '', l) for l in last_words(log).split('\n') if not COUNTS.match(l)} if log else set()
+        return '\n\n'.join(said) or 'No job of it is red; GitHub ended the run.', machine, sorted(lines)
+
+    def one_holds_the_other(self, *runs):
+        """Is one run's commit built on the other's? Then both hold the same change, and the same red says nothing new."""
+        ask = lambda path: json.loads(run('gh', 'api', f'repos/{self.name}/{path}', timeout=60))
+        a, b = (ask(f'actions/runs/{r}')['head_sha'] for r in runs)
+        return ask(f'compare/{b}...{a}')['status'] != 'diverged'
+
+    def tell(self, pr, text):
+        run('gh', 'pr', 'comment', str(pr), '-R', self.name, '--body', text, timeout=60)
+
+    def releases(self):
+        """The release pull requests that are open."""
+        found = json.loads(run('gh', 'pr', 'list', '-R', self.name, '--state', 'open', '--limit', '100', '--json',
+                               'number,headRefName,headRefOid,mergeable,createdAt', timeout=60))
+        return [{'pr': p['number'], 'version': p['headRefName'].removeprefix('release/v'), 'head': p['headRefOid'],
+                 'conflict': p['mergeable'] == 'CONFLICTING', 'at': p['createdAt']} for p in found if p['headRefName'].startswith('release/v')]
+
+    def drop(self, p, why):
+        """Close it, and stop its run in the merge queue: nothing can land from that any more, and it stands in front of the others."""
+        run('gh', 'pr', 'close', str(p['pr']), '-R', self.name, '--delete-branch', '--comment', why, cwd=self.trunk, timeout=60)
+        try:
+            found = json.loads(run('gh', 'api', f'repos/{self.name}/actions/workflows/verify.yml/runs?event=merge_group&per_page=60', timeout=60))
+            for r in found['workflow_runs']:
+                if r['status'] != 'completed' and re.search(rf"/pr-{p['pr']}-[0-9a-f]+$", r['head_branch']):
+                    self.cancel(r['id'])
+        except Failed:
+            pass  # it is closed; `leftovers` finds the run and stops it two looks later
+
+    def cut(self, got):
+        """One pull request that gives everything on main its number."""
+        version, branch = got['version'], f"release/v{got['version']}"
+        run('git', 'checkout', '-q', '-B', branch, 'origin/main', cwd=self.trunk)
+        run('node', self.trunk / 'bin/siso.ts', 'release', got['kind'], cwd=self.trunk)
+        title = f"{version}: {got['changes'][0] if len(got['changes']) == 1 else str(len(got['changes'])) + ' changes to the checks'}"
+        body = ('Gives what has landed since the last release its number:\n\n' + '\n'.join(f'- {c}' for c in got['changes'])
+                + '\n\nOpened by `siso-kit-rollout`, and merged by itself once the checks are green. Push to it and it is yours: this job will not '
+                'close or replace it.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)')
+        run('git', '-c', 'user.name=siso-ecosystem', '-c', 'user.email=ecosystem@localhost.invalid', 'commit', '-q', '-am', title, cwd=self.trunk)
+        head = run('git', 'rev-parse', 'HEAD', cwd=self.trunk).strip()
+        run('git', 'push', '-q', 'origin', f'{branch}:{branch}', cwd=self.trunk)
+        url = run('gh', 'pr', 'create', '-R', self.name, '--head', branch, '--title', title, '--body', body, cwd=self.trunk, timeout=60)
+        return {'pr': int(url.strip().rsplit('/', 1)[1]), 'version': version, 'head': head, 'at': now()}
+
+    def arm(self, p):
+        """GitHub merges exactly this commit, and only when its checks are green."""
+        run('gh', 'pr', 'merge', str(p['pr']), '-R', self.name, '--auto', '--match-head-commit', p['head'], cwd=self.trunk, timeout=60)
+
+    def deliver(self, repo, sha, need, only=()):
+        """Bedrock's own upgrade, on a local branch. The kit's checks run here; the repo's tests only when no named check will run them."""
+        where = WORK / repo.replace('/', '__')
+        self.clone(where, f'https://github.com/{repo}.git', only)
+        run('git', 'checkout', '-q', '--force', '--detach', 'origin/HEAD', cwd=where)
+        if not (where / 'kit.lock').exists():
+            return self.repin(where, sha)
+        return self.siso('deliver', where, '--ref', sha, *(['--skip-verify'] if need else []))
+
+    def repin(self, where, sha):
+        """The same answer as `siso deliver`, for a repo that only calls the engine's workflows. A pin past the release stays."""
+        behind = lambda pin: run('git', 'rev-list', '--count', f'{pin}..{sha}', cwd=self.engine).strip() != '0'
+        files = {f: f.read_text() for f in sorted((where / '.github/workflows').glob('*.y*ml'))}
+        pins = {m[2] for text in files.values() for m in self.calls.finditer(text)}
+        if not pins:
+            return {'ok': False, 'reason': 'it has no kit.lock and calls none of the engine\'s workflows'}
+        old = {p for p in pins if behind(p)}
+        if not old:
+            return {'ok': True, 'reason': 'UP_TO_DATE'}
+        tag, branch = run('git', 'describe', '--tags', '--exact-match', sha, cwd=self.engine).strip(), f'kit/edge-{sha[:7]}'
+        run('git', 'checkout', '-q', '-B', branch, cwd=where)
+        for f, text in files.items():
+            f.write_text(self.calls.sub(lambda m: f'{m[1]}{sha} # {tag}' if m[2] in old else m[0], text))
+        run('git', '-c', 'user.name=siso-ecosystem', '-c', 'user.email=ecosystem@localhost.invalid',
+            'commit', '-q', '-am', f'ci: shared checks from Bedrock {tag}', cwd=where)
+        return {'ok': True, 'branch': branch, 'findings': 0, 'verifyReason': 'VERIFY_SKIPPED: only the pinned line moved'}
+
+    def modules(self, repo):
+        """Bedrock's own upgrade of the code this repo copied, as a pull request. None when it copied nothing."""
+        where = WORK / repo.replace('/', '__')
+        self.clone(where, f'https://github.com/{repo}.git')
+        if not run('git', 'ls-tree', '--name-only', 'origin/HEAD', '.upstream-graft.json', cwd=where).strip():
+            return None
+        return self.siso('adopt', '--upgrade', where, '--pr')
+
+    def parts(self, repo, commands, refused=''):
+        """The shared code this site copied, refreshed by the site's own commands, as a pull request. None when it already has all of it."""
+        where, shared = WORK / repo.replace('/', '__'), WORK / SHARED.replace('/', '__')
+        self.clone(where, f'https://github.com/{repo}.git')
+        self.clone(shared, f'https://github.com/{SHARED}.git', ('.github',))
+        run('git', 'checkout', '-q', '--force', '--detach', 'origin/HEAD', cwd=where)
+        run('git', 'clean', '-qfd', cwd=where)
+        first, *rest = [[a.replace('{siso}', str(shared)) for a in c] for c in commands]
+        said = run(*first, cwd=where)
+        changed = lambda: run('git', 'status', '--porcelain', cwd=where).strip()
+        if not changed():
+            return None
+        mark = hashlib.sha256(re.sub(r'\b[0-9a-f]{40}\b', '', run('git', 'diff', cwd=where)).encode()).hexdigest()[:12]
+        if mark == refused:
+            return None
+        for command in rest:
+            run(*command, cwd=where)
+        branch = f'parts/siso-{mark}'
+        run('git', 'checkout', '-q', '-B', branch, cwd=where)
+        run('git', 'add', '-A', cwd=where)
+        run('git', '-c', 'user.name=siso-ecosystem', '-c', 'user.email=ecosystem@localhost.invalid',
+            'commit', '-q', '-m', 'The shared SISO code this site runs on got better', cwd=where)
+        head = self.push(repo, branch, None)
+        found = json.loads(run('gh', 'pr', 'list', '-R', repo, '--head', branch, '--state', 'open', '--json', 'number', timeout=60))
+        body = (f'{said.strip()}\n\nOpened by `siso-kit-rollout`, which holds this copy against the original every {PARTS_MIN} minutes. It merges by itself '
+                f'once the checks are green on `{head[:12]}`. To stop it, close this pull request: it is then not offered again until the shared code '
+                'changes. Push to it and it is yours.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)')
+        url = '' if found else run('gh', 'pr', 'create', '-R', repo, '--head', branch, '--title', 'parts: the shared SISO code got better', '--body', body, cwd=where, timeout=60)
+        return {'pr': found[0]['number'] if found else int(url.strip().rsplit('/', 1)[1]), 'head': head, 'branch': branch, 'mark': mark}
+
+    def siso(self, verb, *args):
+        said = run('node', self.engine / 'bin/siso.ts', verb, *args, ok=(0, 1), timeout=BUILD_LIMIT_S)
+        try:
+            return json.loads(said[said.index('{'):])
+        except ValueError as e:
+            raise Failed(f'siso {verb} did not answer in JSON: {said.strip()[-300:]}') from e
+
+    def push(self, repo, branch, was):
+        """Push the upgrade. It may replace only `was`, the commit this job pushed before: never anybody else's."""
+        where = WORK / repo.replace('/', '__')
+        head = run('git', 'rev-parse', branch, cwd=where).strip()
+        run('git', 'push', '-q', *([f'--force-with-lease={branch}:{was}'] if was else []), 'origin', f'{branch}:{branch}', cwd=where)
+        return head
+
+    def open(self, repo, tag, got, head):
+        branch = got['branch']
+        if (got.get('verifyReason') or '').startswith('VERIFY_SKIPPED'):
+            tests = 'its tests run once, in the checks here'
+        elif not got.get('readyToAutoMerge'):
+            tests = 'its own check did not pass on the machine that prepared this, so the checks here decide'
+        elif got.get('proven') is False:
+            tests = 'its own checks are switched off in kit.lock, so its tests are the only evidence'
+        else:
+            tests = 'its own checks passed on this commit first'
+        body = (f'Moves this repo to Bedrock {tag}. Opened by `siso-kit-rollout`; {tests}.\n\n'
+                f'It merges by itself once the checks are green on `{head[:12]}`. To stop it, close this pull request. '
+                'Push to it and it is yours: this job will not merge, replace or close it. '
+                'To undo it later, revert the merge.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)')
+        found = json.loads(run('gh', 'pr', 'list', '-R', repo, '--head', branch, '--state', 'open', '--json', 'number'))
+        if found:
+            return found[0]['number']
+        url = run('gh', 'pr', 'create', '-R', repo, '--head', branch, '--title', f'kit: Bedrock {tag}', '--body', body, cwd=WORK / repo.replace('/', '__'))
+        return int(url.strip().rsplit('/', 1)[1])
+
+    def ask(self, repo, what):
+        owner, name = repo.split('/')
+        q = f'query{{repository(owner:"{owner}",name:"{name}"){{{what}}}}}'
+        return json.loads(run('gh', 'api', 'graphql', '-f', f'query={q}', timeout=60))['data']['repository']
+
+    def pull(self, repo, pr):
+        p = self.ask(repo, f'pullRequest(number:{int(pr)}){{state headRefOid mergeable mergeCommit{{oid}} commits(last:1){{nodes{{commit{{{CHECKS}}}}}}}}}')['pullRequest']
+        return {'state': p['state'], 'head': p['headRefOid'], 'conflict': p['mergeable'] == 'CONFLICTING',
+                'merge': (p['mergeCommit'] or {}).get('oid'), 'checks': nodes_of(p['commits']['nodes'][0]['commit'])}
+
+    def commit(self, repo, sha):
+        return nodes_of(self.ask(repo, f'object(oid:"{sha}"){{...on Commit{{{CHECKS}}}}}')['object'])
+
+    def before(self, repo, sha):
+        """The checks of main as it was when this commit was put on it."""
+        got = self.ask(repo, f'object(oid:"{sha}"){{...on Commit{{parents(first:1){{nodes{{{CHECKS}}}}}}}}}')['object']
+        parents = ((got or {}).get('parents') or {}).get('nodes') or [None]
+        return nodes_of(parents[0])
+
+    def tip(self, repo, check):
+        """(which commit of the engine its main is on, since when `check` is green on main's newest commit or None)."""
+        got = self.ask(repo, f'object(expression:"HEAD"){{...on Commit{{{CHECKS}}}}} pin:object(expression:"HEAD:bedrock.pin"){{...on Blob{{text}}}}')
+        green = [n['createdAt'] for n in nodes_of(got['object']) if n.get('context') == check and n['state'] == 'SUCCESS']
+        return ((got['pin'] or {}).get('text') or '').strip(), green[0] if green else None
+
+    def same(self, repo, a, b):
+        """Do these two commits hold the same files?"""
+        got = self.ask(repo, f'a:object(oid:"{a}"){{...on Commit{{tree{{oid}}}}}} b:object(oid:"{b}"){{...on Commit{{tree{{oid}}}}}}')
+        return bool(got['a'] and got['b']) and got['a'] == got['b']
+
+    def rerun(self, repo, run_id, only_red=False):
+        """Start a run again, `only_red`: just the jobs of it that did not end well, so nothing that worked is done twice. False while another of its kind goes on that branch: in some repos this would cancel that one."""
+        where = f'repos/{repo}/actions'
+        was = json.loads(run('gh', 'api', f'{where}/runs/{int(run_id)}', timeout=60))
+        there = f"{where}/workflows/{was['workflow_id']}/runs?branch={quote(was['head_branch'], safe='')}&per_page=30"
+        if any(r['status'] != 'completed' for r in json.loads(run('gh', 'api', there, timeout=60))['workflow_runs']):
+            return False
+        run('gh', 'run', 'rerun', str(int(run_id)), '-R', repo, *(['--failed'] if only_red else []), timeout=60)
+        return True
+
+    def land(self, repo, pr, required):
+        run(HERE / 'omarchy-land', str(pr), '--repo', repo, *[x for r in required for x in ('--require', r)], timeout=120)
+
+    def replace(self, repo, row, tag):
+        """Take back an unfinished upgrade. Git deletes the branch only at the commit this job pushed, and that closes its pull request."""
+        run('git', 'push', '-q', f"--force-with-lease={row['branch']}:{row['head']}", 'origin', f":{row['branch']}", cwd=WORK / repo.replace('/', '__'))
+        run('gh', 'pr', 'comment', str(row['pr']), '-R', repo, '--body', f'Replaced by the pull request for Bedrock {tag}.')
+
+
+def version_in(commit):
+    try:
+        return json.loads(commit['file']['object']['text'])['version']
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def nodes_of(commit):
+    return ((commit or {}).get('statusCheckRollup') or {}).get('contexts', {}).get('nodes', [])
+
+
+def move(row, step, why=''):
+    row.update(step=step, why=why)
+    row.setdefault('at', {})[step] = now()
+
+
+@contextlib.contextmanager
+def engine_at(world, sha):
+    """The engine's folder at `sha`, and nobody else in it or in a clone until the work with it is done. Gives when that commit reached main."""
+    with HANDS:
+        yield world.prepare(sha)
+
+
+def on_main(world, repo, row, need):
+    """(what main says about this upgrade, why, its checks, what main already failed at before it: a signing key that is missing, say)"""
+    checks, old = world.commit(repo, row['merge']), set()
+    if red_in(checks):
+        old = red_in(checks) & red_in(world.before(repo, row['merge']))
+        checks, need = [n for n in checks if (n.get('name') or n.get('context')) not in old], [n for n in need if n not in old]
+    return *verdict(checks, need), checks, old
+
+
+def in_the_end(row, old):
+    """What to remember of an upgrade that is done: a check that needed a second go is one that somebody has to make reliable."""
+    return '; '.join(([f"{SECOND_GO}: {', '.join(row['second'])}"] if row.get('second') else []) + ([f"red before this update too: {', '.join(sorted(old))}"] if old else []))
+
+
+def advance(world, state, conf, row):
+    """One step for one repo. Raises Failed when the world did not answer; that is retried, not held."""
+    repo, need = conf['repo'], conf['required']
+    if row['step'] == 'todo':
+        got = world.deliver(repo, state['sha'], need, conf.get('only', ()))
+        if got.get('ok') and got.get('reason') in ('UP_TO_DATE', 'AHEAD'):
+            return move(row, 'done', 'was already on it or past it')
+        # Named checks run the same tests on the pull request, so what the machine here skipped or could not finish does not decide.
+        only_tests = need and got.get('verifyReason') and got.get('findings') == 0 and not got.get('kept')
+        if not got.get('ok') or not (got.get('readyToAutoMerge') or only_tests):
+            return move(row, 'held', got.get('verifyReason') or got.get('reason') or f"{got.get('findings', '?')} finding(s) after the upgrade")
+        row.update(head=world.push(repo, got['branch'], row.get('head')), branch=got['branch'], local=(got.get('verifyReason') or '')[:300])
+        row['pr'] = world.open(repo, state['tag'], got, row['head'])
+        return move(row, 'waiting' if conf.get('merge', True) else 'owner')
+    if row['step'] == 'waiting':
+        p = world.pull(repo, row['pr'])
+        if p['state'] == 'MERGED':
+            row['merge'] = p['merge']
+            return move(row, 'landed')
+        if p['state'] != 'OPEN':
+            return move(row, 'held', 'someone closed the pull request')
+        if p['head'] != row['head']:
+            return move(row, 'held', 'someone pushed to the pull request, so its merge is theirs')
+        if p['conflict']:
+            return move(row, 'held', 'the pull request conflicts with main')
+        checks = p['checks']
+        said, why = verdict(checks, need)
+        if said == 'green':
+            row['green'] = row['head']
+            if 'landing' in row and minutes(row['landing'], now()) * 60 < FULL_S:  # its repo has a merge queue, and that takes a while
+                row['why'] = 'green, and asked to land'
+                return
+            return world.land(repo, row['pr'], need)  # the next tick reads the merge commit
+    else:
+        said, why, checks, old = on_main(world, repo, row, need)
+        if said == 'green':
+            return move(row, 'done', in_the_end(row, old))
+        why = f"main after the merge: {why}"
+    if said == 'red':
+        lost, unlike = cancelled(checks, need), False
+        if not lost and row['step'] == 'landed' and row.get('green') == row['head'] and world.same(repo, row['merge'], row['head']):
+            lost = failed_runs(checks, need)  # the same files were green on the pull request, so one of the two answers is a check that is not reliable
+            unlike = bool(lost)
+        if not once_more(world, repo, row, lost, why, unlike):
+            return move(row, 'held', f'{why} twice' if lost else why)
+        if unlike:
+            row['second'] = sorted(red_in(checks, need) | set(row.get('second', [])))
+        why = row['why']
+    row['why'], row['asleep'] = why, asleep(checks)
+    limit = ABSENT_MIN if said == 'absent' else LIMIT_MIN
+    if minutes(row['at'][row['step']], now()) > limit:
+        move(row, 'held', f'{why} after {limit} minutes')
+
+
+def advance_modules(world, state, conf, row):
+    """One step for the code one repo copied. Its pull request outlives a release: the engine opens one at a time."""
+    repo = conf['repo']
+    if row['step'] == 'todo':
+        row.update(tries=row.get('tries', 0) + 1, released=state['released'])
+        got = world.modules(repo)
+        if got is None or (got.get('ok') and got.get('reason') == 'UP_TO_DATE'):
+            row['tag'] = state['tag']
+            return move(row, 'done', 'nothing copied' if got is None else 'already up to date')
+        if not got.get('ok') or not got.get('url'):
+            raise Failed(f"upgrading the copied code: {got.get('reason') or 'no reason given'}")
+        row['pr'] = int(got['url'].rsplit('/', 1)[1])
+        if got.get('reason') == 'ALREADY_OPEN':
+            return move(row, 'owner', 'opened for an earlier version')  # no tag: this release is tried once it closes
+        row['tag'] = state['tag']
+        if got.get('draft') is not False:
+            return move(row, 'owner', 'a draft: both sides changed the same lines, or the copied code\'s test failed')
+        return move(row, 'waiting' if conf.get('merge', True) and conf['required'] else 'owner')
+    if row['step'] in ('waiting', 'landed'):
+        if 'head' not in row:
+            row['head'] = world.pull(repo, row['pr'])['head']
+        return advance(world, state, conf, row)
+    if not row.get('merge') and world.pull(repo, row['pr'])['state'] != 'OPEN':
+        move(row, 'done', 'a person closed or merged it')
+
+
+def tick_modules(world, state, repos):
+    """After the kit: the code each repo copied. Returns what did not answer. At most one new upgrade per tick."""
+    rows, kits, trouble, started = state.setdefault('modules', {}), state['repos'], [], False
+    first = [r['repo'] for r in repos if r.get('first')]
+    for r in repos:
+        row = rows.setdefault(r['repo'], {'step': 'todo', 'why': '', 'at': {'todo': now()}})
+        if row.get('tag') != state['tag'] and (row['step'] == 'done' or row.get('merge') and row['step'] == 'held'):
+            rows[r['repo']] = {'step': 'todo', 'why': '', 'at': {'todo': now()}}
+    for r in sorted(repos, key=lambda r: rows[r['repo']].get('tries', 0)):  # one that keeps failing must not starve the rest
+        row = rows[r['repo']]
+        if row['step'] == 'todo':
+            ready = all(kits.get(k, {}).get('step') in ('done', 'owner') for k in ([r['repo']] if r.get('kit', True) else first))
+            if state['stopped'] or started or not ready:
+                continue
+        if row['step'] == 'done':
+            continue
+        try:
+            if row['step'] == 'todo':
+                with engine_at(world, state['sha']):
+                    advance_modules(world, state, r, row)
+                started = row['why'] != 'nothing copied'
+            else:
+                advance_modules(world, state, r, row)
+        except Failed as e:
+            started = started or row['step'] == 'todo'
+            trouble.append(f"{r['repo']} copied code: {e}")
+    return trouble
+
+
+def advance_parts(world, state, conf, row):
+    """One step for one site's copies of the shared code. It has no end: a finished one is looked at again."""
+    repo = conf['repo']
+    if row['step'] == 'todo':
+        if row.get('looked') and minutes(row['looked'], now()) < PARTS_MIN:
+            return
+        got = world.parts(repo, conf['parts'], row.get('refused', ''))
+        row['looked'] = now()
+        if got:
+            row.update(got)
+            move(row, 'waiting' if conf.get('merge', True) and conf['required'] else 'owner')
+        return
+    if row['step'] in ('waiting', 'landed'):
+        advance(world, state, conf, row)
+        if row['step'] == 'done':
+            row['brought'] = row['at']['done']
+    elif not row.get('merge'):
+        p = world.pull(repo, row['pr'])
+        if p['state'] == 'CLOSED':
+            row['refused'] = row['mark']
+        if p['state'] != 'OPEN':
+            move(row, 'done')
+    if row['step'] == 'done':
+        for old in ('pr', 'head', 'branch', 'mark', 'merge', 'again', 'asleep'):
+            row.pop(old, None)
+        move(row, 'todo')
+
+
+def tick_parts(world, state, repos):
+    """The sites that run on copies of SISO's shared code. Returns what did not answer."""
+    rows, trouble = state.setdefault('parts', {}), []
+    for r in (r for r in repos if r.get('parts')):
+        row = rows.setdefault(r['repo'], {'step': 'todo', 'why': '', 'at': {'todo': now()}})
+        try:
+            with HANDS:
+                advance_parts(world, state, r, row)
+        except Failed as e:
+            trouble.append(f"{r['repo']} shared parts: {e}")
+    return trouble
+
+
+def proven(runs):
+    """('green' | 'red' | 'wait' | 'uncertified', why) for one commit of the engine's main. Any red run counts, also beside a green one."""
+    red = [r['event'] for r in runs if r['said'] and r['said'] != 'success']
+    if red:
+        return 'red', f"the engine's checks were not green on it: {', '.join(red)}"
+    missing = [e for e in ('merge_group', 'push') if not any(r['event'] == e and r['said'] for r in runs)]
+    if missing or any(not r['said'] for r in runs):
+        return 'wait', ''
+    return ('green', '') if any(r['certified'] for r in runs) else ('uncertified', '')
+
+
+def its_turn(world, conf, row):
+    """Whether this repo's build machine has room for the next commit. A kit makes it run everything again, so it waits for a quiet moment."""
+    if 'idle' not in conf or 'last' not in row or minutes(row['last'], now()) >= conf['every_hours'] * 60:
+        return True
+    pin, green = world.tip(conf['repo'], conf['idle'])
+    if row.get('in') not in (None, pin):
+        if pin == row['was']:
+            row['why'] = 'its main took it back'
+            return False
+        row.update({'in': pin, 'last': now()})  # somebody moved it by hand, and that counts as the last one
+    return bool(green) and minutes(green, now()) >= QUIET_MIN
+
+
+def advance_follows(world, conf, row):
+    """One step for a repo that follows the engine's main. It has no end: once a commit is in, the next one is looked for."""
+    repo = conf['repo']
+    if row['step'] == 'look':
+        sha = world.head()
+        if sha == row.get('sha') or not its_turn(world, conf, row):
+            return
+        for old in ('pr', 'head', 'branch', 'asked'):
+            row.pop(old, None)
+        row['sha'] = sha
+        move(row, 'proving')
+    if row['step'] == 'proving':
+        if row.get('asked'):
+            row['sha'] = world.certifying(row['asked']) or row['sha']
+        said, why = proven(world.runs(row['sha']))
+        if said == 'uncertified' and not row.get('asked'):
+            asked = now()
+            world.certify()
+            row['asked'] = asked
+        elif said == 'red':
+            move(row, 'look', why)
+        elif said == 'green':
+            move(row, 'todo')
+        elif minutes(row['at']['proving'], now()) > LIMIT_MIN:
+            move(row, 'look', f'no proof of it after {LIMIT_MIN} minutes')
+    elif row['step'] == 'todo':
+        with engine_at(world, row['sha']) as row['released']:
+            if 'idle' in conf:
+                row['was'] = world.tip(repo, conf['idle'])[0]
+            advance(world, {'sha': row['sha'], 'tag': f"main at {row['sha'][:12]}"}, conf, row)
+        if row['step'] in ('done', 'held'):
+            move(row, 'look', row['why'] if row['step'] == 'held' else '')
+    elif row['step'] == 'owner':
+        p = world.pull(repo, row['pr'])
+        if p['state'] == 'MERGED':
+            row.update(took=minutes(row['released'], now()), last=now())
+            row['in'] = row['sha']
+        elif p['state'] == 'OPEN':
+            if p['head'] != row['head'] or minutes(row['at']['owner'], now()) < conf['every_hours'] * 60 or world.head() == row['sha']:
+                return
+            world.replace(repo, row, 'main')
+        else:
+            row['last'] = now()  # somebody closed it: not another one at once
+        move(row, 'look')
+
+
+def tick_follows(world, state, repos):
+    """The repos that follow the engine's main. Returns what did not answer."""
+    rows, trouble = state.setdefault('follows', {}), []
+    for r in (r for r in repos if r.get('follows')):
+        try:
+            advance_follows(world, r, rows.setdefault(r['repo'], {'step': 'look', 'why': '', 'at': {}}))
+        except Failed as e:
+            trouble.append(f"{r['repo']}: {e}")
+    return trouble
+
+
+def tick_queue(world, state):
+    """When main moves, GitHub makes the queue's groups again and lets the old ones run on, on the same twenty machines. One that was already
+    a leftover at the last tick is stopped: a branch can be gone a moment before main is seen to hold its commit."""
+    before, state['leftovers'] = state.get('leftovers', []), world.leftovers()
+    for run_id in set(before) & set(state['leftovers']):
+        world.cancel(run_id)
+
+
+def tick_out(world, state):
+    """A change with a red job of its own cannot land: it leaves now, not when it reaches the front, and what stands behind it is built without it.
+    One at a time, as GitHub then builds every group behind it again."""
+    out = next((pr for pr in world.red_inside() if world.out(pr)), None)
+    if out and out not in state.setdefault('queued', []):
+        state['queued'].append(out)  # it came and went between two looks: `tick_fell` tells the ones that were here
+
+
+def after_the_queue(world, rows, line, pr, row):
+    """A change that was stopped, or stood beside one, is not among the groups any more: it landed, it was thrown out, or somebody took it."""
+    p, old = world.entry(int(pr)), minutes(row['at'], now()) > FELL_MIN
+    if p['merged']:
+        proof = row['run'] and world.proof(p['merged'])
+        if proof:
+            world.tell(int(pr), f"Landed in a group with #{proof[0]}, proved by https://github.com/{world.name}/actions/runs/{proof[1]} on {proof[2]}. "
+                                f"Its own run was stopped, for that one answers for both, so {p['merged']} by itself is proof of nothing: no release, kit pin or certificate starts from it.\n\n{SIGNED}")
+        if proof or old or not row['run']:
+            del rows[pr]
+        if row['run'] and not proof:
+            raise Failed(f"#{pr} landed as {p['merged'][:9]} and no green run holds it")
+        return
+    if row['run'] and not p['queued']:  # known before GitHub has worked out whether it conflicts
+        for e in line:
+            rows.setdefault(str(e['pr']), {'run': None, 'head': e['head'], 'at': now()})
+        for other in rows.values():
+            other['alone'] = True
+    if not p['open'] or p['head'] != row['head'] or old:
+        del rows[pr]
+    elif row['run'] and p['conflict'] is False and again('machine', theirs=p['queued'] or p['draft'] or p['out'] != 'failed_checks', most=1) == NOW:  # `manual`: a person took it out
+        world.arm(p)
+        row['run'] = None
+
+
+def tick_groups(world, state):
+    """One green run lands everything before it, so what stands in the middle is not run twice: its run is stopped before a machine begins on it.
+    The first one always runs, so that something lands soon, and so does the last one that can answer for all: not from behind a red one. A release answers
+    for itself and for what is before it; what is behind it waits in `certified` for its answer (`releases-ahead`), so there only the last one runs, and of
+    those that are through and only wait, the last. When that last one is red, GitHub throws the first stopped one out though it did nothing.
+    It goes back by itself, and nobody who stood there with it is stopped again: each then has a run of its own, that says whose the red is."""
+    rows, line, trouble = state.setdefault('stopped', {}), world.groups(), []
+    inside = {e['pr']: e for e in line}
+    for pr, row in list(rows.items()):
+        try:
+            if e := inside.get(int(pr)):
+                if e['head'] != row['head']:
+                    del rows[pr]
+                elif e['run'] != row['run']:
+                    row['run'] = None  # GitHub built it again, and that run counts
+            else:
+                after_the_queue(world, rows, line, pr, row)
+        except Failed as e:
+            trouble.append(str(e))
+    end = next((i for i, e in enumerate(line) if e['red']), len(line))
+    cuts = [0, *(i + 1 for i, e in enumerate(line[:end]) if e['release']), end]
+    for start, stop in zip(cuts, cuts[1:]):
+        runs = [e for e in line[start:stop] if e['run'] and not e['stopped']]
+        through = [e['pr'] for e in runs if start and world.only_waits(e['run'])]
+        for e in runs[:-1]:
+            if e is line[0] or rows.get(str(e['pr']), {}).get('alone'):
+                continue
+            if e['waits'] and world.untouched(e['run']) or e['pr'] in through[:-1]:
+                rows[str(e['pr'])] = {'run': e['run'], 'head': e['head'], 'at': now()}
+                world.remember(state)  # first: a stop that nobody remembers is a change that nobody puts back
+                if not world.cancel(e['run']):  # it answered for itself meanwhile
+                    del rows[str(e['pr'])]
+                    world.remember(state)
+    if trouble:
+        raise Failed('; '.join(trouble))
+
+
+def last_words(log):
+    """What a red step said: each `FAIL`, `UNPROVEN` or `not ok` with the lines under it, or its last lines when it has none."""
+    lines = [re.sub(r'\x1b\[[0-9;]*m', '', l[29:] if re.match(r'\d{4}-\d\d-\d\dT', l) else l).rstrip()[:200] for l in log.splitlines()]
+    end = next((i for i, l in enumerate(lines) if l.startswith('##[error]')), len(lines))
+    start = max((i for i, l in enumerate(lines[:end]) if l.startswith('##[group]Run ')), default=0)
+    step, fails, under = lines[start:end], [], 0
+    for l in step:
+        under = 12 if l.startswith(('FAIL ', 'UNPROVEN ', 'not ok ')) else under - 1 if l.startswith(' ') else 0
+        if under > 0:
+            fails.append(l)
+    return '\n'.join(fails[:40] or step[-20:]).replace('````', "'''") or 'It said nothing.'
+
+
+def refused(said):
+    """Is a refused download all that is red? GitHub does that to our own files now and then: on 24 Dec to #245 and #254, neither at fault."""
+    blocks = [b.split('\n') for b in re.split(r'\n(?! )', said) if not COUNTS.match(b)]
+    return bool(blocks) and len(said.split('\n')) < 40 and all(len(b) > 1 and all(REFUSED.search(l) for l in b[1:]) for b in blocks)
+
+
+def tick_fell(world, state):
+    """A change that falls out of the queue loses its auto-merge without a word. It gets one comment; if the machine was at fault it goes in again, once.
+    One that did not merge falls out without a run. With main it is for its author; with the changes ahead of it in the queue it goes in again, once."""
+    fell, inside, trouble = state.setdefault('fell', {}), world.queued(), []
+    gone = [pr for pr in state.get('queued', []) if pr not in inside]
+    reds = world.queue_reds(gone)
+    state['queued'] = inside
+    for pr, (reason, at, head) in world.clashed().items():
+        was = fell.get(str(pr), {})
+        if was.get('clash') == at:
+            continue
+        try:
+            ours = reason == 'invalid_merge_commit'
+            files = ', '.join(world.clash(pr, ours)[:8])
+            word = again('clashes in the queue' if ours else 'conflicts with main', gone=int(was.get('squeezed') == head), most=1)
+            fell[str(pr)] = {**was, 'at': now(), 'clash': at, 'head': head, 'waits': word == WHEN_MAIN_MOVES, **({'squeezed': head} if ours else {})}
+            world.tell(pr, 'This change fell out of the merge queue without a run: it does not merge with ' + ('what stands ahead of it there' if ours else 'main')
+                       + (f', in {files}. ' if files else '. ')
+                       + ('It goes back by itself, this once, as soon as it merges with the queue again.' if word == WHEN_MAIN_MOVES else
+                          'It is the second time, so it is not put back by itself. Queue it again when the queue is short.' if word != AUTHOR else
+                          'Its auto-merge is off. Merge main into it, then queue it again.') + '\n\n' + SIGNED)
+        except Failed as e:  # the next one, and the red runs below, are still told
+            trouble.append(f'#{pr}: {e}')
+    for pr, run_id in reds.items():
+        was = fell.get(str(pr), {})
+        if was.get('run') == run_id:
+            continue
+        p = world.entry(pr)
+        if p['open'] and (p['queued'] or p['conflict'] is None):
+            if pr in gone:
+                state['queued'].append(pr)  # asked again at the next look
+            continue  # GitHub is still taking it out, or somebody put it back: its next run says more
+        row = {'run': run_id, 'at': now(), **{k: was.get(k) for k in ('again', 'back', 'clash', 'squeezed')}}
+        if p['open']:
+            why, machine, lines = world.why_red(run_id)
+            row.update(head=p['head'], lines=lines)
+            word = again('conflicts with main' if p['conflict'] else 'machine' if machine else 'own check', gone=int(was.get('again') == p['head']), most=1)
+            other = lambda f, head: again('own check', 'fails too', gone=int(f.get('back') == head), most=1) == WHEN_MAIN_MOVES  # it fails without this change too
+            end = ('This is not the change\'s own fault, so it goes into the queue again by itself, this once.' if word == NOW else
+                   'It also conflicts with main now, so it is not put back by itself. Merge main into it, then queue it again.' if p['conflict'] else
+                   'Not the change\'s own fault this time either, but it is not put back by itself a second time.' if word != AUTHOR else
+                   'It is not in the queue any more and its auto-merge is off. Mend it, then queue it again.')
+            if not machine and not p['conflict'] and lines and other(was, p['head']):
+                end += f' If another change fails with the same words, {MAIN}'
+                same = [(o, f) for o, f in fell.items() if o != str(pr) and f.get('lines') and (set(lines) <= set(f['lines']) or set(f['lines']) <= set(lines))]
+                if any(world.one_holds_the_other(run_id, f['run']) for _, f in same):  # then this one is no witness, now or later
+                    row['lines'], same = [], []
+                on = world.head() if same else ''
+                if ours := next((o for o, f in same if set(lines) <= set(f['lines'])), None):
+                    row['on'], end = on, f'#{ours} fell with the same words and is not in this one: {MAIN}'
+                for o, f in same:
+                    if set(f['lines']) <= set(lines) and not f.get('on') and other(f, f['head']):
+                        f['on'] = on
+                        world.tell(int(o), f'#{pr} fell out of the merge queue with the same words as this change, and does not hold it: {MAIN}\n\n{SIGNED}')
+            fell[str(pr)] = row  # said once, also when what follows fails
+            world.tell(pr, f'This change fell out of the merge queue: https://github.com/{world.name}/actions/runs/{run_id}\n\n{why}\n\n{end}\n\n'
+                           f'{SIGNED}')
+            if word == NOW:
+                row['again'] = p['head']
+                world.arm(p)
+        fell[str(pr)] = row
+    state['fell'] = {k: v for k, v in fell.items() if int(k) in reds or minutes(v.get('at', now()), now()) < FELL_MIN}
+    if trouble:
+        raise Failed('; '.join(trouble))
+
+
+def theirs(p, row):
+    """Did somebody push to it, close it, make it a draft or queue it meanwhile? Then it is left to them."""
+    return not p['open'] or p['draft'] or p['queued'] or p['head'] != row['head']
+
+
+def tick_back(world, state):
+    """When main was at fault, the changes that fell for it go back in the order they fell, once main has moved. One that somebody pushed to,
+    closed, made a draft or queued meanwhile is left to them. So does one that did not merge with the queue, once it does."""
+    trouble = []
+    for pr, row in state.get('fell', {}).items():
+        if not row.get('waits'):
+            continue
+        try:
+            p = world.entry(int(pr))
+            if theirs(p, row):
+                row['waits'] = False
+            elif p['conflict']:
+                row['waits'] = False
+                world.tell(int(pr), f"What stood ahead of it is in main now, and it does not merge with that, in {', '.join(world.clash(int(pr), False)[:8])}. "
+                                    f'Merge main into it, then queue it again.\n\n{SIGNED}')
+            elif p['conflict'] is False and again('clashes in the queue', moved=not world.clash(int(pr), True), most=1) == NOW:
+                world.arm(p)
+                row['waits'] = False
+        except Failed as e:
+            trouble.append(f'#{pr}: {e}')
+    waits = [(int(k), v) for k, v in state.get('fell', {}).items() if v.get('on')]
+    head = world.head() if waits else ''
+    for pr, row in sorted(waits, key=lambda w: w[1]['at']):
+        if row['on'] == head:
+            continue
+        try:
+            p = world.entry(pr)
+            if again('own check', 'fails too', theirs=theirs(p, row), moved=True, most=1) == NOW:
+                world.arm(p)
+            row.update(on='', back=row['head'])
+        except Failed as e:
+            trouble.append(f'#{pr}: {e}')
+    if trouble:
+        raise Failed('; '.join(trouble))
+
+
+def tick_release(world, state):
+    """The engine's own next release: one open pull request while main holds something no tag carries, else none."""
+    got, ours = world.due(), state.get('release') or {}
+    if not got['due'] and not ours:
+        return
+    keep = []
+    for p in world.releases():
+        why = 'nothing is waiting for a release' if not got['due'] else f"the next release is {got['version']}" if p['version'] != got['version'] \
+            else 'main has moved into its way' if p['conflict'] else ''
+        if why and p['head'] == ours.get('pushed'):  # with anybody else's commits on it, it is theirs
+            world.drop(p, f'Closed by `siso-kit-rollout`: {why}.')
+        else:
+            keep.append(p)
+    if got['due'] and not keep and world.head() == got['of']:  # else main moved since `due`, maybe by this very release: the next tick decides
+        keep = [world.cut(got)]
+        ours = {'pushed': keep[0]['head']}
+    state['release'] = {**ours, **keep[0]} if keep else {}
+    if keep and keep[0]['head'] == ours.get('pushed') and not ours.get('armed'):
+        world.arm(keep[0])
+        state['release']['armed'] = True
+
+
+def stale(row):
+    return row['step'] == 'owner' and minutes(row['at']['owner'], now()) > STALE_HOURS * 60
+
+
+def no_machine(row):
+    """Have the checks of its pull request found no machine for a while? Then nobody waits for it, and a look every two minutes is enough."""
+    return row['step'] == 'waiting' and row.get('asleep') and minutes(row['at']['waiting'], now()) > ASLEEP_MIN
+
+
+def moving(state):
+    """Is an upgrade to this release open, or merged and not yet proven? Releases can land every ten minutes and a repo needs about that long
+    to take one, so a newer release waits: dropping this one each time would leave the last repos with none. LIMIT_MIN ends the wait.
+    A repo whose checks have found no machine for ASLEEP_MIN holds nobody back: it loses nothing by getting the newer one instead."""
+    under_way = lambda row: row['step'] == 'landed' or row['step'] == 'waiting' and not no_machine(row)
+    return not state.get('stopped') and any(under_way(row) for row in state.get('repos', {}).values())
+
+
+def resting(r, state):
+    """It has `every_hours`, took a release less than that long ago, and is not on its way to this one."""
+    last = state.get('last', {}).get(r['repo'])
+    return bool(last and r['repo'] not in state['repos'] and minutes(last, now()) < r.get('every_hours', 0) * 60)
+
+
+class SideBySide:
+    """The world for one look at the repos: what they wait for is asked for all at once, before anything is decided. The deciding stays one after
+    the other in the same order, and so does the stop. Merges are made at the end, side by side too. A repo that does not answer fails alone."""
+
+    def __init__(self, world, asked):
+        self.world, self.lands = world, []
+        with ThreadPoolExecutor(AT_ONCE) as pool:
+            self.answers = {key: pool.submit(getattr(world, key[0]), *key[1:]) for key in asked}
+
+    def __getattr__(self, name): return getattr(self.world, name)
+    def ask_ahead(self, *key): return self.answers.pop(key).result() if key in self.answers else getattr(self.world, key[0])(*key[1:])
+    def pull(self, repo, pr): return self.ask_ahead('pull', repo, pr)
+    def commit(self, repo, sha): return self.ask_ahead('commit', repo, sha)
+    def land(self, *what): self.lands.append(what)
+
+    def merge(self):
+        """[(repo, what went wrong or None)]"""
+        with ThreadPoolExecutor(AT_ONCE) as pool:
+            going = [(what[0], pool.submit(self.world.land, *what)) for what in self.lands]
+        return [(repo, one.exception()) for repo, one in going]
+
+
+def stops(held, first):
+    """Do these repos, held, stop the release? One of the first does, or two of any."""
+    return len(held) > 1 or any(k in {r['repo'] for r in first} for k in held)
+
+
+def turns(conf, state):
+    """(a repo's settings, its row) in the order in which they go: all that this release is still to do now. Each is judged when its turn comes:
+    the others start in the same round in which a first one is done, and none after a stop."""
+    rows, repos = state['repos'], [r for r in conf['repos'] if not r.get('hold') and r.get('kit', True) and not r.get('follows') and not resting(r, state)]
+    for r in repos:
+        rows.setdefault(r['repo'], {'step': 'todo', 'why': '', 'at': {'todo': now()}})
+    first = [r for r in repos if r.get('first')]
+    in_doubt = lambda: stops([k for k, v in rows.items() if v['step'] == 'held' or v['step'] == 'landed' and v.get('second')], first)
+    early = lambda r: not r.get('first') and first and all(rows[f['repo']]['step'] != 'done' for f in first)
+    # one that keeps failing must not starve the rest
+    for r in sorted(repos, key=lambda r: (not r.get('first'), 'every_hours' in r, rows[r['repo']].get('tries', 0))):
+        step = rows[r['repo']]['step']
+        if not state['stopped'] and step not in OVER and not early(r) and not (step != 'landed' and in_doubt()):  # a second go decides first
+            yield r, rows[r['repo']]
+
+
+def see_the_stop(state, first):
+    held = [k for k, v in state['repos'].items() if v['step'] == 'held']
+    state['stopped'] = f"{state['tag']} stopped: " + '; '.join(f"{k}: {state['repos'][k]['why']}" for k in held) if stops(held, first) else ''
+
+
+def let_go(world, conf, state, trouble):
+    """A repo held for a red main is done once that same commit is green after all. A newer commit says nothing: the upgrade may be reverted in it."""
+    for r in conf['repos']:
+        row = state['repos'].get(r['repo'], {})
+        if row.get('step') != 'held' or not row.get('merge') or r.get('hold'):
+            continue
+        try:
+            said, _, _, old = on_main(world, r['repo'], row, r['required'])
+        except Failed as e:
+            trouble.append(f"{r['repo']}: {e}")
+            continue
+        if said == 'green':
+            row['second'] = row.get('second') or [re.sub(r' ended [A-Z_]+( twice)?', '', row['why'].removeprefix('main after the merge: '))]
+            move(row, 'done', in_the_end(row, old))
+    see_the_stop(state, [r for r in conf['repos'] if r.get('first')])
+
+
+def tick_kits(world, conf, state, keep, patient=False):
+    """One step for each repo that takes this release. Returns (what did not answer, was one merged). `patient`: a start that failed waits FULL_S."""
+    rows, first = state['repos'], [r for r in conf['repos'] if r.get('first')]
+    trouble, began, landed = [], time.monotonic(), False
+    let_go(world, conf, state, trouble)
+    look = SideBySide(world, [('pull', r['repo'], row['pr']) if row['step'] == 'waiting' else ('commit', r['repo'], row['merge'])
+                              for r, row in turns(conf, state) if row['step'] in ('waiting', 'landed')])
+
+    def failed(repo, e):
+        rows[repo].update(tries=rows[repo].get('tries', 0) + 1, failed=now())
+        trouble.append(f'{repo}: {e}')
+
+    for r, row in turns(conf, state):
+        if row['step'] == 'todo' and (time.monotonic() - began > START_S or patient and 'failed' in row and minutes(row['failed'], now()) * 60 < FULL_S):
+            continue
+        try:
+            if row['step'] == 'todo':
+                with engine_at(world, state['sha']):
+                    advance(look, state, r, row)
+            else:
+                advance(look, state, r, row)
+            row.pop('failed', None)
+        except Failed as e:
+            failed(r['repo'], e)
+        see_the_stop(state, first)
+        keep(state)
+    for repo, e in look.merge():
+        if e and not isinstance(e, Failed):
+            raise e
+        if e:
+            failed(repo, e)
+        else:
+            rows[repo]['landing'], landed = now(), True
+    state.setdefault('last', {}).update({k: v['at']['done'] for k, v in rows.items() if v['step'] == 'done' and v.get('merge')})
+    return trouble, landed
+
+
+def sum_up(state, trouble):
+    """What a person should know. `ok` false means one should look."""
+    rows = state['repos']
+    held = [f"{k}: {v['why']}" for k, v in rows.items() if v['step'] == 'held']
+    look = [f"{k} copied code #{v['pr']}: {v['why'] or 'waiting for its owner'}" for k, v in state['modules'].items() if v['step'] == 'held' or stale(v)]
+    look += [f"{k} shared parts #{v['pr']}: {v['why'] or 'waiting for its owner'}" for k, v in state['parts'].items() if v['step'] == 'held' or stale(v)]
+    look += [f"{k} did not take {v['sha'][:12]}: {v['why']}" for k, v in state['follows'].items() if v['step'] == 'look' and v['why']]
+    mine = state.get('release')
+    if mine and minutes(mine['at'], now()) > RELEASE_MIN:
+        look.append(f"the engine's own release v{mine['version']} #{mine['pr']} has been open for {round(minutes(mine['at'], now()) / 60, 1)} h")
+    state.update(at=now(), error='; '.join(([state['stopped']] if state['stopped'] else held) + look + trouble))
+    # A failed read is retried at the next tick, so it only counts once it has lasted.
+    state['since'] = state.get('since') or now() if trouble else ''
+    state['ok'] = not held and not look and not (trouble and minutes(state['since'], now()) > 30)
+    return state
+
+
+def begin(world, conf, state):
+    """(the state for the newest release, or for the one that is still on its way; what did not answer)"""
+    blind = [r['repo'] for r in conf['repos'] if r.get('kit', True) and r.get('merge', True) and not r['required'] and not r.get('hold')]
+    if blind:
+        raise Failed(f"{', '.join(blind)} would merge with no named check: list one in `required`, or set `merge: false`")
+    trouble = []
+    try:
+        tag, sha = world.latest()
+    except Failed as e:
+        if not moving(state):
+            raise
+        tag, sha, trouble = state['tag'], state['sha'], [str(e)]  # the one on its way goes on
+    if number(tag) < number(conf.get('from', tag)):
+        return {'at': now(), 'tag': tag, 'ok': True, 'error': '', 'repos': {}, 'note': f"waiting for {conf['from']}, the first release this job may deliver"}, []
+    if state.get('tag') != tag and moving(state):
+        state['next'], tag, sha = tag, state['tag'], state['sha']
+    elif state.get('tag') != tag:
+        for repo, row in state.get('repos', {}).items():
+            if row.get('pr') and row['step'] in ('waiting', 'held', 'owner'):
+                p = world.pull(repo, row['pr'])
+                if p['state'] == 'OPEN' and p['head'] == row['head']:  # with anybody's commits on it, it is theirs
+                    world.replace(repo, row, tag)
+        with engine_at(world, sha) as released:
+            pass
+        state = {'tag': tag, 'sha': sha, 'released': released, 'at': now(), 'ok': True, 'error': '', 'stopped': '', 'repos': {}, 'modules': state.get('modules', {}),
+                 'last': state.get('last', {}), 'follows': state.get('follows', {}), 'release': state.get('release', {}), 'parts': state.get('parts', {})}
+    if state['sha'] != sha:
+        raise Failed(f"{tag} moved from {state['sha'][:12]} to {sha[:12]}: a release tag must never move")
+    return state, trouble
+
+
+def rest(world, conf, state, keep):
+    """All that is no upgrade of a repo's kit. Returns what did not answer."""
+    trouble, listed = [], [r for r in conf['repos'] if not r.get('hold')]
+    for step in (tick_modules, tick_parts):
+        trouble += step(world, state, listed)
+        keep(state)
+    for what, step in (('the next release', tick_release), ('the release without a tag', lambda w, _: w.hold())):
+        try:
+            step(world, state)
+        except Failed as e:
+            trouble.append(f'{what}: {e}')
+        keep(state)
+    log = STATE / 'history.jsonl'
+    trouble += pins.tick(run, conf, state, log.read_text().splitlines() if log.exists() else [], minutes, Failed)
+    keep(state)
+    return trouble
+
+
+def tick(world, conf, state, keep=lambda state: None):
+    """Move everything one step, one after the other. Returns the new state."""
+    state, trouble = begin(world, conf, state)
+    if 'note' in state:
+        return state
+    trouble += tick_kits(world, conf, state, keep)[0] + tick_follows(world, state, [r for r in conf['repos'] if not r.get('hold')])
+    return sum_up(state, trouble + rest(world, conf, state, keep))
+
+
+class TheRest:
+    """`rest`, beside the upgrades: a slow answer there holds up none of them. It works on a copy and hands over what it made after each step."""
+    MINE = ('modules', 'parts', 'release', 'pins')
+
+    def __init__(self, world, conf, state):
+        self.trouble, self.wrong, self.made, self.at = [], None, {}, time.monotonic()
+        self.thread = threading.Thread(target=self.go, args=(world, conf, copy.deepcopy(state)), daemon=True)
+        self.thread.start()
+
+    def go(self, *what):
+        try:
+            self.trouble = rest(*what, self.hand_over)
+        except Exception as e:  # raised where somebody hears it
+            self.wrong = e
+
+    def hand_over(self, state): self.made = copy.deepcopy({k: state[k] for k in self.MINE if k in state})
+
+    def take(self, state, wait=False):
+        """What it has made so far, into the state. True when it is through."""
+        if wait:
+            self.thread.join()
+        through = not self.thread.is_alive()
+        state.update(self.made)
+        if through and self.wrong:
+            raise self.wrong
+        return through
+
+
+def on_its_way(conf, state):
+    """Has a repo something to do before the next tick? And the repos that follow the engine's main and are about to get a commit of it."""
+    kits = any((row['step'] != 'todo' or 'failed' not in row) and not no_machine(row) for _, row in turns(conf, state)) if state['repos'] else False
+    rows = state['follows']
+    return kits, [r for r in conf['repos'] if r.get('follows') and not r.get('hold') and rows.get(r['repo'], {}).get('step') in ('proving', 'todo')]
+
+
+def rounds(world, settings, state, keep):
+    """One look after the other for as long as something is on its way. `settings` is read again for each: a hold counts at once."""
+    where = lambda: {(part, k): v['step'] for part in ('repos', 'follows') for k, v in state.get(part, {}).items()}
+    began, beside, others, unread, newer = time.monotonic(), None, [], [], False
+
+    def write(state):
+        if beside:
+            beside.take(state)
+        keep(state)
+
+    try:
+        for _ in range(ROUNDS):
+            conf, was = settings(), where()
+            full = not beside or beside.take(state, wait=newer) and (newer or time.monotonic() - beside.at > FULL_S)
+            if full:
+                others = beside.trouble if beside else []
+                state, unread = begin(world, conf, state)
+                if 'note' in state:
+                    return state
+                write(state)
+            trouble, landed = tick_kits(world, conf, state, write, patient=True)
+            trouble += tick_follows(world, state, [r for r in conf['repos'] if not r.get('hold')] if full else on_its_way(conf, state)[1])
+            if full:
+                beside = TheRest(world, conf, state)
+            sum_up(state, unread + trouble + others)
+            write(state)
+            left = any(on_its_way(settings(), state))
+            newer = not left and 'next' in state  # this one is through, and the release that waited for it starts now
+            if not left and not newer or time.monotonic() - began > TICK_S:
+                break
+            if not newer and not landed and where() == was:
+                time.sleep(LOOK_S)
+        beside.take(state, wait=True)
+        return sum_up(state, unread + trouble + beside.trouble)
+    finally:  # also when a step broke off: what works beside it writes nothing down once this program has ended
+        if beside:
+            beside.thread.join()
+            state.update(beside.made)
+            keep(state)
+
+
+def read(path, otherwise):
+    return json.loads(path.read_text()) if path.exists() else otherwise
+
+
+def save(state, name='state.json'):
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE / f'{name}.new'
+    tmp.write_text(json.dumps(state, indent=1))
+    tmp.replace(STATE / name)
+
+
+def care(world, state):
+    """One look at the merge queue."""
+    trouble = []
+    for what, step in (('a red change in the queue', tick_out), ('the middle of a group', tick_groups), ("the queue's leftovers", tick_queue), ('what fell out of the queue', tick_fell),
+                       ('what main threw out', tick_back)):
+        try:
+            step(world, state)
+        except Failed as e:
+            trouble.append(f'{what}: {e}')
+    state.update(at=now(), error='; '.join(trouble), since=(state.get('since') or now()) if trouble else '')
+
+
+class Beside:
+    """Looks at the queue every CARE_S for as long as a tick lasts. On 24 Dec one tick brought a release to seven repos for over 20 minutes, and
+    15 runs that nobody could use stood in front of the queue's own five until a person stopped them."""
+    def __init__(self, world, old):
+        known = {k: old[k] for k in ('leftovers', 'fell', 'queued') if k in old}  # where it was kept until 24 Dec
+        self.world, self.state, self.over = world, read(STATE / 'queue.json', known), threading.Event()
+        self.thread = threading.Thread(target=self.look, daemon=True)
+
+    def look(self):
+        while True:
+            try:
+                care(self.world, self.state)
+            except Exception as e:  # an answer nobody expected must not end the looking
+                self.state.update(at=now(), error=f'the merge queue: {e!r}', since=self.state.get('since') or now())
+            save(self.state, 'queue.json')
+            if self.over.wait(CARE_S):
+                return
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.over.set()
+        self.thread.join()
+
+
+def do_tick():
+    """0, or AGAIN when it came to its ceiling with work left."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / 'lock', 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0  # the last tick is still delivering
+        settings, old = lambda: without_past_holds(json.loads(CONFIG.read_text())), read(STATE / 'state.json', {})
+        kept, had = copy.deepcopy(old), {k: v['step'] for k, v in old.get('modules', {}).items()}
+
+        def keep(state):
+            nonlocal kept
+            save(state)
+            for repo, row in state.get('repos', {}).items():
+                before = kept.get('repos', {}).get(repo, {}).get('step') if kept.get('tag') == state['tag'] else None
+                if row['step'] in OVER and before != row['step']:
+                    line = {'tag': state['tag'], 'repo': repo, 'step': row['step'], 'why': row['why'], 'pr': row.get('pr'), 'began': row['at'].get('todo'),
+                            'released': state['released'], 'at': row['at'][row['step']], 'minutes': minutes(state['released'], row['at'][row['step']])}
+                    with open(STATE / 'history.jsonl', 'a') as f:
+                        f.write(json.dumps(line) + '\n')
+            kept = copy.deepcopy(state)
+
+        left = False
+        try:
+            with Beside(World(settings()['engine']), old) as queue:
+                state = rounds(World(settings()['engine']), settings, old, keep)
+                left = bool(state.get('repos')) and any(on_its_way(settings(), state))
+        except Failed as e:
+            since = kept.get('since') or now()
+            state = {**kept, 'at': now(), 'error': str(e), 'since': since, 'ok': minutes(since, now()) <= 30}
+        if queue.state['error']:
+            state['error'] = '; '.join(filter(None, [state.get('error'), queue.state['error']]))
+            state['ok'] = state['ok'] and minutes(queue.state['since'], now()) <= 30
+        keep(state)
+        for repo, row in state.get('modules', {}).items():
+            if row.get('merge') and row['step'] == 'done' and had.get(repo) != 'done':
+                line = {'tag': row['tag'], 'repo': repo + ' copied code', 'step': 'done', 'why': row['why'], 'pr': row['pr'],
+                        'released': row['released'], 'at': row['at']['done'], 'minutes': minutes(row['released'], row['at']['done'])}
+                with open(STATE / 'history.jsonl', 'a') as f:
+                    f.write(json.dumps(line) + '\n')
+        print(json.dumps({'at': state['at'], 'tag': state.get('tag'), 'error': state['error'], 'calls': dict(CALLS),
+                          **{part: {k: v['step'] for k, v in state.get(part, {}).items()} for part in ('repos', 'follows', 'modules', 'parts')}}), flush=True)
+    return AGAIN if left else 0
+
+
+def unreliable(lines):
+    """{(repo, what needed a second go): how often} in the last 30 days. It stands in `status` so that nobody forgets to mend it."""
+    said = [h for h in map(json.loads, lines) if h['why'].startswith(SECOND_GO) and minutes(h['at'], now()) < 30 * 24 * 60]
+    return collections.Counter((h['repo'], h['why'].split('; ')[0]) for h in said)
+
+
+def do_status():
+    state, conf = read(STATE / 'state.json', None), without_past_holds(json.loads(CONFIG.read_text()))
+    if not state:
+        print('No tick has run on this machine yet.')
+        return 1
+    if state.get('note'):
+        print(f"{state['tag']} · last tick {state['at']} · {state['note']}")
+        return 0
+    after = f" · {state['next']} waits for it to finish" if state.get('next') else ''
+    if state.get('release'):
+        after += f" · v{state['release']['version']} is being released in #{state['release']['pr']}"
+    how = 'NEEDS A LOOK: ' + state['error'] if not state['ok'] else 'trying again: ' + state['error'] if state.get('error') else 'fine'
+    print(f"{state.get('tag', 'no release read')}{after} · last tick {state['at']} · {how}")
+    for r in conf['repos']:
+        row = state.get('repos', {}).get(r['repo'], {})
+        word = f"skipped{' until ' + r['until'] if 'until' in r else ''}: {r['hold']}" if r.get('hold') else row.get('step', 'todo') if r.get('kit', True) else 'no kit'
+        if r.get('follows') and not r.get('hold'):
+            row = state.get('follows', {}).get(r['repo'], {'step': 'look'})
+            word = f"follows main, {row['step']} {row.get('sha', '')[:12]}" + (f", the last one took {row['took']} min from the engine's main" if 'took' in row else '')
+        elif not r.get('hold') and resting(r, {'repos': {}, **state}):
+            word = f"took one {round(minutes(state['last'][r['repo']], now()) / 60, 1)} h ago, the next after {r['every_hours']} h"
+        print(f"  {r['repo']}: {word}" + (f" #{row['pr']}" if row.get('pr') else '') + (f" ({row['why']})" if row.get('why') else ''))
+        door = HOME / f".local/share/siso-lander/{r['repo']}.goes/said"  # omarchy-land's last step in a repo with a door of its own
+        if door.exists() and (line := door.read_text()):
+            print(f"    its landing timer at {time.strftime('%H:%MZ', time.gmtime(door.stat().st_mtime))}: {line}")
+        copied = state.get('modules', {}).get(r['repo'], {})
+        if copied.get('pr') and copied['step'] != 'done':
+            age = round(minutes(copied['at'][copied['step']], now()) / 60, 1)
+            print(f"    copied code: {copied['step']} #{copied['pr']} for {age} h" + (f" ({copied['why']})" if copied.get('why') else ''))
+        parts = state.get('parts', {}).get(r['repo'])
+        if parts:
+            print(f"    shared parts: {'the same as the original' if parts['step'] == 'todo' else parts['step']}" + (f" #{parts['pr']}" if parts.get('pr') else '')
+                  + (f", looked at {parts['looked']}" if parts.get('looked') else '') + (f", last brought {parts['brought']}" if parts.get('brought') else ''))
+    for line in pins.status(state):
+        print(line)
+    log = STATE / 'history.jsonl'
+    for line in (log.read_text().splitlines()[-6:] if log.exists() else []):
+        h = json.loads(line)
+        print(f"  {h['tag']} {h['repo']} {h['step']} {h['minutes']} min after its release began to land on the engine's main")
+    for (repo, why), n in unreliable(log.read_text().splitlines() if log.exists() else []).items():
+        print(f"  UNRELIABLE CHECK: {repo}, {why}, {n} time{'s' * (n > 1)} in 30 days")
+    return 0 if state['ok'] else 1
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('do', choices=('tick', 'status'))
+    said = {'tick': do_tick, 'status': do_status}[ap.parse_args(argv[1:]).do]()
+    if said == AGAIN:  # at once and not at the timer's next start, in a new process: that one reads the newest code
+        os.execv(sys.executable, [sys.executable, *argv])
+    return said
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

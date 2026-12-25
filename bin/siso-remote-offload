@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# siso-runtime-sync: link
+# Run one heavy command, such as a build or a long test, on another computer: it sends your uncommitted Git changes along.
+set -euo pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+exec node "$SCRIPT_DIR/siso-remote-offload.mjs" "$@"

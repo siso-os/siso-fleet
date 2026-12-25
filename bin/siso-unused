@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Which of our commands and skills does nobody use any more?
+
+    siso-unused [--days 30] [--here] [--json] [NAME ...]
+
+Counts what agents really ran, from every Claude, Codex and Gemini session log on the laptop, the Mini and the worker. A
+command that was only read, searched for or talked about does not count, nor does its --help, nor a call copied into a forked session.
+Then it looks for whatever else could need each one: a timer, a launchd job, or code in siso-omarchy and siso. NAME limits it to
+those (default: every command in bin/ and every kit skill).
+
+It deletes nothing. A machine that did not answer is named, and then nothing is called unused.
+Counts and names leave a machine, never what was typed. Partners' private seats are not read, so ask their owners
+about anything they might run.
+"""
+import argparse
+import concurrent.futures
+import functools
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def private():
+    """More log folders to read, and the partners' folders never to read. ask() sends them along, as this file arrives there alone.
+    A private checkout without them stops here: a partner's folder would look like ours."""
+    sent = os.environ.get("SISO_UNUSED_CONFIG")
+    if sent:
+        return json.loads(sent)
+    sys.path.insert(0, str(ROOT / "bin"))
+    import fleet_overlay
+    if fleet_overlay.path_of("siso-unused") is None:   # switched off, or a public copy, which has no factory/
+        if os.environ.get("SISO_OVERLAY", "on").strip().lower() not in fleet_overlay.OFF and os.path.isdir(os.path.join(fleet_overlay.ROOT, "factory")):
+            sys.exit("siso-unused: factory/overlay/bin-siso-unused.json is missing, so the partners' private folders are not known")
+        return {}
+    config = fleet_overlay.load("siso-unused")
+    return {"logs": config["logs"], "private": config["private"], "machines": config.get("machines")}
+
+
+CONFIG = private()
+MACHINES = tuple(CONFIG.get("machines") or ("mac-mini", "build-mac"))   # ssh names
+LOGS = ("~/.claude/projects", "~/.claude-siso/projects", "~/.config/claude-siso-3/projects",
+        "~/.config/siso-seat-hub/*/projects", "~/.codex/sessions", "~/.config/siso-seat-hub/*/sessions",
+        "~/.gemini/antigravity-cli/brain", "~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs", *CONFIG.get("logs", ()))
+PRIVATE = re.compile(r"/(%s)(/|$)" % "|".join((r"\.credentials", "claude-private", "Private_Workspace", *CONFIG.get("private", ()))))
+os.environ["PATH"] += ":/opt/homebrew/bin:%s/.local/share/mise/shims" % HOME  # a Mac's ssh shell has neither ripgrep nor our python3
+JOBS = ("~/.config/systemd/user", "~/Library/LaunchAgents", "/Library/LaunchDaemons")
+# Commands that run another command: what they start counts too.
+WRAPPERS = {"bash", "sh", "zsh", "env", "sudo", "nice", "ionice", "nohup", "time", "command", "exec", "xargs", "timeout", "setsid",
+            "python", "python3", "node", "bun", "uv", "run", "heavy", "quiet-pass", "siso-spill", "caffeinate", "taskpolicy",
+            "then", "do", "else", "if", "while", "until", "!", "{", "watch", "stdbuf"}
+JS_CMD = re.compile(r"""\bcmd["']?\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)""", re.S)
+KINDS = ('"tool_use"', '"function_call"', '"custom_tool_call"', '"tool_calls"')
+SKILL = re.compile(r"skills/([A-Za-z0-9_-]+)/")
+
+
+@functools.lru_cache(100_000)
+def ran(command, names, depth=0):
+    """The names this shell text runs. A file that is only opened, listed or searched for is not a run."""
+    found = frozenset()
+    if depth > 4:
+        return found
+    try:
+        text = re.sub(r"(?m)^\s*#.*$", "", command)  # a comment runs nothing
+        lexer = shlex.shlex(text.replace("\\\n", " ").replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split, lexer.commenters = True, ""
+        tokens = list(lexer)
+    except ValueError:  # an open quote, such as a heredoc's text: judge each line by itself
+        lines = command.splitlines()
+        return found.union(*(ran(line, names, depth + 1) for line in lines)) if len(lines) > 1 else found
+    open_head = True
+    for i, token in enumerate(tokens):
+        if token and not token.strip(";&|()"):
+            open_head = True
+            continue
+        if not open_head:
+            continue
+        base = token.rsplit("/", 1)[-1]
+        if tokens[i + 1:i + 2] not in (["--help"], ["-h"]):
+            found |= names & {base}
+        if base == "factory":  # `factory paper` runs bin/paper.py
+            found |= names & {word + ".py" for word in tokens[i + 1:i + 2]}
+        if base == "ssh":  # the rest is run on the other machine
+            found |= ran(" ".join(tokens[i + 2:]), names, depth + 1)
+        elif re.search(r"\s", token):  # bash -c '...', siso-spill run --sh '...'
+            found |= ran(token, names, depth + 1)
+        elif base in WRAPPERS or token.startswith(("-", "$(")) or re.match(r"[A-Za-z_]\w*=|[\d.]+[smhMG]?$", token):
+            continue
+        open_head = False
+    return found
+
+
+def calls(record):
+    """(id, shell text, other tool input) for each tool call in one log line, whichever agent wrote it. A copied call keeps its id."""
+    for part in (record.get("message") or {}).get("content") or [] if isinstance(record.get("message"), dict) else []:
+        if isinstance(part, dict) and part.get("type") == "tool_use":
+            args = part.get("input") if isinstance(part.get("input"), dict) else {}
+            yield part.get("id"), str(args.get("command") or ""), "skills/%s/" % args["skill"] if part.get("name") == "Skill" and args.get("skill") else str(args.get("file_path") or "")
+    body = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+    if body.get("type") == "function_call":
+        try:
+            args = json.loads(body.get("arguments") or "{}")
+        except ValueError:
+            args = {}
+        command = args.get("cmd") or args.get("command") or "" if isinstance(args, dict) else ""
+        yield body.get("call_id"), " ".join(map(str, command[2:] if command[:1] == ["bash"] else command)) if isinstance(command, list) else str(command), ""
+    elif body.get("type") == "custom_tool_call":
+        for text in JS_CMD.findall(str(body.get("input") or "")):
+            yield body.get("call_id"), re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m[1], m[1]), text[1:-1]), ""
+    for call in record.get("tool_calls") or []:
+        args = call.get("args") if isinstance(call, dict) and isinstance(call.get("args"), dict) else {}
+        text = args.get("CommandLine") or ""
+        try:
+            text = json.loads(text) if text.startswith('"') else text
+        except ValueError:
+            pass
+        yield (record.get("created_at"), str(text)), str(text), str(args.get("AbsolutePath") or "")
+
+
+def scan(job):
+    """{call id: (log file, day)} per name in a few log files. ripgrep drops the lines that hold no tool call or none of the names."""
+    paths, names, since = job
+    plain = [n.split(":")[-1] for n in names]
+    held = subprocess.Popen(["rg", "-j1", "--no-config", "-NHF0", "--no-heading", *(x for kind in KINDS for x in ("-e", kind)), "--", *paths],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    lines = subprocess.Popen(["rg", "-j1", "--no-config", "-NIFa", *(x for name in plain for x in ("-e", name))], stdin=held.stdout, stdout=subprocess.PIPE)
+    seen = {}
+    for line in lines.stdout:
+        path, _, text = line.partition(b"\0")
+        try:
+            record = json.loads(text)
+        except ValueError:
+            continue
+        day = str(record.get("timestamp") or record.get("created_at") or "")[:10] if isinstance(record, dict) else ""
+        if not isinstance(record, dict) or day and day < since:
+            continue
+        for call, command, opened in calls(record):
+            hit = ran(command, names) if any(n in command for n in plain) else frozenset()
+            hit |= {"skill:" + n for n in SKILL.findall(command + " " + opened) if "skill:" + n in names}
+            for name in hit:
+                seen.setdefault(name, {})[call] = path, day
+    if lines.wait() > 1 or held.wait() > 1:  # 1 is "no line matched"
+        raise RuntimeError("ripgrep could not read the session logs")
+    return seen
+
+
+def here(names, days):
+    """What this machine's session logs and scheduled jobs say about each name."""
+    floor, since = time.time() - days * 86400, time.strftime("%Y-%m-%d", time.gmtime(time.time() - days * 86400))
+    files = set()
+    for pattern in LOGS:
+        for top in HOME.glob(pattern[2:]):
+            for folder, below, found in os.walk(top.resolve()):
+                below[:] = [] if folder.endswith("/.system_generated/logs") else below
+                if PRIVATE.search(folder):
+                    continue
+                full = "transcript_full.jsonl" in found
+                for name in found:
+                    path = os.path.join(folder, name)
+                    if name.endswith(".jsonl") and not (full and name == "transcript.jsonl") and os.path.getmtime(path) >= floor:
+                        files.add(path)
+    batches, size = [[]], 0
+    for path in sorted(files):
+        batches[-1].append(path)
+        size += os.path.getsize(path)
+        if size > 100e6 or len(batches[-1]) >= 200:
+            batches.append([])
+            size = 0
+    found = {}
+    with concurrent.futures.ProcessPoolExecutor(3) as pool:
+        for seen in pool.map(scan, [(batch, names, since) for batch in batches if batch]):
+            for name, made in seen.items():
+                found[name] = {**made, **found.get(name, {})}
+    uses = {n: [len(made), len({path for path, _ in made.values()}), max(day for _, day in made.values())] for n, made in found.items()}
+    jobs = {}
+    for top in JOBS:
+        for unit in Path(os.path.expanduser(top)).glob("**/*"):
+            if unit.suffix in (".service", ".timer", ".plist", ".conf") and unit.is_file():
+                try:
+                    words = set(re.findall(r"[\w.-]+", unit.read_text("utf-8", "replace")))
+                except OSError:
+                    continue
+                for name in words & names:
+                    jobs.setdefault(name, set()).add(unit.name)
+    return {"sessions": len(files), "uses": uses, "jobs": {n: sorted(u) for n, u in jobs.items()}}
+
+
+def ask(machine, names, days):
+    """Run this same file on another machine. None when it could not answer."""
+    call = ('d=$(mktemp -d) && cat > "$d/siso-unused" && PATH="$PATH:/opt/homebrew/bin:$HOME/.local/share/mise/shims" SISO_UNUSED_CONFIG=%s nice -n 19 python3 "$d/siso-unused"'
+            " --here --json --days %d %s; r=$?; rm -r \"$d\"; exit $r" % (shlex.quote(json.dumps(CONFIG)), days, " ".join(map(shlex.quote, sorted(names)))))
+    try:
+        out = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "RemoteCommand=none", "-o", "ConnectTimeout=10", machine, call],
+                             input=Path(__file__).read_text(), capture_output=True, text=True, timeout=900)
+        if out.returncode:
+            print("%s: %s" % (machine, (out.stderr.strip().splitlines() or ["no reason given"])[-1][:200]), file=sys.stderr)
+        return json.loads(out.stdout) if out.returncode == 0 else None
+    except (subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def callers(names):
+    """Tracked files in our two repositories that name each one, without its own file, its tests and its notes."""
+    found = {n: [] for n in names}
+    for repo in (ROOT, HOME / "Projects/siso"):
+        for name in names:
+            word = name.split(":")[-1]
+            hits = subprocess.run(["git", "-C", str(repo), "grep", "-lwF", "-e", word, "--", ":!*.md", ":!*.tsv", ":!*.jsonl", ":!*test*",
+                                   ":!manifest.txt", ":!factory", ":!bin/ci-inventory.json", ":!bin/" + word, ":!kit/skills/%s/**" % word],
+                                  capture_output=True, text=True).stdout.split()
+            found[name] += [f if repo == ROOT else "siso/" + f for f in hits]
+    return found
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("names", nargs="*")
+    ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--here", action="store_true", help="this machine only")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    names = frozenset(a.names)
+    if not names:
+        tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "bin", "kit/skills"], capture_output=True, text=True, check=True).stdout.split()
+        names = frozenset({f[4:] for f in tracked if f.count("/") == 1 and not re.search(r"test|\.(json|yaml|tsv|plist)$|/timeout$", f)} | {"skill:" + f.split("/")[2] for f in tracked if f.startswith("kit/skills/") and f.endswith("/SKILL.md")})
+    if a.here and a.json:
+        print(json.dumps(here(names, a.days)))
+        return 0
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        others = {m: pool.submit(ask, m, names, a.days) for m in ([] if a.here else MACHINES)}
+        answers = {"this machine": here(names, a.days), **{m: job.result() for m, job in others.items()}}
+    silent = [m for m, answer in answers.items() if answer is None]
+    runs, sessions, last, jobs = Counter(), Counter(), {}, {}
+    for machine, answer in answers.items():
+        for name, (n, s, day) in (answer or {}).get("uses", {}).items():
+            runs[name] += n
+            sessions[name] += s
+            last[name] = max(last.get(name, ""), day)
+        for name, units in (answer or {}).get("jobs", {}).items():
+            jobs.setdefault(name, []).extend(units)
+    quiet = sorted(n for n in names if not runs[n])
+    needed = callers(quiet)
+    rows = {n: {"runs": runs[n], "sessions": sessions[n], "last": last.get(n, ""), "jobs": sorted(set(jobs.get(n, []))),
+                "callers": needed.get(n, [])} for n in sorted(names)}
+    if a.json:
+        print(json.dumps({"days": a.days, "did_not_answer": silent, "names": rows}, indent=1))
+        return 1 if silent else 0
+    read = sum(answer["sessions"] for answer in answers.values() if answer)
+    print("%d session logs from the last %d days, %d names" % (read, a.days, len(names)))
+    if silent:
+        print("No answer from %s, so nothing below is called unused." % " and ".join(silent))
+    alone = [n for n in quiet if not rows[n]["jobs"] and not rows[n]["callers"]]
+    print("\n%s (%d)" % ("Not seen on the machines that answered" if silent else "Nobody ran it and nothing needs it", len(alone)))
+    print("\n".join("  " + n for n in alone) or "  none")
+    print("\nNobody ran it, but something names it (%d)" % (len(quiet) - len(alone)))
+    for n in quiet:
+        if n not in alone:
+            print("  %-28s %s" % (n, ", ".join((rows[n]["jobs"] + rows[n]["callers"])[:3])))
+    print("\nLeast used")
+    for n in sorted((n for n in names if runs[n]), key=lambda n: (sessions[n], runs[n]))[:15]:
+        print("  %-28s %d runs in %d sessions, last %s" % (n, runs[n], sessions[n], last[n]))
+    print("\nTo remove one: delete the file, its test and its manifest.txt line in one commit, run bin/ci-run, and say in the commit how"
+          "\nmany logs were read. After it lands, move the installed link and any timer to ~/SISO_Workspace/_data/archive/<date>-<name>/.")
+    return 1 if silent else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

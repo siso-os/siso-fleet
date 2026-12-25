@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""siso-route: deterministic owner route and return check for the SISO agent fleet.
+
+  siso-route check ROUTE.json [--room HOST=SNAPSHOT.json ...] [--leases LEASES.json] [--threads THREADS.json] [--json]
+  siso-route accept ROUTE.json --role ROLE [--who WHO] [--repo PATH] [--json]
+  siso-route return ROUTE.json RETURN.json [--repo PATH] [--seen LEDGER] [--claim | --confirm ID | --release ID] [--room HOST=SNAPSHOT.json ...]
+  siso-route work [--ledger FILE] audit|trace|add|link|claim|close ...
+  siso-route gaps LEDGER [LEDGER ...] [--lanes FLEET.json] [--owner-alive NAME,...] [--surface S] [--json] [--limit N]
+  siso-route simulate SCENARIO.json [--json]
+  siso-route pulse [--house HOUSE] [--record | --summary | --keys | --locate KEY]
+  siso-route preflight --env ENV --provider ID --model M [--isolation worktree|shared] [--via delegate_task|t3_thread_launch]
+                       [--capabilities FILE] [--no-probe] [--json]
+
+check   one route record per role (lead, implementer, verifier, integration, consumer). Violations:
+        WRONG_PLAN, PLAN_UNKNOWN (an account the plan map does not list, exit 3), WRONG_MACHINE, ROLE_CONFUSION, LOCAL_ONLY_HANDOFF, PARKED_WITH_CAPACITY, STALE_PROOF,
+        NO_RESUME, NO_CONSUMER, WRONG_MODEL (any Sol, or a governed model below its floor), MODEL_UNKNOWN (exit 3;
+        on a "model_policy": "governed" route also a model of no known family).
+        A role that starts work declares "launch": {repo, paths, goal, owner?, overlap_ok?} and is checked against
+        --leases (siso-lease-plane --json list) and --threads (a saved T3 thread list): DUPLICATE_LAUNCH (another
+        owner's lease covers a path), OVERLAPPING_LAUNCH (a lease or running thread looks like the same work; names
+        its owner), LAUNCH_WAIT (siso-room says wait), LAUNCH_UNCHECKED (no snapshot given).
+        A governed route admits a launch only on affirmative evidence: both --leases and --threads, a planned
+        model, and agent capacity on the chosen allowed host (--room HOST=<siso-room agents --json>: a slot, or
+        reserved by --admit). Missing, unknown, another host's or build readings (siso-room status) hold it as
+        LAUNCH_ROOM_UNKNOWN, no slot left as LAUNCH_WAIT, no planned model as MODEL_UNKNOWN.
+accept  run the role's consumer.check through quiet-pass on the current clean tree and print one receipt line:
+        ACCEPT tree=<git tree> dirty=<0|1> check=<sha256 of the check> exit=<n> secs=<s> head=<commit>
+        Exits with the check's code; a dirty tree is never run or accepted (exit 1). Paste the line into the
+        return as "acceptance".
+return  route one worker return: failures and decisions go to the lead, a clean result to its consumer, a broken
+        result back to its sender; routine status and identical status hashes (DUPLICATE) are dropped. Always
+        exactly one next action and one recipient. Claim before acting, then confirm a checked effect.
+        A result naming a commit needs its ACCEPT line: NO_ACCEPTANCE, STALE_PROOF (another tree), WRONG_CHECK
+        and CHECK_FAILED go back to the worker. --repo resolves the returned commit's tree (default: cwd).
+        Release only after verifying no effect. --record imports an already confirmed receipt.
+gaps    read requirement ledgers (JSONL/JSON/TSV/CSV/Markdown table, or gh:OWNER/REPO@REF:PATH) and print the
+        unowned and unproven rows per surface, owner decisions, and a DISPATCH lane plan: each row to the live lane
+        that owns it or its surface (owners match lane keys, branches and --alias), the rest in at most --new-lanes
+        new lanes (default 8), offline rows apart from rows that need a production or DEV run.
+        Exit 0 no gaps, 1 gaps, 2 bad input or coverage not installed. Bucket rules: `siso-route gaps --help` (tools/control_plane/coverage.py).
+pulse   local metadata only. --record saves a private rolling sample. No T3 writes or messages.
+simulate before/after replay of a sanitized scenario on a simulated clock (see tools/control_plane/route.py).
+preflight one launch before it starts: siso-launch-preflight's checks plus two live ones. The provider can serve the
+        model (a cached secret-free loopback probe, tools/control_plane/provider_probe.py) and the isolation works
+        for --via on that environment. BLOCKs name the working alternative; checks that cannot verify only WARN.
+        Exit 0 PASS, 1 BLOCK, 2 bad input.
+
+--room, --leases and --threads take saved snapshots. Offline: nothing is probed (preflight excepted).
+Exit: 0 ok, 1 violation, 2 bad input, 3 model identity unknown (nothing denied; verify before use).
+"""
+import argparse
+import fcntl
+from importlib.util import find_spec
+import json
+import os
+import subprocess
+import time
+import uuid
+import sys
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(BIN, "..", "tools"))
+from control_plane import route as R  # noqa: E402
+from control_plane.overlay import load_overlay_json  # noqa: E402
+
+
+def load(path):
+    try:
+        with (sys.stdin if path == "-" else open(path, encoding="utf-8")) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        raise R.RouteError(f"cannot read JSON from {path}: {type(e).__name__}") from e
+
+
+def rooms(pairs):
+    out = {}
+    for p in pairs or []:
+        host, sep, path = p.partition("=")
+        if not sep or not host:
+            raise R.RouteError("--room takes HOST=SNAPSHOT.json")
+        out[host] = load(path)
+    return out
+
+
+def git(repo, *args):
+    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return p.returncode, p.stdout.strip()
+
+
+def tree_resolver(repo):
+    """commit -> its git tree in REPO, or None when the commit is not here (never fetched, never guessed)."""
+    def tree(commit):
+        if not isinstance(commit, str) or not R.SHA40.match(commit):
+            return None
+        rc, out = git(repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}")
+        return out if rc == 0 and out else None
+    return tree
+
+
+def accept(a):
+    """Run the role's consumer check on the current clean tree; one receipt line on stdout."""
+    route = R.load_route(load(a.route))
+    role = R.role_name(a.role)
+    recs = [r for r in route["roles"] if r["role"] == role and (a.who is None or r["who"] == a.who)]
+    if len(recs) != 1:
+        raise R.RouteError(f"{len(recs)} route records for role {role}" + ("" if a.who else "; pass --who"))
+    cons = recs[0].get("consumer") or {}
+    check = cons.get("check") if isinstance(cons, dict) else None
+    if not (isinstance(check, str) and check.strip() and len(check) <= R.MAX_TEXT):
+        raise R.RouteError(f"{recs[0]['who']} has no consumer.check to accept against (NO_CONSUMER)")
+    rc, top = git(a.repo, "rev-parse", "--show-toplevel")
+    if rc:
+        raise R.RouteError(f"{a.repo} is not a git checkout (use --repo)")
+    _, head = git(top, "rev-parse", "HEAD")
+    rc, tree = git(top, "rev-parse", "HEAD^{tree}")
+    if rc:
+        raise R.RouteError("no commit to accept yet")
+    _, status = git(top, "status", "--porcelain", "--untracked-files=normal")
+    dirty = bool(status)
+    if dirty:
+        line = R.receipt_line(tree, True, check, "skipped", 0.0, head)
+        n = len(status.splitlines())
+        print(f"dirty tree ({n} path(s)): commit or remove them, then run accept again", file=sys.stderr)
+        code = 1
+    else:
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        cmd = [sys.executable, os.path.join(BIN, "quiet-pass"), "--label", "accept", "--tail", "8", "--max", "12",
+               "--", "sh", "-c", check]
+        t0 = time.monotonic()
+        p = subprocess.run(cmd, cwd=top, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        secs, code = time.monotonic() - t0, p.returncode
+        if code:
+            sys.stderr.write(p.stdout)
+        line = R.receipt_line(tree, False, check, code, secs, head)
+    if a.json:
+        print(json.dumps({"line": line, **R.parse_receipt(line), "role": role, "who": recs[0]["who"]},
+                         sort_keys=True))
+    else:
+        print(line)
+    return code
+
+
+def route_return(a):
+    doc, ret, snapshots = load(a.route), load(a.ret), rooms(a.room)
+    trees = tree_resolver(a.repo)
+    writing = a.record or a.claim or a.confirm is not None or a.release is not None
+    if not a.seen:
+        if writing:
+            raise R.RouteError("a claim or receipt needs --seen LEDGER")
+        return R.check_return(doc, ret, (), snapshots, trees)
+    if not isinstance(ret, dict) or not isinstance(ret.get("work_id"), str) or not ret["work_id"].strip():
+        raise R.RouteError("ledger use requires an explicit work_id")
+    if type(ret.get("attempt")) is not int or ret["attempt"] < 1:
+        raise R.RouteError("ledger use requires a positive integer attempt")
+    if not writing and not os.path.exists(a.seen):
+        return R.check_return(doc, ret, (), snapshots, trees)
+    # A durable pending claim is evidence to reconcile, never authority to replay on timeout.
+    with open(a.seen, "a+" if writing else "r", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX if writing else fcntl.LOCK_SH)
+        f.seek(0)
+        seen, pending = set(), {}
+        for line in f:
+            parts = line.split()
+            if not line.endswith("\n"):
+                raise R.RouteError("incomplete ledger entry")
+            if len(parts) == 1 and len(parts[0]) == 64:
+                seen.add(parts[0])
+            elif len(parts) == 3 and parts[0] == "claim":
+                pending[parts[2]] = parts[1]
+            elif len(parts) == 3 and parts[0] in ("confirm", "release") and pending.get(parts[2]) == parts[1]:
+                del pending[parts[2]]
+                if parts[0] == "confirm":
+                    seen.add(parts[2])
+            else:
+                raise R.RouteError("invalid ledger entry")
+        res = R.check_return(doc, ret, seen, snapshots, trees)
+        code = res["status_hash"]
+        claim = pending.get(code)
+        entry = None
+        if a.confirm is not None or a.release is not None:
+            op, token = ("confirm", a.confirm) if a.confirm is not None else ("release", a.release)
+            if not claim or token != claim:
+                raise R.RouteError("no matching pending claim for this decision")
+            entry = f"{op} {token} {code}"
+            res.update(forward=False, next_action="receipt updated", codes=[op.upper()], violation=False)
+        elif claim:
+            res.update(forward=False, codes=["PENDING_DELIVERY"], claim_id=claim, violation=True,
+                       next_action="inspect the destination and current owner before confirming or releasing")
+        elif a.claim and (res["forward"] or "LOCAL_REPAIR" in res["codes"]):
+            res["claim_id"] = uuid.uuid4().hex
+            entry = f"claim {res['claim_id']} {code}"
+        elif a.record and code not in seen:
+            entry = code
+        if entry:
+            f.write(entry + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return res
+
+
+def verdict_rc(codes):
+    """1 for any violation; 3 when all that is wrong is an unknown model or plan (its own verdict)."""
+    return 3 if codes and set(codes) <= {"MODEL_UNKNOWN", "PLAN_UNKNOWN"} else 1
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    ap = argparse.ArgumentParser(prog="siso-route", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    from control_plane import launch_preflight, work
+    work.arguments(sub)
+    launch_preflight.route_arguments(sub)
+    if find_spec("control_plane.coverage") is not None:
+        from control_plane import coverage
+        coverage.arguments(sub)
+    elif argv[:1] == ["gaps"]:
+        print("siso-route gaps: coverage is not installed", file=sys.stderr)
+        return 2
+    p = sub.add_parser("pulse")
+    p.add_argument("--house", choices=("siso", *load_overlay_json("factory/overlay/bin-siso-route.json", {}).get("houses", ())), default="siso")
+    mode = p.add_mutually_exclusive_group()
+    for opt in ("--summary", "--record", "--keys", "--recover"):
+        mode.add_argument(opt, action="store_true")
+    mode.add_argument("--locate", metavar="KEY")
+    p.add_argument("--ledger", metavar="PATH")
+    p.add_argument("--owner", metavar="NAME")
+    p.add_argument("--database", metavar="PATH")
+    pack = p.add_mutually_exclusive_group()
+    pack.add_argument("--claim", action="store_true")
+    pack.add_argument("--confirm", metavar="ID")
+    pack.add_argument("--release", metavar="ID")
+    c = sub.add_parser("check")
+    c.add_argument("route")
+    c.add_argument("--room", action="append")
+    c.add_argument("--leases", metavar="LEASES.json", help="siso-lease-plane --json list output")
+    c.add_argument("--threads", metavar="THREADS.json", help="a saved T3 thread list (t3_thread_list output)")
+    c.add_argument("--json", action="store_true")
+    acc = sub.add_parser("accept")
+    acc.add_argument("route")
+    acc.add_argument("--role", required=True)
+    acc.add_argument("--who")
+    acc.add_argument("--repo", default=".")
+    acc.add_argument("--json", action="store_true")
+    r = sub.add_parser("return")
+    r.add_argument("route")
+    r.add_argument("ret", metavar="RETURN")
+    r.add_argument("--repo", default=".")
+    r.add_argument("--seen")
+    delivery = r.add_mutually_exclusive_group()
+    delivery.add_argument("--record", action="store_true", help="import a receipt for a known completed effect")
+    delivery.add_argument("--claim", action="store_true")
+    delivery.add_argument("--confirm", metavar="ID")
+    delivery.add_argument("--release", metavar="ID")
+    r.add_argument("--room", action="append")
+    s = sub.add_parser("simulate")
+    s.add_argument("scenario")
+    s.add_argument("--json", action="store_true")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    try:
+        if a.cmd == "work":
+            print(json.dumps(work.run(a), sort_keys=True))
+            return 0
+        if a.cmd == "gaps":
+            return coverage.run(a)
+        if a.cmd == "pulse":
+            from control_plane.delivery import pulse
+            return pulse(a)
+        if a.cmd == "check":
+            active = R.load_active(load(a.leases) if a.leases else None, load(a.threads) if a.threads else None)
+            res = R.check_route(load(a.route), rooms(a.room), active=active)
+            if a.json:
+                print(json.dumps(res, sort_keys=True))
+            else:
+                print("OK route" if res["ok"] else "UNKNOWN model identity (verify before dispatch)"
+                      if verdict_rc(res["codes"]) == 3 else f"VIOLATION {' '.join(res['codes'])}")
+                for f in res["findings"]:
+                    print(f"  {f['code']} {f['role']} {f['who']}: {f['msg']}")
+            return 0 if res["ok"] else verdict_rc(res["codes"])
+        if a.cmd == "accept":
+            return accept(a)
+        if a.cmd == "preflight":
+            return launch_preflight.route_main(a)
+        if a.cmd == "return":
+            res = route_return(a)
+            print(json.dumps(res, sort_keys=True))
+            return verdict_rc(res["codes"]) if res["violation"] else 0
+        scn = load(a.scenario)
+        before, after = R.simulate(scn, False), R.simulate(scn, True)
+        if a.json:
+            print(json.dumps({"before": before, "after": after}, sort_keys=True))
+        elif any("cycle_min_est" in f for f in scn["faults"]):
+            for x in (before, after):
+                lo, hi = x["rework_min_est"]
+                print(f"{x['policy']:8} {x['rework_cycles']} rework cycles · est {lo}-{hi} min (estimate) · "
+                      f"{x['caught_at_worker']} of {len(scn['faults'])} caught at the worker before return · "
+                      f"{x['violations_reaching_acceptance']} reached acceptance")
+        else:
+            for x in (before, after):
+                print(f"{x['policy']:8} accepted at {x['accepted_at_min']} min · {x['messages_routed']} messages routed"
+                      f" ({x['messages_to_lead']} to lead) · {x['violations_reaching_acceptance']} violations reached"
+                      " acceptance")
+        return 0
+    except (R.RouteError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as e:
+        print(json.dumps({"error": str(e) or type(e).__name__}), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

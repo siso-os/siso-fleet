@@ -1,0 +1,5 @@
+/// `keys` works out the cache keys and may touch nothing. `cli` is the program around it: stdin in, stdout out.
+Workspace {
+    members: ["keys", "cli"]
+    toolchain: "0.0.23"
+}

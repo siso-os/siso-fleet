@@ -1,0 +1,36 @@
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use List, [], ℕ, Bool, true, false, cond, eqb, ◌≡◌, ◌⊎◌, ◌∷◌, ◌++◌
+
+-- The text s fits the pattern: 42 is `*`, any text; 63 is `?`, any one character.
+abbrev pub fits : List ℕ → List ℕ → Bool
+fits [] [] = true
+fits [] (x ∷ s) = false
+fits (c ∷ p) [] = cond (eqb c 42) (fits p []) false
+fits (c ∷ p) (x ∷ s) = cond (eqb c 42) (cond (fits p (x ∷ s)) true (fits (c ∷ p) s)) (cond (cond (eqb c 63) true (eqb c x)) (fits p s) false)
+
+-- What the program works out, a place at a time.
+abbrev pub cell : ℕ → ℕ → Bool → Bool → Bool → Bool
+cell c d down right across = cond (cond (eqb c 42) true (eqb d 42)) (cond down true right)
+  (cond (cond (eqb c 63) true (cond (eqb d 63) true (eqb c d))) across false)
+
+abbrev pub edge : ℕ → Bool → Bool
+edge c rest = cond (eqb c 42) rest false
+
+abbrev pub meets : List ℕ → List ℕ → Bool
+meets [] [] = true
+meets [] (d ∷ q) = edge d (meets [] q)
+meets (c ∷ p) [] = edge c (meets p [])
+meets (c ∷ p) (d ∷ q) = cell c d (meets p (d ∷ q)) (meets (c ∷ p) q) (meets p q)
+
+abbrev pub below : List ℕ → List ℕ
+below p = p ++ (47 ∷ 42 ∷ [])
+
+-- A claim covers what fits it and everything under that.
+abbrev pub covers : List ℕ → List ℕ → Type 0
+covers claim path = (fits claim path ≡ true) ⊎ (fits (below claim) path ≡ true)
+
+abbrev pub apart : List ℕ → List ℕ → Type 0
+apart a b = (path : List ℕ) → covers a path → covers b path → true ≡ false
+
+abbrev pub may_share : List ℕ → List ℕ → Type 0
+may_share a b = (meets a b ≡ true) ⊎ (meets (below a) b ≡ true) ⊎ (meets a (below b) ≡ true) ⊎ (meets (below a) (below b) ≡ true)

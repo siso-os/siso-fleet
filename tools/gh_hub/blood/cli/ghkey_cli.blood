@@ -1,0 +1,14 @@
+/// The whole program: cache entries as JSON lines on stdin, their keys on stdout, and nothing on a broken line.
+namespace ghkey_cli
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let text = std.sys.Stdio.read_all_bytes(1 << 30)?.to_str()?
+        std.sys.Stdio.write_out(ghkey.index_lines(text)?)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.Malformed { .. } => 2,
+        std.json.Bad { .. } => 2,
+    }
+}

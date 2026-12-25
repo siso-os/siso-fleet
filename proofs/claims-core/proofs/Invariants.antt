@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.claims.crate.given use meet-given, under-given, main-given
+from Rattle.claims.specs use meets
+from native.List use get_or, drop
+from RattleGenerated.Prelude use length, [], ℕ, false, ◌≤◌, ◌-◌, ◌+◌, ◌≡◌, ◌++◌
+
+abbrev pub meet {𝓁} : meet-given {𝓁, _}
+meet = record {
+  loop-k = λ now. (now.k ≤ length now.q.now) × (length now.row ≡ length now.q.now + 1)
+    × ((n : ℕ) → now.k ≤ n → n ≤ length now.q.now → get_or now.row n false ≡ meets [] (drop n now.q.now));
+  loop-k-measure = λ now. now.k;
+  loop-i = λ now. (now.i ≤ length now.p.now) × (length now.row ≡ length now.q.now + 1)
+    × ((n : ℕ) → n ≤ length now.q.now → get_or now.row n false ≡ meets (drop now.i now.p.now) (drop n now.q.now));
+  loop-i-measure = λ now. now.i;
+  loop-j = λ now. (now.j ≤ length now.q.now) × (length now.next ≡ length now.q.now + 1)
+    × ((n : ℕ) → now.j ≤ n → n ≤ length now.q.now → get_or now.next n false ≡ meets (drop now.i now.p.now) (drop n now.q.now));
+  loop-j-measure = λ now. now.j;
+}
+
+-- What is copied, and then what is left, is the claim.
+abbrev pub under {𝓁} : under-given {𝓁, _}
+under = record {
+  loop-i = λ now. (now.i ≤ length now.p.now) × (now.out ++ drop now.i now.p.now ≡ now.p.now);
+  loop-i-measure = λ now. length now.p - now.i;
+}
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record {
+  loop-at = λ now. now.at ≤ length now.bytes;
+}

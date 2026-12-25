@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Find the slowest CI and local steps across our repos, and check which repos really use Bedrock."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools"))
+from control_plane.bets_cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

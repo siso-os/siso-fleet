@@ -1,0 +1,243 @@
+#!/usr/bin/env node
+// siso-poteto-audit: the 5-gate Poteto Kitchen Audit. Deterministic, zero deps, <5s.
+//   siso-poteto-audit <repo-path> [--json] [--fail-below T0|T1|T2|T3]
+//                     [--baseline file.json] [--write-baseline file.json] [--max-fixes N]
+// Exit: 0 ok, 1 tier below --fail-below (or ratchet regression), 2 usage error.
+// Doctrine: factory/poteto-doctrine.md. Gate patterns are built from pieces so this file
+// does not trip its own audit.
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const TIERS = ['T0', 'T1', 'T2', 'T3'];
+const CODE_EXT = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.rb', '.java', '.kt', '.swift', '.sh']);
+const HASH_COMMENT_EXT = new Set(['.py', '.rb', '.sh']);
+const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', '.next', 'vendor', 'coverage', '__pycache__', '.git', '.venv', 'target']);
+const ASSET_DIRS = new Set(['assets', 'public', 'static', 'fixtures', '__fixtures__', '__snapshots__', 'images', 'img', 'media', 'icons', 'docs', 'screenshots']);
+const SOURCE_DIRS = new Set(['src', 'modules', 'apps']);
+const BINARY_EXT = new Set(['.png', '.jpg', '.jpeg', '.mp4', '.log', '.dump']);
+const GOD_NAMES = new Set(['app', 'index', 'main', 'server']);
+const GOD_EXT = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py']);
+const MAX_BYTES = 2 * 1024 * 1024;
+
+const rx = (...parts) => new RegExp(parts.join(''), 'i');
+const RATIONALIZATION = rx('\\b(temp', 'orary|work', 'around|fallback for ', 'safety)\\b');
+const SUPPRESSIONS = [
+  rx('@ts-', 'ignore'), rx('@ts-', 'expect-error'), rx('eslint-', 'disable'),
+  rx('#\\s*no', 'qa\\b'), rx('#\\s*type:\\s*ig', 'nore'),
+];
+const SKIP_RX = rx('\\.sk', 'ip\\b|\\bsk', 'ip\\(');
+const RETRY_RXS = [rx('\\bre', 'try\\s*:'), rx('\\bre', 'tries\\s*:'), rx('test\\.re', 'try\\b'), rx('vitest\\.re', 'try\\b'), rx('jest\\.re', 'tryTimes\\b')];
+const TIMEOUT_RX = /setTimeout\(.*,\s*([\d_]+)\s*\)/;
+const IMPORT_RX = /^\s*(import[\s{*'"]|from\s+\S+\s+import\s)|\brequire\(|^\s*export\s.*\sfrom\s/;
+
+function die(msg) { process.stderr.write(`siso-poteto-audit: ${msg}\n`); process.exit(2); }
+
+function parseArgs(argv) {
+  const o = { json: false, failBelow: null, baseline: null, writeBaseline: null, maxFixes: 15, repo: null };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const val = () => { if (i + 1 >= argv.length) die(`${a} needs a value`); return argv[++i]; };
+    if (a === '--json') o.json = true;
+    else if (a === '--fail-below') o.failBelow = val();
+    else if (a === '--baseline') o.baseline = val();
+    else if (a === '--write-baseline') o.writeBaseline = val();
+    else if (a === '--max-fixes') o.maxFixes = parseInt(val(), 10);
+    else if (a === '-h' || a === '--help') {
+      process.stdout.write('usage: siso-poteto-audit <repo-path> [--json] [--fail-below T0|T1|T2|T3] [--baseline f.json] [--write-baseline f.json] [--max-fixes N]\n');
+      process.exit(0);
+    } else if (a.startsWith('--')) die(`unknown flag ${a}`);
+    else if (!o.repo) o.repo = a;
+    else die(`unexpected argument ${a}`);
+  }
+  if (!o.repo) die('repo path required');
+  if (o.failBelow && !TIERS.includes(o.failBelow)) die(`--fail-below must be one of ${TIERS.join(', ')}`);
+  return o;
+}
+
+function listFiles(root) {
+  try {
+    const out = execFileSync('git', ['-C', root, 'ls-files', '-co', '--exclude-standard', '-z'], { maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+    return out.toString('utf8').split('\0').filter(Boolean);
+  } catch {
+    const files = [];
+    const walk = (dir, rel) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) walk(path.join(dir, e.name), rel ? `${rel}/${e.name}` : e.name); }
+        else if (e.isFile()) files.push(rel ? `${rel}/${e.name}` : e.name);
+      }
+    };
+    walk(root, '');
+    return files;
+  }
+}
+
+const segs = (rel) => rel.split('/');
+const skipped = (rel) => segs(rel).slice(0, -1).some((s) => SKIP_DIRS.has(s));
+const isGenerated = (rel) => /\.min\.|\.d\.ts$|\.generated\.|-lock\.|\.lock$/.test(rel);
+function isTestFile(rel) {
+  const base = path.basename(rel);
+  return /\.(test|spec)\.[a-z]+$/.test(base) || /(^test_.*\.py$)|(_test\.(py|go)$)/.test(base) ||
+    segs(rel).slice(0, -1).some((s) => s === '__tests__' || s === 'tests' || s === 'test');
+}
+
+// comment text of a line, or '' when the line holds no comment for that language
+function commentOf(line, ext) {
+  const slash = line.indexOf('//');
+  const block = line.search(/\/\*|^\s*\*(\s|$)/);
+  if (HASH_COMMENT_EXT.has(ext)) { const h = line.indexOf('#'); return h >= 0 ? line.slice(h) : ''; }
+  const idx = [slash, block].filter((n) => n >= 0);
+  return idx.length ? line.slice(Math.min(...idx)) : '';
+}
+
+function audit(root) {
+  const t0 = Date.now();
+  const findings = [];
+  const add = (gate, kind, file, line, message, fix) => findings.push({ gate, kind, file, line, message, fix });
+  const metrics = { codeFiles: 0, loc: 0, over300: 0, over1000: 0, godMounts: 0, rationalization: 0, suppressions: 0, skips: 0, flaky: 0, impure: 0 };
+
+  for (const rel of listFiles(root)) {
+    if (skipped(rel)) continue;
+    const ext = path.extname(rel).toLowerCase();
+    const parts = segs(rel);
+    const dirs = parts.slice(0, -1);
+
+    // Gate 4: source-tree purity (no need to read the file)
+    if (BINARY_EXT.has(ext) && dirs.some((d) => SOURCE_DIRS.has(d)) && !dirs.some((d) => ASSET_DIRS.has(d))) {
+      metrics.impure++;
+      add(4, 'binary-in-source', rel, 1, `${ext} artifact committed inside source tree`,
+        'Delete it, or move it to an assets/ or fixtures/ folder; keep proof artifacts out of git (upload them, link them).');
+    }
+
+    if (!CODE_EXT.has(ext) || isGenerated(rel)) continue;
+    let text;
+    try {
+      if (fs.statSync(path.join(root, rel)).size > MAX_BYTES) continue;
+      text = fs.readFileSync(path.join(root, rel), 'utf8');
+    } catch { continue; }
+    const lines = text.split('\n');
+    const loc = lines.filter((l) => l.trim() !== '').length;
+    metrics.codeFiles++;
+    metrics.loc += loc;
+    const testFile = isTestFile(rel);
+
+    // Gate 1: oversized files and god-mounts
+    if (loc > 1000) {
+      metrics.over1000++; metrics.over300++;
+      add(1, 'over-1000', rel, 1, `${loc} LOC (>1000)`, 'Split by responsibility into modules under 300 LOC; move one concern per file.');
+    } else if (loc > 300) {
+      metrics.over300++;
+      add(1, 'over-300', rel, 1, `${loc} LOC (>300)`, 'Extract cohesive pieces until the file is under 300 LOC.');
+    }
+    if (GOD_NAMES.has(path.basename(rel, ext)) && GOD_EXT.has(ext) && loc > 300) {
+      const imports = lines.filter((l) => IMPORT_RX.test(l)).length;
+      if (imports > 20) {
+        metrics.godMounts++;
+        add(1, 'god-mount', rel, 1, `${path.basename(rel)} is ${loc} LOC and imports ${imports} modules`,
+          'Make the entry file a thin mount: register routes/features from per-module index files.');
+      }
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const n = i + 1;
+      // Gate 2: rationalization comments and suppressions
+      const comment = commentOf(line, ext);
+      if (comment) {
+        if (RATIONALIZATION.test(comment)) {
+          metrics.rationalization++;
+          add(2, 'rationalization', rel, n, `escape-hatch comment: ${comment.trim().slice(0, 80)}`,
+            'Fix the cause the comment is excusing, or delete the comment; push the lesson into a lint rule or type.');
+        }
+        if (SUPPRESSIONS.some((r) => r.test(comment))) {
+          metrics.suppressions++;
+          add(2, 'suppression', rel, n, `lint/type suppression: ${comment.trim().slice(0, 80)}`,
+            'Remove the suppression and fix the underlying type or lint error.');
+        }
+      }
+      if (testFile) {
+        if (SKIP_RX.test(line)) {
+          metrics.skips++;
+          add(2, 'skipped-test', rel, n, `skipped test: ${line.trim().slice(0, 80)}`,
+            'Fix or delete the test; if it must be quarantined, record an expiry in quarantine.json (pass-k.mjs enforces it).');
+        }
+        // Gate 3: flaky test masking
+        if (RETRY_RXS.some((r) => r.test(line))) {
+          metrics.flaky++;
+          add(3, 'retry-masking', rel, n, `retry config hides flakes: ${line.trim().slice(0, 80)}`,
+            'Remove retries; find the nondeterminism (time, order, network, shared state) and run pass-k.mjs to prove it stable.');
+        }
+        const m = TIMEOUT_RX.exec(line);
+        if (m && parseInt(m[1].replace(/_/g, ''), 10) > 5000) {
+          metrics.flaky++;
+          add(3, 'long-sleep', rel, n, `hardcoded wait of ${m[1]} ms`,
+            'Replace the fixed sleep with an awaited condition or a fake clock.');
+        }
+      }
+    }
+  }
+  return { metrics, findings, ms: Date.now() - t0 };
+}
+
+function verdict(m) {
+  const hard = m.godMounts + m.over1000 + m.flaky + m.impure;
+  const soft = m.rationalization + m.suppressions + m.skips;
+  const bigRatio = m.codeFiles ? m.over300 / m.codeFiles : 0;
+  let tier; let reason;
+  if (m.codeFiles === 0) { tier = 'T0'; reason = 'no code files found, nothing to trust'; }
+  else if (hard === 0 && soft === 0 && bigRatio <= 0.02) { tier = 'T3'; reason = 'all gates clean'; }
+  else if (hard === 0 && soft <= 5 && bigRatio <= 0.10) { tier = 'T2'; reason = 'no hard violations; few soft ones'; }
+  else if (hard <= 2 && soft <= 25 && bigRatio <= 0.25) { tier = 'T1'; reason = `${hard} hard violation(s), ${soft} soft`; }
+  else { tier = 'T0'; reason = `${hard} hard violation(s), ${soft} soft, ${(bigRatio * 100).toFixed(0)}% of files over 300 LOC`; }
+  return { tier, reason, hard, soft, bigRatio: Number(bigRatio.toFixed(3)) };
+}
+
+const GATE_NAMES = { 1: 'Oversized files & god-mounts', 2: 'Rationalization comments & suppressions', 3: 'Flaky test masking', 4: 'Source tree purity', 5: 'Ratchet & trust tier' };
+const GATE_ORDER = [3, 4, 1, 2]; // hard-fail classes first in the fix list
+
+function main() {
+  const o = parseArgs(process.argv.slice(2));
+  const root = path.resolve(o.repo.replace(/^~(?=$|\/)/, process.env.HOME || '~'));
+  if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) die(`not a directory: ${root}`);
+  const { metrics, findings, ms } = audit(root);
+  const v = verdict(metrics);
+
+  let ratchet = { checked: false, regressions: [] };
+  if (o.baseline) {
+    let base;
+    try { base = JSON.parse(fs.readFileSync(o.baseline, 'utf8')); } catch (e) { die(`cannot read baseline ${o.baseline}: ${e.message}`); }
+    ratchet.checked = true;
+    for (const k of ['over300', 'over1000', 'godMounts', 'rationalization', 'suppressions', 'skips', 'flaky', 'impure']) {
+      if (typeof base[k] === 'number' && metrics[k] > base[k]) ratchet.regressions.push({ metric: k, baseline: base[k], now: metrics[k] });
+    }
+  }
+  if (o.writeBaseline) fs.writeFileSync(o.writeBaseline, JSON.stringify(metrics, null, 2) + '\n');
+
+  const fixList = [];
+  for (const g of GATE_ORDER) for (const f of findings.filter((x) => x.gate === g)) fixList.push(`${f.file}:${f.line} [${f.kind}] ${f.fix}`);
+  const belowGate = o.failBelow ? TIERS.indexOf(v.tier) < TIERS.indexOf(o.failBelow) : false;
+  const failed = belowGate || ratchet.regressions.length > 0;
+
+  const gates = {};
+  for (const g of [1, 2, 3, 4]) gates[g] = { name: GATE_NAMES[g], findings: findings.filter((f) => f.gate === g).length };
+  gates[5] = { name: GATE_NAMES[5], tier: v.tier, reason: v.reason };
+
+  if (o.json) {
+    process.stdout.write(JSON.stringify({ repo: root, tier: v.tier, reason: v.reason, failBelow: o.failBelow, passed: !failed, metrics, gates, ratchet, findings, fixList: fixList.slice(0, o.maxFixes), ms }, null, 2) + '\n');
+  } else {
+    const out = [`siso-poteto-audit ${root}`, `Trust tier: ${v.tier} (${v.reason})  [${ms} ms]`, ''];
+    out.push(`1 ${GATE_NAMES[1]}: ${metrics.over300} files >300 LOC, ${metrics.over1000} >1000, ${metrics.godMounts} god-mounts`);
+    out.push(`2 ${GATE_NAMES[2]}: ${metrics.rationalization} rationalization, ${metrics.suppressions} suppressions, ${metrics.skips} skipped tests`);
+    out.push(`3 ${GATE_NAMES[3]}: ${metrics.flaky} masking patterns`);
+    out.push(`4 ${GATE_NAMES[4]}: ${metrics.impure} committed artifacts in source`);
+    out.push(`5 ${GATE_NAMES[5]}: ${v.tier}${ratchet.checked ? `, ratchet ${ratchet.regressions.length ? 'REGRESSED' : 'held'}` : ''}`);
+    for (const r of ratchet.regressions) out.push(`  ratchet: ${r.metric} ${r.baseline} -> ${r.now}`);
+    if (fixList.length) { out.push('', `Next fixes (${Math.min(fixList.length, o.maxFixes)} of ${fixList.length}):`); fixList.slice(0, o.maxFixes).forEach((f) => out.push(`  ${f}`)); }
+    if (o.failBelow) out.push('', `${failed ? 'FAIL' : 'PASS'}: --fail-below ${o.failBelow}`);
+    process.stdout.write(out.join('\n') + '\n');
+  }
+  process.exit(failed ? 1 : 0);
+}
+
+main();

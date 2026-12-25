@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""siso-backup-verify: the weekly restore drill (reap SM-37). A backup nobody restores is a hope, not a backup.
+
+Runs the read-only `verify` of each backup this laptop owns, into scratch folders, never on a live file:
+  siso-backup   restic -> R2: restores one file byte for byte, then _data/lane-state, and git-bundle-verifies every bundle
+  <client>-backup  a client's own backup: the overlay's `checks`, or any SBV_<CLIENT>_BACKUP setting (their repo, read only)
+  mini-state    the Mini's encrypted state archive (Client Desk, WhatsApp link, Postgres, LaunchAgents): decrypt it with the
+                estate key and open every database (bin/mini-state-backup verify). Skipped, not failed, until the first pull.
+and writes ~/SISO_Workspace/_data/estate/backup-verify.json:  {"ok": bool, "at": ..., "checks": {name: {ok, rc, seconds, tail}}}
+
+Skips cleanly (exit 0, the last real result stays, with the skip noted) when available memory is under SBV_MIN_AVAIL_GIB (2):
+restic restores are the kind of load this laptop cannot take when it is short of memory (SA-11). A skip never turns a good
+record bad; the record is stale only once it is over SBV_MAX_AGE_DAYS (14) old, which `status` reports.
+
+  siso-backup-verify run [--force]   the drill; exit 1 when any check fails
+  siso-backup-verify status          print the record; exit 1 when it is failing or stale
+
+Environment (tests and tuning): SBV_STATUS, SBV_SISO_BACKUP, SBV_<CLIENT>_BACKUP, SBV_MINI_STATE, SBV_MIN_AVAIL_GIB,
+SBV_TIMEOUT_SECS (7200), SBV_MAX_AGE_DAYS (14), SBV_MEMINFO (a /proc/meminfo stand-in).
+"""
+import datetime, fcntl, json, os, re, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import fleet_overlay  # noqa: E402
+
+HOME = os.path.expanduser('~')
+STATUS = os.environ.get('SBV_STATUS') or os.path.join(HOME, 'SISO_Workspace', '_data', 'estate', 'backup-verify.json')
+MEMINFO = os.environ.get('SBV_MEMINFO') or '/proc/meminfo'
+MIN_AVAIL_GIB = float(os.environ.get('SBV_MIN_AVAIL_GIB', '2'))
+TIMEOUT = int(os.environ.get('SBV_TIMEOUT_SECS', '7200'))
+MAX_AGE_DAYS = float(os.environ.get('SBV_MAX_AGE_DAYS', '14'))
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def private():
+    """The clients' own backups to check, and what is left out on purpose. A private checkout without them stops here: a check
+    that is quietly missing looks like a pass."""
+    if fleet_overlay.path_of('siso-backup-verify') is None:   # switched off, or a public copy, which has no factory/
+        if os.environ.get('SISO_OVERLAY', 'on').strip().lower() not in fleet_overlay.OFF and os.path.isdir(os.path.join(fleet_overlay.ROOT, 'factory')):
+            sys.exit('siso-backup-verify: factory/overlay/bin-siso-backup-verify.json is missing, so a client backup would go unchecked')
+        return {}
+    config = fleet_overlay.load('siso-backup-verify')
+    return {'checks': config['checks'], 'left_out': config['left_out']}
+
+
+def client_checks():
+    named = {f"{m[1].lower().replace('_', '-')}-backup": None for m in map(re.compile(r'SBV_(\w+)_BACKUP').fullmatch, sorted(os.environ))
+             if m and m[1] != 'SISO' and os.environ[m[0]]}
+    return {name: ([os.environ.get(f"SBV_{name.upper().replace('-', '_')}") or os.path.expanduser(command), 'verify'], False)
+            for name, command in {**named, **PRIVATE.get('checks', {})}.items()}
+
+
+PRIVATE = private()
+CHECKS = {   # name -> (command, skip_when_absent)
+    'siso-backup': ([os.environ.get('SBV_SISO_BACKUP') or os.path.join(HOME, '.local/bin/siso-backup'), 'verify'], False),
+    **client_checks(),
+    'mini-state': ([os.environ.get('SBV_MINI_STATE') or os.path.join(HERE, 'mini-state-backup'), 'verify'], True),
+}
+GIB = 1024 ** 3
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(t):
+    return t.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def mem_available_gib():
+    try:
+        with open(MEMINFO) as f:
+            for line in f:
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1]) * 1024 / GIB
+    except OSError:
+        pass
+    return None   # no reading, no skip
+
+
+def read_status():
+    try:
+        with open(STATUS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_status(record):
+    os.makedirs(os.path.dirname(STATUS), exist_ok=True)
+    tmp = STATUS + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(record, f, indent=1)
+        f.write('\n')
+    os.replace(tmp, STATUS)
+
+
+def tail(text, lines=8, width=300):
+    return [l[:width] for l in text.strip().splitlines()[-lines:]]
+
+
+def run_check(cmd, skip_when_absent):
+    if not os.path.exists(cmd[0]):
+        if skip_when_absent:
+            return {'ok': True, 'skipped': 'not installed here', 'tail': []}
+        return {'ok': False, 'rc': None, 'error': f'{cmd[0]} is missing', 'tail': []}
+    started = time.time()
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+        out = {'ok': r.returncode == 0, 'rc': r.returncode, 'tail': tail(r.stdout + '\n' + r.stderr)}
+    except subprocess.TimeoutExpired:
+        out = {'ok': False, 'rc': None, 'error': f'timed out after {TIMEOUT} s', 'tail': []}
+    out['seconds'] = round(time.time() - started, 1)
+    if skip_when_absent and not out['ok'] and any('no local archive' in l for l in out['tail']):
+        out.update(ok=True, skipped='no Mini archive pulled yet')
+    return out
+
+
+def run(force=False):
+    os.makedirs(os.path.dirname(STATUS), exist_ok=True)
+    lock = open(STATUS + '.lock', 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print('siso-backup-verify: another drill is running; nothing done')
+        return 0
+    avail = mem_available_gib()
+    if not force and avail is not None and avail < MIN_AVAIL_GIB:
+        prev = read_status() or {'ok': False, 'at': None, 'checks': {}}
+        prev.update(skipped_at=iso(now()), skip_reason=f'{avail:.1f} GiB of memory available, under the {MIN_AVAIL_GIB:g} GiB floor')
+        write_status(prev)
+        print(f"siso-backup-verify: skipped, {prev['skip_reason']}")
+        return 0
+    started = now()
+    checks = {name: run_check(cmd, absent_ok) for name, (cmd, absent_ok) in CHECKS.items()}
+    record = {'ok': all(c['ok'] for c in checks.values()), 'at': iso(started), 'finished': iso(now()), 'checks': checks}
+    write_status(record)
+    for name, c in checks.items():
+        print(f"siso-backup-verify: {name}: {'ok' if c['ok'] else 'FAIL'}" + (f" ({c['skipped']})" if c.get('skipped') else ''))
+    print(f"siso-backup-verify: {'OK' if record['ok'] else 'FAIL'} -> {STATUS}")
+    return 0 if record['ok'] else 1
+
+
+def status():
+    rec = read_status()
+    if rec is None:
+        print('siso-backup-verify: never ran')
+        return 1
+    print(json.dumps(rec, indent=1))
+    try:
+        age = (now() - datetime.datetime.strptime(rec['at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)).days
+    except (TypeError, KeyError, ValueError):
+        age = None
+    stale = age is None or age > MAX_AGE_DAYS
+    if stale:
+        print(f'siso-backup-verify: FAIL, last real drill is {"unknown" if age is None else str(age) + " days"} old (limit {MAX_AGE_DAYS:g})')
+    return 0 if rec.get('ok') and not stale else 1
+
+
+def main(argv):
+    if argv[1:2] == ['run']:
+        return run(force='--force' in argv[2:])
+    if argv[1:] == ['status']:
+        return status()
+    print('\n\n'.join(filter(None, (__doc__.strip(), PRIVATE.get('left_out')))))
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

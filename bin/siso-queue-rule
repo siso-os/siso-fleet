@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""siso-queue-rule show|headgreen|allgreen [--branch NAME]: how Bedrock's merge queue judges a group of changes, and the one way to change it.
+
+ALLGREEN: a change lands when its own run and each one before it is green. HEADGREEN: one green run lands everything before it.
+`headgreen` refuses, and changes nothing, unless the queue is empty: a run planned under ALLGREEN measured its own lines only, and once it is green
+and waiting there, no step inside it can stop it from landing its neighbours. It also ties the required checks to GitHub Actions, so that no other
+app can answer for them, and keeps the 60 minutes a run has before GitHub throws its change out: a change behind a release waits for that
+release's answer, and a slow evening is not its fault. It touches nothing else in the ruleset. `allgreen` does the same and is safe at any time.
+Both read the rule back. Exit 0: the queue has the rule you asked for. 1: refused, or GitHub does not say that it has.
+--branch is for a trial queue on a branch of its own; without it, main."""
+import json, os, re, subprocess, sys
+
+REPO, ACTIONS = 'siso-os/siso-ecosystem', 15368
+MINUTES = 60
+GH = os.environ.get('SISO_QUEUE_RULE_GH') or 'gh'
+KEEP = ('name', 'target', 'enforcement', 'conditions', 'rules', 'bypass_actors')  # what GitHub takes back of a ruleset
+
+
+class Refused(Exception):
+    pass
+
+
+def ask(*args, body=None):
+    try:
+        p = subprocess.run([GH, 'api', *args], capture_output=True, text=True, timeout=30, input=body)
+        if p.returncode:
+            raise ValueError((p.stderr.strip().splitlines() or ['no reason given'])[0][:160])
+        return json.loads(p.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise Refused(f'GitHub did not answer ({e})')
+
+
+def waiting(branch):
+    """The pull requests in the branch's queue."""
+    got = ask('graphql', '-f', 'query={repository(owner:"%s",name:"%s"){mergeQueue(branch:"%s"){entries(first:100){nodes{pullRequest{number}}}}}}' % (*REPO.split('/'), branch))
+    try:
+        return [e['pullRequest']['number'] for e in got['data']['repository']['mergeQueue']['entries']['nodes']]
+    except (KeyError, TypeError):
+        raise Refused(f'GitHub did not say what is in the queue of {branch}')
+
+
+def rule(branch):
+    """(the id of the ruleset that holds the queue, how it judges a group and how many minutes it waits, the app each required check has to come from)."""
+    rules = ask(f"repos/{REPO}/rules/branches/{branch.replace('/', '%2F')}")
+    queues = [r for r in rules if r['type'] == 'merge_queue']
+    if len(queues) != 1:
+        raise Refused(f'{branch} has {len(queues)} rules for a merge queue, not one')
+    checks = {c['context']: c.get('integration_id') for r in rules if r['type'] == 'required_status_checks' for c in r['parameters']['required_status_checks']}
+    if not checks:
+        raise Refused(f'{branch} asks for no check')
+    how = queues[0]['parameters']
+    return queues[0]['ruleset_id'], (how['grouping_strategy'], how['check_response_timeout_minutes']), checks
+
+
+def change(branch, want):
+    number, now, checks = rule(branch)
+    asked = (want, MINUTES)
+    if now == asked and all(app == ACTIONS for app in checks.values()):
+        return f'{branch} had it already: {want}'
+    whole = {k: v for k, v in ask(f'repos/{REPO}/rulesets/{number}').items() if k in KEEP}
+    if missing := set(KEEP) - set(whole):
+        raise Refused(f"GitHub does not show all of the ruleset ({', '.join(sorted(missing))}), so it cannot be put back whole")
+    for r in whole['rules']:
+        if r['type'] == 'merge_queue':
+            r['parameters']['grouping_strategy'], r['parameters']['check_response_timeout_minutes'] = asked
+        for c in r['parameters']['required_status_checks'] if r['type'] == 'required_status_checks' else []:
+            c['integration_id'] = ACTIONS
+    if want == 'HEADGREEN' and (line := waiting(branch)):  # the last question before the change
+        raise Refused(f"the queue of {branch} is not empty: {', '.join(f'#{n}' for n in line)}")
+    trouble = ''
+    try:
+        ask('-X', 'PUT', f'repos/{REPO}/rulesets/{number}', '--input', '-', body=json.dumps(whole))
+    except Refused as e:
+        trouble = f' ({e})'  # an answer that did not come says nothing: the rule itself is asked
+    _, now, checks = rule(branch)
+    if now != asked or any(app != ACTIONS for app in checks.values()):
+        raise Refused(f'{branch} still says {now[0]}, {now[1]} minutes, checks {checks}{trouble}')
+    return f'{branch} was changed and says {want}, {MINUTES} minutes now'
+
+
+def main(args):
+    branch = 'main'
+    if '--branch' in args[1:]:
+        at = args.index('--branch')
+        branch = (args[at + 1:at + 2] or [''])[0]
+        args = args[:at] + args[at + 2:]
+    if len(args) != 1 or args[0] not in ('show', 'headgreen', 'allgreen') or not re.fullmatch(r'[\w./-]+', branch):
+        print(__doc__)
+        return 1
+    try:
+        if args[0] == 'show':
+            _, now, checks = rule(branch)
+            print(f"{branch}: {now[0]}, {now[1]} minutes; checks {', '.join(f'{c} from app {a}' if a else f'{c} from any app' for c, a in checks.items())}; in the queue: {waiting(branch) or 'nothing'}")
+        else:
+            print(change(branch, args[0].upper()))
+    except Refused as e:
+        print(f'refused: {e}')
+        return 1
+    except Exception as e:  # an answer of another shape than the one we know
+        print(f'refused: GitHub answered something unknown ({type(e).__name__}: {e}). Look again with `siso-queue-rule show`')
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

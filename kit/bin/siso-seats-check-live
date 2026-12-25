@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Manual live-harness check for siso-seats (never called by install/update/timer)."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+
+def text_heading() -> str:
+    """What the seats' own text starts with, by the private overlay (`text_heading` in kit-seats.json, as siso-seats finds it)."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("siso_seats", str(Path(__file__).resolve().with_name("siso-seats")))
+    seats = importlib.util.module_from_spec(importlib.util.spec_from_loader("siso_seats", loader))
+    sys.modules["siso_seats"] = seats
+    loader.exec_module(seats)
+    return seats.seat_rules().get("text_heading") or "Working with"
+
+
+def codex_hooks(codex: str, env: dict[str, str], home: Path, timeout: float) -> list[dict] | None:
+    """The hooks Codex itself lists, or None. Its input stays open until it answers: closed at once, it stopped before the
+    list and the check said "ok (0 hooks)" while it skipped five of ten (22 Dec 2026)."""
+    p = subprocess.Popen([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True, env=env)
+    stop = threading.Timer(timeout, p.kill)  # ends the read below too
+    stop.start()
+    try:
+        for number, method, params in ((1, "initialize", {"clientInfo": {"name": "siso-seats-check-live", "version": "1"}}),
+                                       (2, "hooks/list", {"cwds": [str(home)]})):
+            if number == 2:
+                p.stdin.write('{"jsonrpc": "2.0", "method": "initialized"}\n')
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}) + "\n")
+            p.stdin.flush()
+            answer = next((m for m in (json.loads(ln) for ln in p.stdout if ln.startswith("{")) if m.get("id") == number), {})
+            if "result" not in answer:
+                return None
+        return [h for entry in answer["result"].get("data", []) for h in entry.get("hooks", [])]
+    except (OSError, ValueError):
+        return None
+    finally:
+        stop.cancel()
+        p.kill()
+        p.communicate()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--home", default=None)
+    ap.add_argument("--timeout", type=float, default=15.0)
+    args = ap.parse_args()
+    home = (
+        Path(args.home).resolve() if args.home else Path(os.environ.get("HOME", str(Path.home()))).resolve()
+    )
+    env = {**os.environ, "HOME": str(home), "CODEX_HOME": str(home / ".codex")}
+    codex = shutil.which("codex")
+    if not codex:
+        print("could-not-tell: codex not found on PATH")
+        return 0
+    heading = text_heading()
+    bad = 0
+    try:
+        r = subprocess.run(
+            [codex, "debug", "prompt-input", "hi"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=args.timeout,
+        )
+        ok = r.returncode == 0 and heading in r.stdout
+        print("codex prompt-input:", "ok" if ok else f"broken (exit {r.returncode})")
+        if not ok:
+            bad += 1
+    except subprocess.TimeoutExpired:
+        print("codex prompt-input: could-not-tell (timed out)")
+    hooks = codex_hooks(codex, env, home, args.timeout)
+    installed = (home / ".codex/hooks.json").is_file()
+    skipped = [f"{h.get('key', '?').rsplit('/', 1)[-1]} {h.get('trustStatus')}" for h in hooks or []
+               if h.get("trustStatus") not in ("trusted", "managed")]
+    if hooks is None:
+        verdict = "broken (no answer)"
+    elif skipped:
+        verdict = f"broken ({len(skipped)} of {len(hooks)} never run: {', '.join(skipped)})"
+    elif installed and not hooks:
+        verdict = "broken (hooks.json is there, Codex runs none of it)"
+    else:
+        verdict = f"ok ({len(hooks)} hooks)"
+    print("codex app-server hooks:", verdict)
+    bad += verdict.startswith("broken")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

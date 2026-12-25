@@ -1,0 +1,125 @@
+#![targets("x86_64-linux")]
+
+use std::io::Read;
+
+/// One place of the table: `down` leaves out a character of p, `right` one of q, `across` one of both.
+#[total]
+pub fn cell(c: u8, d: u8, down: bool, right: bool, across: bool) -> bool
+    ensures exact { result ≡ specs.cell c d down right across }
+{
+    if c == 42 || d == 42 { down || right } else { (c == 63 || d == 63 || c == d) && across }
+}
+
+/// The same where one of the two is used up.
+#[total]
+pub fn edge(c: u8, rest: bool) -> bool
+    ensures exact { result ≡ specs.edge c rest }
+{
+    c == 42 && rest
+}
+
+/// Is there a text that both patterns fit? `*` fits any text, `?` any one character, everything else itself.
+/// `row[j]` is the answer for what is left of p after i characters and of q after j.
+#[total]
+pub fn meet(p: &[u8], q: &[u8]) -> bool
+    ensures exact { result ≡ specs.meets p.now q.now }
+{
+    let mut row: Vec<bool> = vec![false; q.len() + 1];
+    let mut k: usize = q.len();
+    row[k] = true;
+    while k > 0 {
+        k -= 1;
+        let rest = row[k + 1];
+        let now = edge(q[k], rest);
+        row[k] = now;
+    }
+    let mut i: usize = p.len();
+    while i > 0 {
+        i -= 1;
+        let mut next: Vec<bool> = vec![false; q.len() + 1];
+        let mut j: usize = q.len();
+        let under = row[j];
+        let last = edge(p[i], under);
+        next[j] = last;
+        while j > 0 {
+            j -= 1;
+            let down = row[j];
+            let across = row[j + 1];
+            let right = next[j + 1];
+            let here = cell(p[i], q[j], down, right, across);
+            next[j] = here;
+        }
+        row = next;
+    }
+    row[0]
+}
+
+/// The pattern of everything under what `p` fits.
+#[total]
+pub fn under(p: &[u8]) -> Vec<u8>
+    ensures all_of_it { result ≡ specs.below p.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < p.len() {
+        let c = p[i];
+        out.push(c);
+        i += 1;
+    }
+    out.push(47);
+    out.push(42);
+    out
+}
+
+/// Is one of the four true?
+#[total]
+pub fn any(a: bool, b: bool, c: bool, d: bool) -> bool
+    ensures none { result ≡ false → (a ≡ false) × (b ≡ false) × (c ≡ false) × (d ≡ false) }
+    ensures some { result ≡ true → (a ≡ true) ⊎ (b ≡ true) ⊎ (c ≡ true) ⊎ (d ≡ true) }
+{
+    a || b || c || d
+}
+
+/// Do two claims clash? A claim covers what it fits and everything under that. No clash: there is no path that both cover.
+#[total]
+pub fn clash(a: &[u8], b: &[u8]) -> bool
+    ensures no_clash_shares_nothing { result ≡ false → specs.apart a.now b.now }
+    ensures a_clash_is_one { result ≡ true → specs.may_share a.now b.now }
+{
+    let below_a = under(a);
+    let below_b = under(b);
+    let ua: &[u8] = &below_a;
+    let ub: &[u8] = &below_b;
+    let one = meet(a, b);
+    let two = meet(ua, b);
+    let three = meet(a, ub);
+    let four = meet(ua, ub);
+    any(one, two, three, four)
+}
+
+/// Questions, one after another: the length of a claim and the claim, twice. Each answer is one byte: 1 when they clash.
+#[unconfined]
+fn main() {
+    let mut bytes = Vec::new();
+    if std::io::stdin().read_to_end(&mut bytes).is_err() {
+        std::process::exit(2);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let mid = at + 1 + bytes[at] as usize;
+        if mid >= bytes.len() {
+            std::process::exit(3);
+        }
+        let end = mid + 1 + bytes[mid] as usize;
+        if end > bytes.len() {
+            std::process::exit(3);
+        }
+        out.push(if clash(&bytes[at + 1..mid], &bytes[mid + 1..end]) { 1 } else { 0 });
+        at = end;
+    }
+    use std::io::Write;
+    if std::io::stdout().write_all(&out).is_err() {
+        std::process::exit(2);
+    }
+}

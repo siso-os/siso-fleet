@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""Fail-closed zero-history exporter for public fleet snapshots (`siso.fleet-export/1`).
+
+Reads a manifest (default `factory/fleet-export.json`), extracts git-tracked files
+under `include` minus `exclude_globs` from a committed ref (never dirty working-tree
+files), copies the hosted CI workflow template and the `static_files` map (public path ->
+path here, for a root README or LICENSE that lives elsewhere), runs a multi-layer fail-closed
+leak and workflow-safety gate, and optionally creates a single-commit zero-history repo.
+`--oss-check` adds the gate that the pre-push hook of the public repos runs, so a clean export is one the hook lets out.
+
+Every scan also looks for what gives a private matter away without naming it: the manifest's `forbid_semantic` phrases, its
+`forbid_letters` outside `allow_unicode_files`, and any UUID that is not plainly made up or in `allow_uuids`. The phrases
+stand in the manifest and not here, because this file is published too. A manifest without them is refused.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unicodedata
+from dataclasses import dataclass, asdict
+
+EXPECTED_SCHEMA = "siso.fleet-export/1"
+LETTERS = "accented-letter"   # the one rule that `allow_unicode_files` lifts
+
+# The gate of the public repos' pre-push hook, and the private list it reads. Each has an environment name for another place.
+OSS_CHECK = ("SISO_OSS_CHECK", "~/Projects/siso-ecosystem/bin/siso-oss-check.ts")
+OSS_DENY = ("SISO_OSS_DENY_FILE", "~/.local/state/siso-oss/deny.txt")
+
+# Built-in hard security rules that always apply regardless of --terms.
+# Note: RFC 6598 CIDR literal `100.64.0.0/10` is explicitly excluded from tailnet-host-ip.
+BUILTIN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "tailnet-host-ip",
+        re.compile(r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b(?!/10)"),
+    ),
+    (
+        "private-key-header",
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    ),
+    (
+        "github-token",
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    ),
+    (
+        "aws-access-key",
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    ),
+    (
+        "api-secret-key",
+        re.compile(r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{24,}\b"),
+    ),
+)
+
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+# Plainly made up: a first group of one digit repeated, or of two such runs (aaaa1111), or a well-known filler.
+UUID_MADE_UP = r"(?:([0-9a-f])\1{3}([0-9a-f])\2{3}|deadbeef|12345678)-"
+
+WORKFLOW_FORBIDDEN: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("workflow-self-hosted", re.compile(r"(?i)^\s*runs-on\s*:.*self-hosted", re.M)),
+    ("workflow-pr-target", re.compile(r"(?i)\bpull_request_target\b")),
+)
+
+
+@dataclass(frozen=True)
+class Finding:
+    path: str
+    line: int
+    rule: str
+
+
+def match_glob(path: str, pattern: str) -> bool:
+    """Match a POSIX relative path against a manifest glob (`**` crosses `/`, `*` does not)."""
+    rx = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern[i : i + 3] == "**/":
+            rx.append("(?:.*/)?")
+            i += 3
+        elif pattern[i : i + 2] == "**":
+            rx.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            rx.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            rx.append("[^/]")
+            i += 1
+        else:
+            rx.append(re.escape(pattern[i]))
+            i += 1
+    rx.append("$")
+    return re.match("".join(rx), path) is not None
+
+
+def load_manifest(path: pathlib.Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"manifest unreadable or invalid JSON ({path}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("manifest must be a JSON object")
+    if data.get("schema") != EXPECTED_SCHEMA:
+        raise ValueError(f"manifest schema must be {EXPECTED_SCHEMA!r}, got {data.get('schema')!r}")
+    if data.get("history") != "none":
+        raise ValueError(f"manifest history must be 'none' (zero-history export), got {data.get('history')!r}")
+    includes = data.get("include")
+    if not isinstance(includes, list) or not includes or not all(isinstance(x, str) and x.strip() for x in includes):
+        raise ValueError("manifest include must be a non-empty list of relative paths")
+    excludes = data.get("exclude_globs", [])
+    if not isinstance(excludes, list) or not all(isinstance(x, str) for x in excludes):
+        raise ValueError("manifest exclude_globs must be a list of strings")
+    data["static_files"] = check_static_files(data.get("static_files", {}))
+    semantic_rules(data)
+    return data
+
+
+def semantic_rules(manifest: dict) -> list[tuple[str, re.Pattern[str]]]:
+    """The manifest's `forbid_semantic` ({regex: a line it must catch}) and `forbid_letters` (a character class), and the UUID
+    rule. A list that is missing or empty, or a phrase that misses its own line, is refused: it would guard nothing."""
+    phrases, letters = manifest.get("forbid_semantic"), manifest.get("forbid_letters")
+    if not isinstance(phrases, dict) or not phrases or not all(isinstance(x, str) and x.strip() for kv in phrases.items() for x in kv):
+        raise ValueError("manifest forbid_semantic must be a non-empty object of {regex: a line it must catch}")
+    if not isinstance(letters, str) or not re.fullmatch(r"\[[^\]]+\]", letters):
+        raise ValueError("manifest forbid_letters must be one character class, such as [a-z]")
+    for key in ("allow_unicode_files", "allow_uuids"):
+        if not isinstance(manifest.get(key, []), list) or not all(isinstance(x, str) and x for x in manifest.get(key, [])):
+            raise ValueError(f"manifest {key} must be a list of strings")
+    allowed = [u.lower() for u in manifest.get("allow_uuids", [])]
+    if not all(re.fullmatch(UUID, u) for u in allowed):
+        raise ValueError("manifest allow_uuids must hold whole UUIDs")
+    rules = []
+    for idx, (pattern, sample) in enumerate(phrases.items(), 1):
+        try:
+            rule = re.compile(unicodedata.normalize("NFC", pattern), re.I)
+        except re.error as exc:
+            raise ValueError(f"invalid manifest forbid_semantic #{idx}: {exc}") from exc
+        if not rule.search(unicodedata.normalize("NFC", sample)):
+            raise ValueError(f"manifest forbid_semantic #{idx} does not catch its own line")
+        rules.append((f"semantic#{idx:02d}", rule))
+    fine = "|".join([UUID_MADE_UP, *(f"{u}(?![0-9a-f])" for u in allowed)])
+    rules.append(("real-uuid", re.compile(f"(?<![0-9a-f])(?!{fine}){UUID}(?![0-9a-f])", re.I)))
+    try:
+        rules.append((LETTERS, re.compile(letters)))
+    except re.error as exc:
+        raise ValueError(f"invalid manifest forbid_letters: {exc}") from exc
+    return rules
+
+
+def _is_plain_relative(path: str) -> bool:
+    """A normalized POSIX path that stays below its root and never enters `.git` (which the leak scan skips)."""
+    parts = path.split("/")
+    return (
+        path == path.strip()
+        and not any(c in path for c in "\\:\x00\n")
+        and not any(p in ("", ".", "..") or p.lower() == ".git" for p in parts)
+    )
+
+
+def check_static_files(value: object) -> dict[str, str]:
+    """`static_files` is {public path: path in this repo}. Anything else is refused, never skipped."""
+    if not isinstance(value, dict):
+        raise ValueError("manifest static_files must be an object of {public path: source path}")
+    for dest_rel, src_rel in value.items():
+        for label, item in (("destination", dest_rel), ("source", src_rel)):
+            if not isinstance(item, str) or not item:
+                raise ValueError(f"manifest static_files {label} must be a non-empty string, got {item!r}")
+            if not _is_plain_relative(item):
+                raise ValueError(f"unsafe static_files {label} path: {item!r}")
+    return value
+
+
+def load_terms(terms_path: pathlib.Path | None, extra_regexes: list[str], allow_no_terms: bool) -> list[tuple[str, re.Pattern[str]]]:
+    rules: list[tuple[str, re.Pattern[str]]] = list(BUILTIN_RULES)
+    if terms_path is None:
+        if not allow_no_terms:
+            raise ValueError("--terms <private-terms.txt> is required (pass --allow-no-terms only for isolated tests)")
+    else:
+        if not terms_path.is_file():
+            raise ValueError(f"terms file not found: {terms_path}")
+        raw_lines = terms_path.read_text(encoding="utf-8").splitlines()
+        loaded = 0
+        for idx, raw in enumerate(raw_lines, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                rules.append((f"term#{idx:02d}", re.compile(line, re.I)))
+            except re.error as exc:
+                raise ValueError(f"invalid regex in {terms_path}:{idx}: {exc}") from exc
+            loaded += 1
+        if loaded == 0:
+            raise ValueError(f"terms file contains zero active rules: {terms_path}")
+    for idx, pat in enumerate(extra_regexes, 1):
+        if not pat.strip():
+            raise ValueError(f"empty --forbid-regex at index {idx}")
+        try:
+            rules.append((f"forbid#{idx:02d}", re.compile(pat, re.I)))
+        except re.error as exc:
+            raise ValueError(f"invalid --forbid-regex #{idx}: {exc}") from exc
+    return rules
+
+
+def git_tracked_files(repo: pathlib.Path, ref: str, includes: list[str]) -> list[str]:
+    cmd = ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", ref, "--", *includes]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git ls-tree failed ({ref}): {proc.stderr.strip()}")
+    return [line for line in proc.stdout.splitlines() if line]
+
+
+def select_files(all_files: list[str], exclude_globs: list[str]) -> list[str]:
+    out = []
+    for rel in sorted(set(all_files)):
+        if any(match_glob(rel, g) for g in exclude_globs):
+            continue
+        out.append(rel)
+    return out
+
+
+def read_static_file(repo: pathlib.Path, ref: str, src_rel: str) -> bytes:
+    """The committed bytes of one mapped file. A missing path, a folder or a symlink is an error."""
+    entry = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "--full-tree", ref, "--", f":(literal){src_rel}"], capture_output=True, text=True
+    )
+    fields = entry.stdout.split()
+    if entry.returncode != 0 or not fields:
+        raise RuntimeError(f"static_files source missing at {ref}:{src_rel}")
+    if fields[0] not in ("100644", "100755"):
+        raise ValueError(f"static_files source is not a regular file (mode {fields[0]}): {src_rel}")
+    blob = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", fields[2]], capture_output=True)
+    if blob.returncode != 0:
+        raise RuntimeError(f"static_files source unreadable at {ref}:{src_rel}")
+    return blob.stdout
+
+
+def extract_tree(
+    repo: pathlib.Path,
+    ref: str,
+    selected: list[str],
+    dest: pathlib.Path,
+    workflow_template: str | None,
+    workflow_target: str | None,
+    static_files: dict[str, str] | None = None,
+) -> list[str]:
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    if selected:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "archive", "--format=tar", ref, "--", *selected],
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"git archive failed: {proc.stderr.decode('utf-8', errors='replace').strip()}")
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+            for member in tf.getmembers():
+                if member.issym() or member.islnk():
+                    raise ValueError(f"refusing symlink/hardlink in public export: {member.name}")
+                if not member.isfile():
+                    continue
+                target = (dest / member.name).resolve()
+                if dest.resolve() not in target.parents:
+                    raise ValueError(f"unsafe archive path: {member.name}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src_f = tf.extractfile(member)
+                assert src_f is not None
+                target.write_bytes(src_f.read())
+                if member.mode & 0o111:
+                    target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    exported = list(selected)
+    if workflow_template and workflow_target:
+        wf_proc = subprocess.run(
+            ["git", "-C", str(repo), "show", f"{ref}:{workflow_template}"],
+            capture_output=True,
+        )
+        if wf_proc.returncode != 0:
+            raise RuntimeError(f"workflow template missing at {ref}:{workflow_template}")
+        wf_dest = (dest / workflow_target).resolve()
+        if dest.resolve() not in wf_dest.parents:
+            raise ValueError(f"unsafe workflow target path: {workflow_target}")
+        wf_dest.parent.mkdir(parents=True, exist_ok=True)
+        wf_dest.write_bytes(wf_proc.stdout)
+        exported.append(workflow_target)
+    for dest_rel, src_rel in sorted((static_files or {}).items()):
+        static_dest = (dest / dest_rel).resolve()
+        if dest.resolve() not in static_dest.parents:
+            raise ValueError(f"unsafe static_files destination path: {dest_rel!r}")
+        if static_dest.exists():
+            raise ValueError(f"static_files destination is already exported: {dest_rel}")
+        content = read_static_file(repo, ref, src_rel)
+        static_dest.parent.mkdir(parents=True, exist_ok=True)
+        static_dest.write_bytes(content)
+        exported.append(dest_rel)
+    return sorted(set(exported))
+
+
+def scan_tree(
+    root: pathlib.Path,
+    rules: list[tuple[str, re.Pattern[str]]],
+    workflow_target: str | None,
+    allow_unicode: tuple[str, ...] = (),
+) -> list[Finding]:
+    findings: list[Finding] = []
+    without_letters = [r for r in rules if r[0] != LETTERS]
+    for f in sorted(root.rglob("*")):
+        if not f.is_file() or ".git" in f.parts:
+            continue
+        rel = f.relative_to(root).as_posix()
+        active = without_letters if any(match_glob(rel, g) for g in allow_unicode) else rules
+        # Scan relative path itself.
+        for rule_name, pat in active:
+            if pat.search(unicodedata.normalize("NFC", rel)):
+                findings.append(Finding(path=rel, line=0, rule=f"path:{rule_name}"))
+        raw = f.read_bytes()
+        if b"\x00" in raw[:4096]:
+            continue
+        text = unicodedata.normalize("NFC", raw.decode("utf-8", errors="replace"))   # an accent may be typed as a mark of its own
+        for idx, line in enumerate(text.splitlines(), 1):
+            for rule_name, pat in active:
+                if pat.search(line):
+                    findings.append(Finding(path=rel, line=idx, rule=rule_name))
+        if workflow_target and rel == workflow_target:
+            for wf_rule, wf_pat in WORKFLOW_FORBIDDEN:
+                for m in wf_pat.finditer(text):
+                    line_no = text.count("\n", 0, m.start()) + 1
+                    findings.append(Finding(path=rel, line=line_no, rule=wf_rule))
+    return findings
+
+
+def run_gitleaks(root: pathlib.Path, require: bool) -> tuple[str, list[Finding]]:
+    exe = shutil.which("gitleaks")
+    if not exe:
+        if require:
+            raise RuntimeError("gitleaks not found in PATH (--require-gitleaks)")
+        return "skipped", []
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        rep_path = pathlib.Path(tf.name)
+    try:
+        proc = subprocess.run(
+            [exe, "detect", "--no-git", "--source", str(root), "--report-format", "json", "--report-path", str(rep_path), "--redact"],
+            capture_output=True,
+            text=True,
+        )
+        findings: list[Finding] = []
+        if rep_path.is_file() and rep_path.stat().st_size > 0:
+            try:
+                items = json.loads(rep_path.read_text(encoding="utf-8"))
+                if isinstance(items, list):
+                    for item in items:
+                        findings.append(
+                            Finding(
+                                path=str(item.get("File", "unknown")),
+                                line=int(item.get("StartLine", 0)),
+                                rule=f"gitleaks:{item.get('RuleID', 'secret')}",
+                            )
+                        )
+            except json.JSONDecodeError:
+                if proc.returncode != 0:
+                    findings.append(Finding(path=".", line=0, rule="gitleaks:parse-error"))
+        if proc.returncode not in (0, 1):
+            raise RuntimeError(f"gitleaks exited {proc.returncode}: {proc.stderr.strip()}")
+        if proc.returncode == 1 and not findings:
+            findings.append(Finding(path=".", line=0, rule="gitleaks:reported-leak"))
+        return ("clean" if not findings else "failed"), findings
+    finally:
+        rep_path.unlink(missing_ok=True)
+
+
+def run_oss_check(root: pathlib.Path) -> list[Finding]:
+    """The pre-push hook's own rules over the staged tree. A check that cannot run is an error, never a pass."""
+    tool, deny = (pathlib.Path(os.environ.get(name) or default).expanduser() for name, default in (OSS_CHECK, OSS_DENY))
+    for path in (tool, deny):
+        if not path.is_file():
+            raise RuntimeError(f"--oss-check needs {path}, which is not there")
+    env = {k: v for k, v in os.environ.items() if k != OSS_DENY[0]}   # given below; named twice it would load twice
+    proc = subprocess.run(
+        ["node", str(tool), str(root), "--deny-file", str(deny), "--require-deny", "--content-only", "--no-history", "--json"],
+        capture_output=True, text=True, env=env,
+    )
+    try:
+        report = json.loads(proc.stdout)
+        findings = [
+            Finding(path=f["where"], line=int(f["line"]), rule=f"oss:{f['rule']}" + (f":{f['hint']}" if f["rule"] == "private-term" else ""))
+            for f in report["findings"]
+        ]
+        ok = report["ok"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"siso-oss-check gave no report (exit {proc.returncode}): {proc.stderr.strip()[:300]}") from exc
+    if proc.returncode != (0 if ok else 1) or ok == bool(findings):
+        raise RuntimeError(f"siso-oss-check exited {proc.returncode} with {len(findings)} findings and ok={ok}")
+    return findings
+
+
+def init_zero_history_repo(dest: pathlib.Path, source_sha: str, target_name: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": os.environ.get("GIT_AUTHOR_NAME", "SISO Release Bot"),
+        "GIT_AUTHOR_EMAIL": os.environ.get("GIT_AUTHOR_EMAIL", "noreply@sisolabs.space"),
+        "GIT_COMMITTER_NAME": os.environ.get("GIT_COMMITTER_NAME", "SISO Release Bot"),
+        "GIT_COMMITTER_EMAIL": os.environ.get("GIT_COMMITTER_EMAIL", "noreply@sisolabs.space"),
+    }
+    def git(*args: str) -> str:
+        p = subprocess.run(["git", "-C", str(dest), *args], capture_output=True, text=True, env=env)
+        if p.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)} failed: {p.stderr.strip()}")
+        return p.stdout.strip()
+
+    git("init", "-b", "main")
+    git("add", "-A")
+    git("commit", "-m", f"chore(fleet): publish zero-history {target_name} snapshot ({source_sha[:8]})")
+    count = git("rev-list", "--count", "HEAD")
+    if count != "1":
+        raise RuntimeError(f"expected single zero-history commit, got {count}")
+    return git("rev-parse", "HEAD")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Fail-closed zero-history exporter for siso-os/siso-fleet.")
+    ap.add_argument("--repo", default=".", help="Source git repository root (default: .)")
+    ap.add_argument("--ref", default="HEAD", help="Git ref to export from (default: HEAD)")
+    ap.add_argument("--manifest", default="factory/fleet-export.json", help="Manifest path relative to --repo (or absolute)")
+    ap.add_argument("--terms", default=None, help="Path to private-terms.txt regex file")
+    ap.add_argument("--forbid-regex", action="append", default=[], help="Extra case-insensitive regex to forbid (repeatable)")
+    ap.add_argument("--allow-no-terms", action="store_true", help="Allow omitting --terms (for isolated unit tests only)")
+    ap.add_argument("--no-gitleaks", action="store_true", help="Skip gitleaks scan")
+    ap.add_argument("--require-gitleaks", action="store_true", help="Fail if gitleaks binary is not installed")
+    ap.add_argument("--oss-check", action="store_true", help="Also run the public repos' pre-push gate (siso-oss-check.ts) on the staged tree")
+    ap.add_argument("--out", required=True, help="Output directory to stage the exported tree")
+    ap.add_argument("--stage-repo", action="store_true", help="Initialize a zero-history git repo in --out when scan is clean")
+    ap.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    repo = pathlib.Path(args.repo).resolve()
+    manifest_path = pathlib.Path(args.manifest)
+    if not manifest_path.is_absolute():
+        manifest_path = repo / manifest_path
+
+    try:
+        manifest = load_manifest(manifest_path)
+        terms_path = pathlib.Path(args.terms).resolve() if args.terms else None
+        rules = load_terms(terms_path, args.forbid_regex, args.allow_no_terms) + semantic_rules(manifest)
+        source_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", args.ref], text=True).strip()
+        all_files = git_tracked_files(repo, args.ref, manifest["include"])
+        selected = select_files(all_files, manifest.get("exclude_globs", []))
+        dest = pathlib.Path(args.out).resolve()
+        wf_tpl = manifest.get("workflow_template")
+        wf_dst = manifest.get("workflow_target")
+        exported = extract_tree(repo, args.ref, selected, dest, wf_tpl, wf_dst, manifest["static_files"])
+        findings = scan_tree(dest, rules, wf_dst, tuple(manifest.get("allow_unicode_files", [])))
+        if args.no_gitleaks:
+            gl_status, gl_findings = "skipped", []
+        else:
+            gl_status, gl_findings = run_gitleaks(dest, require=args.require_gitleaks)
+        all_findings = findings + gl_findings + (run_oss_check(dest) if args.oss_check else [])
+        commit_sha = None
+        if not all_findings and args.stage_repo:
+            commit_sha = init_zero_history_repo(dest, source_sha, manifest.get("target", "siso-fleet"))
+    except Exception as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    report = {
+        "ok": len(all_findings) == 0,
+        "source_sha": source_sha,
+        "target": manifest.get("target"),
+        "exported_count": len(exported),
+        "gitleaks": gl_status,
+        "oss_check": args.oss_check,
+        "finding_count": len(all_findings),
+        "commit_sha": commit_sha,
+        "findings": [asdict(f) for f in all_findings[:200]],
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        status = "CLEAN" if report["ok"] else "REFUSED"
+        print(f"siso-fleet-export: {status} ({len(exported)} files, {len(all_findings)} findings, gitleaks={gl_status})")
+        for item in all_findings[:50]:
+            print(f"  {item.path}:{item.line} [{item.rule}]")
+        if len(all_findings) > 50:
+            print(f"  ... and {len(all_findings) - 50} more")
+        if commit_sha:
+            print(f"  zero-history commit: {commit_sha}")
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

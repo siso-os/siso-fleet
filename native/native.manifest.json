@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "tools": [
+    {
+      "id": "siso-proc-probe",
+      "lang": "c11",
+      "src": "native/siso_proc_probe.c",
+      "os": ["linux", "darwin"],
+      "flags": [],
+      "deps": [],
+      "smoke_args": ["--version"],
+      "description": "Fast C11 process, open-file, lock-holder, git-busy, and top-mem probe for Linux and macOS."
+    },
+    {
+      "id": "siso-diet-hook",
+      "lang": "rust",
+      "src": "native/siso_diet_hook.rs",
+      "os": ["linux", "darwin"],
+      "flags": [],
+      "deps": [],
+      "smoke_args": ["--version"],
+      "timeout_s": 90,
+      "description": "Fast Rust PreToolUse context-diet router."
+    },
+    {
+      "id": "siso-spill",
+      "lang": "rust",
+      "src": "native/siso_spill.rs",
+      "os": ["linux", "darwin"],
+      "flags": [],
+      "deps": [],
+      "smoke_args": ["--version"],
+      "timeout_s": 90,
+      "description": "Fast Rust read-only command output capper and content-addressed spill store."
+    },
+    {
+      "id": "laptop-cap-guard",
+      "lang": "c11",
+      "src": "native/laptop_cap_guard.c",
+      "os": ["linux"],
+      "flags": [],
+      "deps": [],
+      "smoke_args": ["--version"],
+      "description": "Linux PSI memory-stall guard protecting agent sessions from systemd-oomd."
+    },
+    {
+      "id": "mini-storm-guard",
+      "lang": "c11",
+      "src": "native/mini_storm_guard.c",
+      "os": ["linux", "darwin"],
+      "flags": [],
+      "deps": [],
+      "smoke_args": ["--version"],
+      "description": "C11 Mac Mini/Linux storm and deep Git recursion guard (supports --mode storm, git-recursion, both)."
+    },
+    {
+      "id": "quiet-pass",
+      "lang": "rust",
+      "src": "native/quiet_pass.rs",
+      "os": ["linux", "darwin"],
+      "flags": [],
+      "deps": [],
+      "smoke_args": ["--version"],
+      "timeout_s": 120,
+      "description": "Fast Rust quiet-pass command runner, streaming failure analyzer, and fair FIFO burst queue."
+    },
+    {
+      "id": "siso-room-fast",
+      "lang": "cargo",
+      "src": "rust/siso-room-fast/Cargo.toml",
+      "os": ["linux", "darwin"],
+      "flags": [],
+      "deps": [],
+      "smoke_args": ["--help"],
+      "timeout_s": 900,
+      "description": "status, agents and burst of siso-room."
+    },
+    {
+      "id": "siso-history",
+      "lang": "cargo",
+      "src": "rust/siso-history/Cargo.toml",
+      "os": ["linux", "darwin"],
+      "flags": [],
+      "deps": [],
+      "smoke_args": ["--version"],
+      "timeout_s": 900,
+      "description": "find and asked of agent-history."
+    },
+    {
+      "id": "siso-codegraphd",
+      "lang": "cargo",
+      "src": "rust/siso-codegraphd/Cargo.toml",
+      "os": ["linux", "darwin"],
+      "flags": [],
+      "deps": [],
+      "smoke_args": ["--version"],
+      "timeout_s": 900,
+      "description": "find, callers, blast, slice and status of siso-codegraph, and its MCP server."
+    }
+  ]
+}

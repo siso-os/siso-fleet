@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# siso-runtime-sync: link
+"""siso-inquiry: scaffold, validate, inspect, and distill multi-pass first-principles gold corpora."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.inquiry.corpus import (  # noqa: E402
+    distill_inquiry,
+    init_inquiry,
+    stats_inquiry,
+    validate_inquiry,
+)
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    lanes = [x.strip() for x in args.lanes.split(",") if x.strip()]
+    manifest = init_inquiry(
+        Path(args.dir).expanduser().resolve(),
+        subject=args.subject,
+        lanes=lanes,
+        scope=args.scope,
+        backup_repo=args.backup_repo,
+    )
+    if args.json:
+        print(json.dumps(manifest, indent=2))
+    else:
+        print(
+            f"OK initialized inquiry '{manifest['subject']}' at {args.dir} "
+            f"(scope={manifest['scope']}, lanes={','.join(manifest['lanes'])}, "
+            f"backup={manifest['backup_repo'] or 'client-local-only'})"
+        )
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    res = validate_inquiry(Path(args.dir).expanduser().resolve())
+    res.pop("_records", None)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        status = "OK" if res["ok"] else "FAIL"
+        print(
+            f"{status} {res['root']}: {res['total_records']} records across {len(res['lanes'])} lane(s) "
+            f"(scope={res['scope']}, backup_safe={res['backup_safe']}, "
+            f"errors={len(res['errors'])}, leaks={len(res['leaks'])})"
+        )
+        for e in res["errors"][:20]:
+            print(f"  ERROR: {e}")
+        for lk in res["leaks"][:20]:
+            print(f"  LEAK:  {lk}")
+    return 0 if res["ok"] else 1
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    st = stats_inquiry(Path(args.dir).expanduser().resolve())
+    if args.json:
+        print(json.dumps(st, indent=2))
+    else:
+        print(
+            f"Inquiry '{st['subject']}' ({st['scope']}): {st['total_records']} records, "
+            f"{st['unique_primary_sources']} unique sources, backup_safe={st['backup_safe']}"
+        )
+        for ln, info in st["lanes"].items():
+            print(f"  - {ln}: {info['records']} records (max_pass={info['max_pass']}, max_wave={info['max_wave']})")
+        print(f"  - sinks: {st['by_sink']}")
+        print(f"  - kinds: {st['by_kind']}")
+    return 0 if st["ok"] else 1
+
+
+def cmd_distill(args: argparse.Namespace) -> int:
+    root = Path(args.dir).expanduser().resolve()
+    out_md = Path(args.out).expanduser().resolve() if args.out else (root / "DISTILLATION.md")
+    out_json = Path(args.out_json).expanduser().resolve() if args.out_json else (root / "distillation.json")
+    res = distill_inquiry(root, out_md=out_md, out_json=out_json)
+    if not res["ok"]:
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"FAIL distill {root}: {res['error']}")
+            for e in res.get("errors", [])[:15]:
+                print(f"  ERROR: {e}")
+            for lk in res.get("leaks", [])[:15]:
+                print(f"  LEAK:  {lk}")
+        return 1
+    p = res["payload"]
+    if args.json:
+        print(json.dumps(p, indent=2))
+    else:
+        print(
+            f"OK distilled {p['total_records']} records -> {out_md} & {out_json} "
+            f"(objectives={p['counts']['objectives']}, leverage={p['counts']['leverage']}, "
+            f"domain_memory={p['counts']['domain_memory']}, library={p['counts']['library']}, "
+            f"backup_safe={p['backup_safe']})"
+        )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="siso-inquiry", description="Multi-pass first-principles gold corpus CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Scaffold a new inquiry directory and MANIFEST.json")
+    p_init.add_argument("dir", help="Target inquiry directory")
+    p_init.add_argument("--subject", required=True, help="Short human subject/project name")
+    p_init.add_argument("--lanes", default="core,redteam-gold", help="Comma-separated lane slugs")
+    p_init.add_argument("--scope", choices=("siso", "client-private"), default="siso")
+    p_init.add_argument("--backup-repo", default=None, help="Private GitHub repo (siso scope only)")
+    p_init.add_argument("--json", action="store_true")
+    p_init.set_defaults(fn=cmd_init)
+
+    p_val = sub.add_parser("validate", help="Fail-closed schema + secret/PII leak validation")
+    p_val.add_argument("dir")
+    p_val.add_argument("--json", action="store_true")
+    p_val.set_defaults(fn=cmd_validate)
+
+    p_st = sub.add_parser("stats", help="Show pass depth, record kinds, sources, and sink counts")
+    p_st.add_argument("dir")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(fn=cmd_stats)
+
+    p_dis = sub.add_parser("distill", help="Route validated corpus.jsonl records into the 4 SISO sinks")
+    p_dis.add_argument("dir")
+    p_dis.add_argument("--out", default=None, help="Output Markdown path (default: <dir>/DISTILLATION.md)")
+    p_dis.add_argument("--out-json", default=None, help="Output JSON path (default: <dir>/distillation.json)")
+    p_dis.add_argument("--json", action="store_true")
+    p_dis.set_defaults(fn=cmd_distill)
+
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

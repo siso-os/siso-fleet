@@ -1,0 +1,6 @@
+{"type": "user", "uuid": "k1", "timestamp": "2026-12-05T02:00:00Z", "message": {"role": "user", "content": "T3 SISO build ready (install with restart)"}}
+{"type": "assistant", "timestamp": "2026-12-05T02:00:05Z", "message": {"id": "n1", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 4000, "output_tokens": 10}}}
+{"type": "user", "uuid": "k2", "timestamp": "2026-12-05T02:05:00Z", "message": {"role": "user", "content": [{"type": "text", "text": "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\nT3 SISO update stopped: disk"}]}}
+{"type": "assistant", "timestamp": "2026-12-05T02:05:05Z", "message": {"id": "n2", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 5000, "output_tokens": 10}}}
+{"type": "user", "uuid": "k3", "timestamp": "2026-12-05T02:10:00Z", "message": {"role": "user", "content": "what is next?"}}
+{"type": "assistant", "timestamp": "2026-12-05T02:10:05Z", "message": {"id": "n3", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 6000, "output_tokens": 10}}}

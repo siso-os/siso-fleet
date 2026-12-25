@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""swarm: throw N cheap Haikus in parallel at one question, across shards, or inside isolated CoW worktrees.
+
+Usage:
+  swarm "is the CI runner on the Mini healthy?"                      # N lenses on one question
+  swarm -n 4 --dir ~/Projects/my-app "where is the API key read?"
+  swarm --each "find all callers and edge cases" --shards mods.txt   # 1 fresh Haiku per shard line
+  printf 'apps/box/api\napps/box/sites\n' | swarm --each "audit" --shards - --worktree my-app
+  swarm gc [--apply] [--repo my-app]                                   # safely prune clean swarm-* lanes
+
+gc keeps a lane younger than an hour (it may not have written yet), one an open T3 thread works in, and one holding
+work `git status` does not show (tools/worktree_safety).
+
+Design (Search OS v2, 2026-12-06):
+- Works identically from Claude Code, Codex, and Antigravity (plain CLI on PATH).
+- Passes --no-session-persistence so Haiku bursts do not bloat ~/.claude/projects.
+- Worktrees live strictly under ~/SISO_Workspace/_data/worktrees/<repo>/swarm-<stamp>-<i>
+  (estate-guard compliant), check a free-disk floor, and CoW-reflink node_modules (btrfs/APFS).
+"""
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools"))
+import worktree_safety  # noqa: E402
+from control_plane.leases import repo_key  # noqa: E402
+
+SISO_REPO = f"{repo_key('siso-omarchy')[0]}/siso"
+
+GC_MIN_AGE_S = 3600  # A lane is made before its worker writes anything, so a young clean lane may be in use.
+
+MODEL_ALIASES = {
+    "haiku": "claude-haiku-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-5",
+}
+DEFAULT_MODEL = os.environ.get("SWARM_MODEL", "claude-haiku-5-5")
+_WRAP = os.path.expanduser("~/.local/bin/claude")
+CLAUDE = os.environ.get("SWARM_CLAUDE") or (_WRAP if os.access(_WRAP, os.X_OK) else "claude")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent) + "/tools")
+from control_plane.overlay import load_overlay_json  # noqa: E402
+
+HOME = Path.home()
+WORKTREES_ROOT = Path(os.environ.get("SWARM_WORKTREES_ROOT", str(HOME / "SISO_Workspace" / "_data" / "worktrees")))
+ARCHIVE_MANIFEST = HOME / "SISO_Workspace" / "_data" / "archive" / "MANIFEST.md"
+
+LENSES = [
+    ("direct", "Answer the question as directly as you can, from the evidence."),
+    ("skeptic", "Assume the obvious answer is wrong. Look for what breaks it."),
+    ("evidence", "Only claim what you can show: open the files or run the read-only check and quote the line."),
+    ("edge-cases", "Look for the edge cases, the second-order effects and what happens at scale or under failure."),
+    ("prior-art", "Ask what already exists here or elsewhere that solves this, and whether it is being ignored."),
+    ("simplest", "Find the smallest, simplest answer or fix that would work, and say what it gives up."),
+    ("owner", "Think like the person who owns this outcome: what do they actually need, and what is being missed?"),
+    ("first-principles", "Strip it to first principles: what must be true, and what is just habit?"),
+]
+FORMAT = (
+    "Reply in under 150 words, in exactly this shape:\n"
+    "VERDICT: <one line>\nWHY:\n- <evidence: file:line, command output or URL>\n- ...\n"
+    "MISSED: <one line others would likely miss, or 'none'>\nCONFIDENCE: high|medium|low"
+)
+MERGE = (
+    "You merge independent answers to one question. In under 200 words, in this shape:\n"
+    "AGREE: <what most answers agree on, with the best evidence>\n"
+    "DISAGREE: <where they differ, and which side has better evidence>\n"
+    "CAUGHT BY ONE: <a point only one answer raised that matters, or 'none'>\n"
+    "UNVERIFIED: <claims with no evidence behind them>\n"
+    "Do not decide for the caller and do not add new facts."
+)
+
+
+def resolve_model(name: str) -> str:
+    return MODEL_ALIASES.get(name.lower(), name)
+
+
+def resolve_repo_path(repo_arg: str) -> tuple[str, Path]:
+    """Resolve repo shorthand ('siso-os', one from the private overlay, '~/Projects/x', or explicit path) -> (repo_name, root_dir)."""
+    shortcuts = {
+        "siso-os": HOME / "Projects" / "siso-os",
+        **{name: HOME / path for name, path in load_overlay_json("factory/overlay/bin-swarm.json", {}).get("repos", {}).items()},
+    }
+    if repo_arg in shortcuts and shortcuts[repo_arg].exists():
+        p = shortcuts[repo_arg].resolve()
+        return repo_arg, p
+    proj = HOME / "Projects" / repo_arg
+    if proj.exists():
+        p = proj.resolve()
+        return repo_arg, p
+    p = Path(os.path.expanduser(repo_arg)).resolve()
+    if not p.exists():
+        raise ValueError(f"repo not found: {repo_arg}")
+    top = subprocess.check_output(["git", "-C", str(p), "rev-parse", "--show-toplevel"], text=True).strip()
+    top_path = Path(top)
+    # Use parent dir name if checkout is under .../<repo>/main
+    name = top_path.parent.name if top_path.name in ("main", "live") else top_path.name
+    return name, top_path
+
+
+def free_gib(path: Path) -> float:
+    check = path
+    while not check.exists() and check.parent != check:
+        check = check.parent
+    st = os.statvfs(str(check))
+    return (st.f_bavail * st.f_frsize) / (1024 ** 3)
+
+
+def check_disk_floor(target_root: Path, min_gib: float) -> None:
+    if min_gib <= 0:
+        return
+    avail = free_gib(target_root)
+    if avail < min_gib:
+        raise RuntimeError(
+            f"disk floor refused worktrees: {avail:.1f} GiB free on {target_root} < {min_gib:.1f} GiB minimum "
+            f"(override with --min-free-gib)"
+        )
+
+
+def is_siso_monorepo(repo_name: str, repo_root: Path) -> bool:
+    if repo_name == "siso":
+        return True
+    try:
+        url = subprocess.check_output(
+            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+            text=True, stderr=subprocess.DEVNULL, timeout=3,
+        ).strip().lower()
+        return url.endswith((f"/{SISO_REPO}", f"/{SISO_REPO}.git"))
+    except Exception:
+        return False
+
+
+def create_swarm_worktree(
+    repo_name: str,
+    repo_root: Path,
+    lane_name: str,
+    sparse_cones: list[str] | None = None,
+    copy_deps: bool = True,
+    ref: str = "HEAD",
+) -> Path:
+    if not re.match(r"^swarm-[A-Za-z0-9._-]+$", lane_name):
+        raise ValueError(f"invalid swarm lane name: {lane_name}")
+    dest = WORKTREES_ROOT / repo_name / lane_name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    monorepo = is_siso_monorepo(repo_name, repo_root)
+    if monorepo and not sparse_cones:
+        raise ValueError(f"{SISO_REPO} requires --sparse <folder> to avoid a 4 GiB full checkout (estate-guard rule 4)")
+
+    cmd = ["git", "-C", str(repo_root), "worktree", "add", "--detach"]
+    if monorepo:
+        cmd.append("--no-checkout")
+    cmd += [str(dest), ref]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    if monorepo and sparse_cones:
+        subprocess.run(
+            ["git", "-C", str(dest), "sparse-checkout", "set", "--cone", *sparse_cones],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(dest), "checkout", "-q"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+
+    src_nm = repo_root / "node_modules"
+    dst_nm = dest / "node_modules"
+    if copy_deps and src_nm.is_dir() and not dst_nm.exists():
+        cp_cmd = ["cp", "-cRp", str(src_nm), str(dst_nm)] if platform.system() == "Darwin" else ["cp", "-a", "--reflink=auto", str(src_nm), str(dst_nm)]
+        subprocess.run(cp_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    return dest
+
+
+def is_lane_clean_and_safe(lane_dir: Path) -> tuple[bool, str]:
+    if not (lane_dir / ".git").exists():
+        return False, "not a git worktree"
+    status = subprocess.run(
+        ["git", "-C", str(lane_dir), "status", "--porcelain"],
+        capture_output=True, text=True,
+    )
+    if status.returncode != 0:
+        return False, "git status failed"
+    dirty_lines = [l for l in status.stdout.splitlines() if l.strip() and l.strip() != "?? node_modules/"]
+    if dirty_lines:
+        return False, "dirty working tree"
+    # Includes a detached HEAD on a commit no branch holds (`git branch -a --contains` passed that: it prints the
+    # `(HEAD detached ...)` line itself).
+    hidden = worktree_safety.hidden_work(str(lane_dir))
+    if hidden:
+        return False, hidden
+    return True, "clean"
+
+
+def lane_age_s(lane_dir: Path) -> float:
+    """Seconds since the lane was made or last gained a top-level entry; the younger of the two counts."""
+    stamps = [os.lstat(p).st_mtime for p in (lane_dir, lane_dir / ".git") if os.path.lexists(p)]
+    return time.time() - max(stamps)
+
+
+def remove_swarm_worktree(lane_dir: Path, reason: str = "swarm gc") -> bool:
+    try:
+        common = subprocess.check_output(
+            ["git", "-C", str(lane_dir), "rev-parse", "--git-common-dir"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        # Resolve relative common dir against lane_dir
+        common_path = (lane_dir / common).resolve() if not os.path.isabs(common) else Path(common)
+        # If CoW-copied node_modules is untracked (e.g. repo lacks .gitignore), remove it before git worktree remove
+        # All or nothing: a removal that fails part way leaves the lane as it was.
+        worktree_safety.remove_worktree(lane_dir, common_path)
+        try:
+            ARCHIVE_MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+            with open(ARCHIVE_MANIFEST, "a") as mf:
+                mf.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {lane_dir} removed ({reason}; clean worktree)\n")
+        except OSError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    if not WORKTREES_ROOT.is_dir():
+        print(f"swarm gc: no worktrees dir at {WORKTREES_ROOT}")
+        return 0
+    repos = [WORKTREES_ROOT / args.repo] if args.repo else sorted(p for p in WORKTREES_ROOT.iterdir() if p.is_dir())
+    checked = removed = skipped = 0
+    for rdir in repos:
+        if not rdir.is_dir():
+            continue
+        for lane in sorted(rdir.glob("swarm-*")):
+            if not lane.is_dir():
+                continue
+            checked += 1
+            safe, why = (False, "young") if lane_age_s(lane) < GC_MIN_AGE_S else is_lane_clean_and_safe(lane)
+            if safe:
+                try:
+                    users = worktree_safety.threads_using(lane)
+                    if users:
+                        safe, why = False, "open T3 thread: " + ", ".join(users)
+                except worktree_safety.Unreadable as exc:
+                    safe, why = False, str(exc)
+            if not safe:
+                skipped += 1
+                print(f"KEEP   {lane} ({why})")
+                continue
+            if args.apply:
+                ok = remove_swarm_worktree(lane, "swarm gc --apply")
+                if ok:
+                    removed += 1
+                    print(f"REMOVE {lane}")
+                else:
+                    skipped += 1
+                    print(f"ERROR  {lane} (git worktree remove failed)")
+            else:
+                print(f"WOULD REMOVE {lane} (clean)")
+    mode = "applied" if args.apply else "dry-run (pass --apply to remove)"
+    print(f"swarm gc ({mode}): checked={checked} removed={removed} kept={skipped}")
+    return 0
+
+
+def run_claude(prompt: str, system: str, tools: list[str], cwd: str, timeout: int, model: str) -> dict:
+    cmd = [
+        CLAUDE, "-p",
+        "--model", model,
+        "--no-session-persistence",
+        "--setting-sources", "",
+        "--strict-mcp-config",
+        "--tools", ",".join(tools),
+        "--system-prompt", system,
+        "--output-format", "json",
+    ]
+    if tools:
+        cmd += ["--allowedTools", *tools]
+    t = time.time()
+    try:
+        p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=cwd, timeout=timeout)
+        d = json.loads(p.stdout or "{}")
+        return {
+            "ok": not d.get("is_error") and bool(d.get("result")),
+            "text": (d.get("result") or p.stderr[-300:]).strip(),
+            "cost": d.get("total_cost_usd") or 0,
+            "secs": round(time.time() - t),
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "text": f"timed out after {timeout}s", "cost": 0, "secs": timeout}
+    except json.JSONDecodeError:
+        return {"ok": False, "text": f"no JSON from claude ({p.stderr[-180:].strip()})", "cost": 0, "secs": round(time.time() - t)}
+
+
+def read_shards(shards_arg: str) -> list[str]:
+    text = sys.stdin.read() if shards_arg == "-" else Path(shards_arg).read_text()
+    return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "gc":
+        gp = argparse.ArgumentParser(prog="swarm gc", description="Safely prune clean swarm-* worktrees.")
+        gp.add_argument("--apply", action="store_true", help="Actually remove clean lanes (default: dry-run)")
+        gp.add_argument("--repo", help="Only inspect one repo folder under _data/worktrees/")
+        return cmd_gc(gp.parse_args(raw_argv[1:]))
+
+    ap = argparse.ArgumentParser(description="Throw N cheap Haikus in parallel at a question, shards, or worktrees.")
+    ap.add_argument("question", nargs="?", help="Question for lens mode (omit when using --each)")
+    ap.add_argument("--each", help="Instruction run once per shard line from --shards")
+    ap.add_argument("--shards", help="File of shard lines, or '-' for stdin (requires --each)")
+    ap.add_argument("-n", type=int, default=6, help="Concurrency / number of Haikus (1-16, default 6)")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help="Model or alias: haiku|sonnet|opus (default claude-haiku-5-5)")
+    ap.add_argument("--dir", default=os.getcwd(), help="Working folder (default: cwd)")
+    ap.add_argument("--worktree", help="Create one isolated CoW worktree per worker for <repo> (e.g. my-app, siso-os, path)")
+    ap.add_argument("--sparse", action="append", help=f"Sparse cone folder(s), required if --worktree targets {SISO_REPO}")
+    ap.add_argument("--no-deps", action="store_true", help="Skip CoW reflink of node_modules into worktrees")
+    ap.add_argument("--keep-worktrees", action="store_true", help="Keep clean swarm-* worktrees after exit")
+    ap.add_argument(
+        "--min-free-gib",
+        type=float,
+        default=23.0 if platform.system() == "Darwin" else 10.0,
+        help="Refuse worktree creation below this free GiB floor (default 10 Linux, 23 macOS)",
+    )
+    ap.add_argument("--bash", action="store_true", help="Allow Bash tool")
+    ap.add_argument("--web", action="store_true", help="Allow WebSearch/WebFetch")
+    ap.add_argument("--raw", action="store_true", help="Print every worker's full answer")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
+    ap.add_argument("--timeout", type=int, default=240, help="Seconds per worker (default 240)")
+    a = ap.parse_args(raw_argv)
+
+    if a.each and not a.shards:
+        ap.error("--each requires --shards <file|->")
+    if not a.each and not a.question:
+        ap.error("provide a question, or --each <instruction> --shards <file|->, or `swarm gc`")
+
+    model = resolve_model(a.model)
+    stdin_ctx = ""
+    if not a.shards and not sys.stdin.isatty():
+        stdin_ctx = sys.stdin.read()[:60000]
+
+    tools = ["Read", "Grep", "Glob"] + (["Bash"] if a.bash else []) + (["WebSearch", "WebFetch"] if a.web else [])
+    base = (
+        "You are one of several independent workers. Work alone, read only what the task needs, "
+        "prefer rg/fd when using Bash, never print secrets. "
+        + ("Do not modify files outside your assigned worktree. " if a.worktree else "Never write or change anything. ")
+    )
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    worktree_info: tuple[str, Path] | None = None
+    if a.worktree:
+        repo_name, repo_root = resolve_repo_path(a.worktree)
+        check_disk_floor(WORKTREES_ROOT, a.min_free_gib)
+        worktree_info = (repo_name, repo_root)
+
+    jobs: list[tuple[str, str, str]] = []  # (label, prompt, system)
+    if a.each:
+        shards = read_shards(a.shards)
+        if not shards:
+            print("swarm: no non-empty shards provided", file=sys.stderr)
+            return 2
+        workers = max(1, min(a.n, 16, len(shards)))
+        for idx, shard in enumerate(shards, 1):
+            label = f"shard-{idx}:{shard[:40]}"
+            prompt = f"TASK: {a.each}\nSHARD: {shard}\n"
+            jobs.append((label, prompt, base + FORMAT))
+    else:
+        workers = max(1, min(a.n, len(LENSES)))
+        for name, lens in LENSES[:workers]:
+            prompt = f"QUESTION: {a.question}\n" + (f"\nCONTEXT:\n{stdin_ctx}\n" if stdin_ctx else "")
+            jobs.append((name, prompt, base + lens + "\n\n" + FORMAT))
+
+    created_lanes: list[Path] = []
+    job_cwds: list[str] = []
+    try:
+        for idx, (label, _, _) in enumerate(jobs, 1):
+            if worktree_info:
+                repo_name, repo_root = worktree_info
+                lane = create_swarm_worktree(
+                    repo_name, repo_root, f"swarm-{stamp}-{idx}",
+                    sparse_cones=a.sparse, copy_deps=not a.no_deps,
+                )
+                created_lanes.append(lane)
+                job_cwds.append(str(lane))
+            else:
+                job_cwds.append(a.dir)
+
+        with cf.ThreadPoolExecutor(workers) as ex:
+            futs = [
+                (label, cwd, ex.submit(run_claude, f"{prompt}WORKING FOLDER: {cwd}\n", system, tools, cwd, a.timeout, model))
+                for (label, prompt, system), cwd in zip(jobs, job_cwds)
+            ]
+            answers = [(label, cwd, f.result()) for label, cwd, f in futs]
+    finally:
+        if created_lanes and not a.keep_worktrees:
+            for lane in created_lanes:
+                safe, _ = is_lane_clean_and_safe(lane)
+                if safe:
+                    remove_swarm_worktree(lane, "swarm auto-cleanup")
+
+    ok = [(nm, cwd, r) for nm, cwd, r in answers if r["ok"]]
+    outdir = Path(os.environ.get("XDG_STATE_HOME", str(HOME / ".local" / "state"))) / "swarm"
+    outdir.mkdir(parents=True, exist_ok=True)
+    path = outdir / f"{stamp}.md"
+    body = "\n\n".join(
+        f"## {nm} ({r['secs']}s){'' if r['ok'] else ' FAILED'}\n{r['text']}"
+        for nm, _, r in answers
+    )
+    merged = ""
+    if not a.each and len(ok) >= 2:
+        mr = run_claude(
+            f"QUESTION: {a.question}\n\n" + "\n\n".join(f"ANSWER ({nm}):\n{r['text']}" for nm, _, r in ok),
+            MERGE, [], a.dir, 120, model,
+        )
+        merged = mr["text"] if mr["ok"] else ""
+        answers.append(("merge", a.dir, mr))
+
+    cost = sum(r["cost"] for _, _, r in answers)
+    header = a.each or a.question
+    path.write_text(f"# swarm {stamp}\n\nPROMPT: {header}\n\n## merged\n{merged}\n\n{body}\n")
+
+    if a.json:
+        print(json.dumps({
+            "prompt": header,
+            "model": model,
+            "ok": len(ok),
+            "total": len(jobs),
+            "cost_usd": round(cost, 4),
+            "log": str(path),
+            "merged": merged,
+            "answers": [
+                {"name": nm, "cwd": cwd, "ok": r["ok"], "secs": r["secs"], "cost_usd": r["cost"], "text": r["text"]}
+                for nm, cwd, r in answers if nm != "merge"
+            ],
+        }, indent=2))
+    else:
+        print(f"swarm: {len(ok)} of {len(jobs)} answered, ${cost:.3f}, full answers: {path}")
+        for nm, _, r in answers:
+            if nm == "merge":
+                continue
+            v = next((l for l in r["text"].splitlines() if l.startswith("VERDICT")), r["text"].splitlines()[0] if r["text"] else "")
+            print(f"- {nm}: {v[:200]}" if r["ok"] else f"- {nm}: FAILED ({r['text'][:120]})")
+        print()
+        print(body if (a.raw or a.each) else (merged or (ok[0][2]["text"] if ok else "no answers")))
+    return 0 if len(ok) * 2 >= len(jobs) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.verdict.crate.given use any_failed-given, met-given, all_met-given, main-given
+from Rattle.verdict.specs use any_failed as failed_in, met as met_in, all_met as met_all
+from native.List use drop
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌, ◌≡◌
+
+-- The scans go from the end: what is seen is the answer for what is left of the list.
+abbrev pub any_failed {𝓁} : any_failed-given {𝓁, _}
+any_failed = record {
+  loop-i = λ now. (now.i ≤ length now.marks.now) × (now.seen ≡ failed_in (drop now.i now.marks.now));
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub met {𝓁} : met-given {𝓁, _}
+met = record {
+  loop-i = λ now. (now.i ≤ length now.marks.now) × (now.seen ≡ met_in (drop now.i now.answers.now) (drop now.i now.marks.now) now.need now.named);
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub all_met {𝓁} : all_met-given {𝓁, _}
+all_met = record {
+  loop-g = λ now. (now.g ≤ now.many) × (now.good ≡ met_all now.answers.now now.marks.now now.g now.named);
+  loop-g-measure = λ now. now.many - now.g;
+}
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record {
+  loop-at = λ now. now.at ≤ length now.bytes;
+}

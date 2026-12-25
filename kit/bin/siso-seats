@@ -1,0 +1,1184 @@
+#!/usr/bin/env python3
+"""siso-seats: single-folder atomic symlink delivery for SISO agent seats (Linux & macOS)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+# What a release takes from the private overlay (factory/overlay), so that the hooks and this tool find it beside them on
+# every machine. kit-hooks.json is read by hooks/lib/overlay.mjs, kit-seats.json here. The public copy has neither.
+OVERLAY_FILES = ("kit-hooks.json", "kit-seats.json")
+OVERLAY_OFF = {"", "0", "false", "none", "off", "/dev/null"}
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+KEEP_RELEASES = 5
+UNSURE_LIMIT_S = 1800  # a check that cannot finish for this long is reported as a failure
+SKILL_HOMES = (
+    ".agents/skills",
+    ".codex/skills",
+    ".claude/skills",
+    ".claude-siso/skills",
+    ".config/claude-siso-3/skills",
+    ".gemini/config/skills",
+    ".gemini/skills",
+    ".claude-personal/skills",
+    ".hermes/skills",
+)
+ALWAYS_SKILLS = {".agents/skills", ".claude/skills", ".gemini/config/skills"}
+NEVER_TOUCH = {"settings.json", "config.toml", "hooks.json", "auth.json", ".credentials.json"}  # never made a link
+KIT_HOOKS = ".siso/agent-hooks/0.1.0"  # where a seat's settings call a hook of ours
+MOD_DIRS = "CLAUDE_CODE_PLUGIN_DIRS"  # the folders Claude Code loads a mod from, colon between them
+SEAT_GLOBS = (
+    ".claude-siso",
+    ".claude-personal",
+    ".config/claude-*",
+    ".config/siso-seat-hub/*",
+    ".t3/userdata/providers/antigravity/*",
+)
+
+
+class SeatsError(RuntimeError):
+    """Hard refusal (invalid input, forbidden seat, non-main/ahead checkout)."""
+
+
+class BrokenRelease(SeatsError):
+    """Proven defect in a candidate release (missing file, bad link, failing hook)."""
+
+
+class CouldNotTell(RuntimeError):
+    """Transient or environmental uncertainty (timeout, busy machine, offline)."""
+
+
+def utc_stamp() -> str:
+    return datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
+
+
+def detect_machine(override: str | None) -> str:
+    """Which of kit/text/machines this machine reads: a Linux laptop, an Apple silicon Mac, or the worker, any other Mac.
+    The private overlay may have the worker under a name of its own."""
+    worker = seat_rules().get("worker_machine") or "worker"
+    machine = override or os.environ.get("SISO_MACHINE")
+    if machine in ("laptop", "mini", worker):
+        return machine
+    if machine:
+        raise SeatsError(f"unknown machine profile: {machine}")
+    if platform.system() == "Linux":
+        return "laptop"
+    if platform.machine().lower() in ("arm64", "aarch64"):
+        return "mini"
+    return worker
+
+
+def seat_rules() -> dict:
+    """kit-seats.json of the private overlay: `forbidden`, a pattern for the seats of other houses, which this tool never
+    touches, `skill_homes`, more folders of skills, and `worker_machine`, see detect_machine. {} where there is no overlay, and
+    a refusal where it cannot be read: without it another house's seat looks like ours. The folders are the ones
+    hooks/lib/overlay.mjs looks in."""
+    chosen = os.environ.get("SISO_OVERLAY")
+    if chosen is None:
+        kit = Path(__file__).resolve().parents[1]
+        folders = [kit / "overlay", kit.parent / "factory/overlay", Path.home() / ".config/siso/overlay",
+                   Path.home() / "Projects/siso-os/factory/overlay"]
+    elif chosen.strip().lower() in OVERLAY_OFF:
+        folders = []
+    else:
+        at = Path(chosen.strip()).expanduser()
+        folders = [at / "factory/overlay", at]
+    for folder in folders:
+        try:
+            rules = json.loads((folder / "kit-seats.json").read_text("utf-8"))
+            re.compile(rules.get("forbidden") or "")
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError, AttributeError, TypeError, re.error) as exc:
+            raise SeatsError(f"refused: the private overlay {folder / 'kit-seats.json'} cannot be read: {exc}") from exc
+        return rules
+    return {}
+
+
+def is_forbidden(path: Path | str) -> bool:
+    pattern = seat_rules().get("forbidden")
+    if not pattern:
+        return False
+    if re.search(pattern, str(path), re.IGNORECASE):
+        return True
+    try:
+        return bool(re.search(pattern, str(Path(path).resolve()), re.IGNORECASE))
+    except OSError:
+        return False
+
+
+def git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_cmd(
+    cmd: list[str],
+    cwd: Path | None = None,
+    timeout: float = 30.0,
+    input_text: str | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        check=False,
+        cwd=str(cwd) if cwd else None,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        env=git_env(extra_env),
+        timeout=timeout,
+    )
+
+
+def git(
+    *args: str,
+    cwd: Path | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    timeout = float(os.environ.get("SISO_SEATS_GIT_TIMEOUT", "30"))
+    try:
+        res = run_cmd(["git", *args], cwd=cwd, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise CouldNotTell(f"git {args[0]} timed out/unavailable: {exc}") from exc
+    if check and res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()[:160]
+        raise SeatsError(f"git {args[0]} failed: {detail}")
+    return res
+
+
+def resolve_checkout_head(source: str) -> str:
+    """Return HEAD SHA of a tested local checkout on main, never reading working files."""
+    if not (Path(source) / ".git").exists():
+        raise SeatsError(f"no checkout at {source}")
+    repo = str(Path(source).resolve())
+    sym = git("-C", repo, "symbolic-ref", "--short", "HEAD", check=False)
+    branch = sym.stdout.strip() if sym.returncode == 0 else None
+    if branch is not None and branch != "main":
+        raise SeatsError(f"refused: checkout {source} is on branch {branch}, not main")
+
+    head = git("-C", repo, "rev-parse", "HEAD").stdout.strip()
+    if not SHA_RE.match(head):
+        raise SeatsError(f"refused: invalid HEAD in checkout {source}")
+
+    origin_ref = git("-C", repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/main", check=False)
+    if origin_ref.returncode == 0:
+        if origin_ref.stdout.strip() == head:
+            return head  # level with origin/main: nothing to compare
+        counts = git("-C", repo, "rev-list", "--left-right", "--count", "HEAD...refs/remotes/origin/main")
+        parts = counts.stdout.strip().split()
+        if len(parts) == 2 and int(parts[0]) > 0:
+            raise SeatsError(f"refused: checkout {source} is {parts[0]} commit(s) ahead of origin/main")
+        if branch is None:
+            anc = git(
+                "-C", repo, "merge-base", "--is-ancestor", head, "refs/remotes/origin/main", check=False
+            )
+            if anc.returncode != 0:
+                raise SeatsError(f"refused: detached HEAD {head[:12]} is not on origin/main")
+    elif branch is None:
+        raise SeatsError(f"refused: checkout {source} has detached HEAD with no origin/main")
+    return head
+
+
+def atomic_symlink(target: Path, link: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link.parent / f".{link.name}.tmp-{os.getpid()}"
+    if os.path.lexists(tmp):
+        tmp.unlink()
+    os.symlink(str(target), str(tmp))
+    os.replace(str(tmp), str(link))
+
+
+def write_json_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, str(path))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def read_json(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def release_sha(link: Path) -> str | None:
+    if not link.is_symlink():
+        return None
+    sha_file = link / ".release-sha"
+    if sha_file.is_file():
+        return sha_file.read_text("utf-8").strip()
+    name = Path(os.readlink(link)).name
+    return name if SHA_RE.match(name) else None
+
+
+def save_state(
+    kit_root: Path,
+    sha: str | None,
+    verdict: str,
+    reason: str = "",
+    last_rollback: dict | None = None,
+    unsure_since: float | None = None,
+) -> None:
+    payload = {"sha": sha, "verdict": verdict, "reason": reason, "last_rollback": last_rollback}
+    if unsure_since:
+        payload["unsure_since"] = unsure_since
+    write_json_atomic(kit_root / "state.json", payload)
+
+
+def lock_readonly(root: Path, include_root: bool = True) -> None:
+    """Remove write bits on all real files and dirs inside a release (never follows symlinks)."""
+    entries = sorted(root.rglob("*"), reverse=True)
+    targets = [*entries, root] if include_root else entries
+    for item in targets:
+        if item.is_symlink():
+            continue
+        mode = stat.S_IMODE(item.lstat().st_mode)
+        if item.is_dir():
+            os.chmod(item, 0o555)
+        else:
+            os.chmod(item, mode & ~0o222)
+
+
+def load_manifest(kit_root: Path) -> dict:
+    return read_json(kit_root / "manifest.json") or {
+        "schema": "siso.seats-manifest/1",
+        "backup_dir": f"backups/{utc_stamp()}",
+        "entries": {},
+    }
+
+
+def rmtree_readonly(root: Path) -> None:
+    """Remove a directory tree whose files and directories may be read-only."""
+    if not os.path.lexists(root):
+        return
+    if root.is_symlink():
+        root.unlink()
+        return
+    for dirpath, _, filenames in os.walk(root, topdown=True, followlinks=False):
+        dpath = Path(dirpath)
+        os.chmod(dpath, 0o700)
+        for name in filenames:
+            fpath = dpath / name
+            if not fpath.is_symlink():
+                os.chmod(fpath, 0o600)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def find_external_skills(source: str, commit: str, home: Path) -> dict[str, str]:
+    """Skills other repos own: name -> the first folder that holds it on this machine."""
+    shown = git("-C", str(Path(source).resolve()), "show", f"{commit}:kit/skills-external.json", check=False)
+    if shown.returncode != 0:
+        return {}
+    try:
+        items = json.loads(shown.stdout).get("skills", [])
+    except ValueError as exc:
+        raise BrokenRelease(f"invalid skills-external.json: {exc}") from exc
+    found: dict[str, str] = {}
+    for item in items:
+        for raw in [item["path"], *item.get("fallbacks", [])]:
+            folder = home / raw[2:] if raw.startswith("~/") else Path(raw)
+            if (folder / "SKILL.md").is_file():
+                found[item["name"]] = str(folder)
+                break
+    return found
+
+
+def overlay_blobs(source: str, commit: str) -> dict[str, str]:
+    """The overlay files a commit has for a release: name -> git object."""
+    paths = [f"factory/overlay/{name}" for name in OVERLAY_FILES]
+    listed = git("-C", str(Path(source).resolve()), "ls-tree", "--full-tree", commit, *paths).stdout
+    return {Path(path).name: sha for _mode, _kind, sha, path in (line.split(None, 3) for line in listed.splitlines())}
+
+
+def plan_release(source: str, commit: str, machine: str, home: Path) -> tuple[str, dict[str, str]]:
+    """Name the release a commit would give here, and find the outside skills it links to.
+
+    The name comes from the content, so a commit that leaves the kit alone never makes a new release,
+    and a changed overlay file, or a skill that appears or disappears in another repo, does.
+    """
+    tree = git("-C", str(Path(source).resolve()), "rev-parse", "--verify", "-q", f"{commit}:kit", check=False)
+    if tree.returncode != 0:
+        raise BrokenRelease("commit has no kit/ directory")
+    external = find_external_skills(source, commit, home)
+    overlay = sorted(overlay_blobs(source, commit).items())
+    content = json.dumps([tree.stdout.strip(), machine, sorted(external.items()), *([overlay] if overlay else [])])
+    return hashlib.sha256(content.encode()).hexdigest()[:40], external
+
+
+def extract_kit_from_checkout(source: str, sha: str, tip: str, stage: Path) -> None:
+    """Extract kit/ directly from git objects at sha (never touches working files)."""
+    repo = str(Path(source).resolve())
+    if sha != tip and git("-C", repo, "merge-base", "--is-ancestor", sha, tip, check=False).returncode != 0:
+        raise SeatsError(f"refused: commit {sha} is not on main")
+    timeout = float(os.environ.get("SISO_SEATS_GIT_TIMEOUT", "30"))
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "archive", "--format=tar", f"{sha}:kit"],
+            check=False,
+            capture_output=True,
+            env=git_env(),
+            timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise CouldNotTell(f"git archive timed out/unavailable: {exc}") from exc
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()[:140]
+        if "not a valid object name" in err:
+            raise BrokenRelease("commit has no kit/ directory")
+        raise BrokenRelease(f"git archive failed: {err}")
+
+    stage_resolved = stage.resolve()
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+        for member in tf.getmembers():
+            dest = (stage / member.name).resolve()
+            if not dest.is_relative_to(stage_resolved):
+                raise BrokenRelease(f"unsafe archive member: {member.name}")
+            if member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+            elif member.issym():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(member.linkname, dest)
+            elif member.isfile() and (src_fh := tf.extractfile(member)) is not None:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(src_fh.read())
+                if member.mode & 0o111:
+                    os.chmod(dest, 0o755)
+
+
+def add_overlay(source: str, commit: str, stage: Path) -> None:
+    """The hooks run from the release and never see the repo, so what they know of our partners' houses goes along."""
+    for name, sha in overlay_blobs(source, commit).items():
+        (stage / "overlay").mkdir(exist_ok=True)
+        (stage / "overlay" / name).write_text(git("-C", str(Path(source).resolve()), "cat-file", "blob", sha).stdout, "utf-8")
+
+
+def link_external_skills(stage: Path, external: dict[str, str]) -> None:
+    for name, folder in external.items():
+        dst = stage / "skills" / name
+        if not os.path.lexists(dst):
+            os.symlink(folder, str(dst))
+
+
+def stage_release(
+    kit_root: Path,
+    source: str,
+    commit: str,
+    tip: str,
+    machine: str,
+    name: str,
+    external: dict[str, str],
+) -> Path:
+    """Build the named release from a commit, or return it if it is already here."""
+    releases = kit_root / "releases"
+    releases.mkdir(parents=True, exist_ok=True)
+    for stale in releases.glob(".staging-*"):
+        rmtree_readonly(stale)
+    final = releases / name
+    if (final / ".release-sha").is_file():
+        return final
+
+    stage = releases / f".staging-{name[:12]}-{os.getpid()}"
+    try:
+        stage.mkdir(parents=True)
+        extract_kit_from_checkout(source, commit, tip, stage)
+        add_overlay(source, commit, stage)
+
+        core_path = stage / "text/core.md"
+        mach_path = stage / "text/machines" / f"{machine}.md"
+        if not core_path.is_file() or not mach_path.is_file():
+            raise BrokenRelease(f"missing seat text for {machine}")
+        core_text = core_path.read_text("utf-8").strip()
+        mach_text = mach_path.read_text("utf-8").strip()
+        if not core_text or not mach_text:
+            raise BrokenRelease(f"empty seat text for {machine}")
+        (stage / "seat.md").write_text(f"{core_text}\n\n{mach_text}\n", "utf-8")
+        (stage / ".release-sha").write_text(f"{name}\n", "utf-8")
+        (stage / ".commit").write_text(f"{commit}\n", "utf-8")
+        link_external_skills(stage, external)
+        # Lock children before rename, then lock final dir after rename (macOS rename(2) rejects 0555 source dir).
+        lock_readonly(stage, include_root=False)
+        if final.exists():
+            rmtree_readonly(stage)
+        else:
+            os.replace(str(stage), str(final))
+            os.chmod(final, 0o555)
+        return final
+    except Exception:
+        rmtree_readonly(stage)
+        raise
+
+
+def claude_mods(manifest: dict) -> list[str]:
+    return manifest.get("profiles", {}).get("claude", {}).get("mods", [])
+
+
+def check_release_files(rel_dir: Path) -> tuple[str, str, list[dict]]:
+    for req in ("seat.md", "text/owner.md", "hooks/hooks.manifest.json", "bin/siso-seats"):
+        path = rel_dir / req
+        try:
+            if not path.is_file() or not path.read_bytes():
+                return ("broken", f"missing or empty {req}", [])
+        except OSError as exc:
+            return ("broken", f"unreadable {req}: {exc.strerror}", [])
+
+    skills_dir = rel_dir / "skills"
+    has_skill = skills_dir.is_dir() and any(
+        (d / "SKILL.md").is_file() for d in skills_dir.iterdir() if d.is_dir()
+    )
+    if not has_skill:
+        return ("broken", "skills/ has no valid SKILL.md", [])
+
+    hooks = read_json(rel_dir / "hooks/hooks.manifest.json").get("hooks") or []
+    if not hooks:
+        return ("broken", "invalid or empty hooks.manifest.json", [])
+    for name in OVERLAY_FILES:
+        path = rel_dir / "overlay" / name
+        if path.is_file() and not (isinstance(rules := read_json(path), dict) and rules):
+            return ("broken", f"invalid overlay/{name}", [])
+        if path.is_file():
+            hooks = hooks + rules.get("manifest_hooks", [])
+    for mod in claude_mods(read_json(rel_dir / "hooks/hooks.manifest.json")):
+        if not (rel_dir / "hooks" / mod / ".claude-plugin/plugin.json").is_file():
+            return ("broken", f"missing mod {mod}", [])
+    return ("ok", "", hooks)
+
+
+def check_hooks(home: Path, rel_dir: Path, hooks: list[dict]) -> tuple[str, str]:
+    node = os.environ["SISO_SEATS_NODE"] if "SISO_SEATS_NODE" in os.environ else shutil.which("node")
+    timeout = float(os.environ.get("SISO_SEATS_CHECK_TIMEOUT", "5"))
+
+    def node_run(*args: str, **kwargs) -> subprocess.CompletedProcess:
+        """A hook that runs over gets one longer try: a busy machine is not a broken hook."""
+        try:
+            return run_cmd([node, *args], timeout=timeout, **kwargs)
+        except subprocess.TimeoutExpired:
+            return run_cmd([node, *args], timeout=timeout * 6, **kwargs)
+
+    for hook in hooks:
+        hook_file = rel_dir / "hooks" / hook["file"]
+        if not hook_file.is_file() or not os.access(hook_file, os.R_OK):
+            return ("broken", f"missing or unreadable hook {hook['file']}")
+        if not node:
+            return ("could-not-tell", "node not found; hook checks skipped")
+        if hook_file.suffix != ".mjs":
+            continue
+        try:
+            # Node parses the whole file before it runs a line, so this also catches a hook with a syntax error.
+            probe = node_run(str(hook_file), input_text="{broken", extra_env={"HOME": str(home)})
+            if probe.returncode != 0:
+                why = next((f": {line[:120]}" for line in probe.stderr.splitlines() if re.match(r"\w*Error\b", line)), "")
+                return ("broken", f"hook self-check failed in {hook['file']} (exit {probe.returncode}){why}")
+            # With an overlay it cannot read, this one refuses every command. That release must not reach a seat.
+            if hook.get("id") == "merge-guard":
+                asked = json.dumps({"tool_name": "Bash", "tool_input": {"command": "true"}})
+                said = node_run(str(hook_file), input_text=asked, extra_env={"HOME": str(home)}).stdout.strip()
+                if said:
+                    return ("broken", f"{hook['file']} refuses a harmless command: {said[:300]}")
+        except subprocess.TimeoutExpired:
+            return ("could-not-tell", f"hook check timed out ({hook['file']})")
+        except OSError as exc:
+            return ("could-not-tell", f"cannot run node ({exc.strerror or exc})")
+    return ("ok", "")
+
+
+def find_bad_link(home: Path, kit_root: Path, rel_dir: Path) -> str:
+    """Name the first seat link that does not lead into this release, or return an empty string."""
+    release = rel_dir.resolve()
+    current = kit_root / "current"
+    if not current.is_symlink() or current.resolve() != release:
+        return "current symlink mismatch"
+    for rel, rec in read_json(kit_root / "manifest.json").get("entries", {}).items():
+        dst = home / rel
+        kind = rec.get("kind")
+        if kind not in ("link", "external-link") or not os.path.lexists(dst.parent):
+            continue
+        if kind == "external-link":
+            if not (dst.is_symlink() and dst.exists()):
+                return f"bad link ~/{rel}"
+        elif not (dst.is_symlink() and dst.exists() and dst.resolve().is_relative_to(release)):
+            return f"bad link ~/{rel}"
+    return ""
+
+
+def after_check(
+    home: Path,
+    kit_root: Path,
+    rel_dir: Path,
+    check_links: bool = True,
+) -> tuple[str, str]:
+    """Check files, links and hooks only (never starts a harness or model)."""
+    verdict, reason, hooks = check_release_files(rel_dir)
+    if verdict != "ok":
+        return (verdict, reason)
+    if check_links and (bad_link := find_bad_link(home, kit_root, rel_dir)):
+        return ("broken", bad_link)
+    return check_hooks(home, rel_dir, hooks)
+
+
+def prune_releases(kit_root: Path) -> None:
+    releases = kit_root / "releases"
+    if not releases.is_dir():
+        return
+    keep = {sha for lk in (kit_root / "current", kit_root / "previous") if (sha := release_sha(lk))}
+    dirs = [d for d in releases.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    dirs.sort(key=lambda d: d.stat().st_mtime_ns, reverse=True)
+    for old in dirs[KEEP_RELEASES:]:
+        if old.name not in keep:
+            rmtree_readonly(old)
+
+
+def discover_links(
+    home: Path,
+    kit_root: Path,
+    extra_seats: list[str],
+) -> tuple[list[tuple[str, Path]], list[str]]:
+    cur = kit_root / "current"
+    links: dict[str, Path] = {
+        KIT_HOOKS: cur / "hooks",
+        ".siso/seat-hooks": cur / "hooks/hooks",
+        ".siso/agent-stack/profile/owner.md": cur / "text/owner.md",
+        ".claude/CLAUDE.md": cur / "seat.md",
+        ".claude/agents": cur / "agents/claude",
+        ".codex/AGENTS.md": cur / "seat.md",
+        ".codex/agents": cur / "agents/codex",
+        ".gemini/GEMINI.md": cur / "seat.md",
+        ".gemini/AGENTS.md": cur / "seat.md",
+    }
+    seat_limits = home / "Projects/siso/agents/harness/seat-limits"
+    if (seat_limits / "seat-limits.mjs").is_file():
+        links[".siso/agent-stack/seat-limits"] = seat_limits
+    skill_homes = [
+        rel
+        for rel in (*SKILL_HOMES, *seat_rules().get("skill_homes", []))
+        if not is_forbidden(home / rel) and (rel in ALWAYS_SKILLS or os.path.lexists(home / rel))
+    ]
+    seats = [path for pat in SEAT_GLOBS for path in sorted(home.glob(pat))]
+    for raw in extra_seats:
+        path = home / raw[2:] if raw.startswith("~/") else Path(raw)
+        if is_forbidden(path):
+            raise SeatsError(f"refused: another house's seat is forbidden: {raw}")
+        seats.append(path)
+
+    for seat_dir in seats:
+        if not seat_dir.is_dir() or is_forbidden(seat_dir):
+            continue
+        rel_sd = seat_dir.relative_to(home).as_posix()
+        name = seat_dir.name.lower()
+        if "antigravity" in rel_sd:
+            links[f"{rel_sd}/GEMINI.md"] = cur / "seat.md"
+            links[f"{rel_sd}/AGENTS.md"] = cur / "seat.md"
+        elif "codex" in name:
+            links[f"{rel_sd}/AGENTS.md"] = cur / "seat.md"
+        elif "claude" in name:
+            links[f"{rel_sd}/CLAUDE.md"] = cur / "seat.md"
+            if os.path.lexists(seat_dir / "agents"):
+                links[f"{rel_sd}/agents"] = cur / "agents/claude"
+            skills_rel = f"{rel_sd}/skills"
+            if os.path.lexists(seat_dir / "skills") and skills_rel not in skill_homes:
+                skill_homes.append(skills_rel)
+    return list(links.items()), skill_homes
+
+
+def move_to_backup(
+    kit_root: Path,
+    dst: Path,
+    rel: str,
+    manifest: dict,
+    kind: str,
+    backup_base: str,
+) -> str:
+    bak_rel = f"{backup_base}/{rel}"
+    if os.path.lexists(kit_root / bak_rel):
+        bak_rel = f"{bak_rel}.dup-{os.getpid()}"
+    bak_path = kit_root / bak_rel
+    bak_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(dst), str(bak_path))
+    if rel not in manifest["entries"]:
+        manifest["entries"][rel] = {"backup": bak_rel, "kind": kind}
+        write_json_atomic(kit_root / "manifest.json", manifest)
+    return bak_rel
+
+
+def collect_replaced_agents(dst: Path, rel: str, target: Path, bak_base: str) -> list[str]:
+    if not dst.is_dir() or dst.is_symlink() or not target.is_dir():
+        return []
+    replaced = []
+    for entry in sorted(dst.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        kit_entry = target / entry.name
+        if not kit_entry.exists():
+            replaced.append(f"{rel}/{entry.name} -> {bak_base}/{entry.name}")
+        elif (
+            entry.is_file()
+            and not entry.is_symlink()
+            and kit_entry.is_file()
+            and entry.read_bytes() != kit_entry.read_bytes()
+        ):
+            replaced.append(f"{rel}/{entry.name} (modified) -> {bak_base}/{entry.name}")
+    return replaced
+
+
+def link_managed_path(
+    home: Path,
+    kit_root: Path,
+    rel: str,
+    target: Path,
+    manifest: dict,
+    known_skills: set[str] | None,
+    reports: dict[str, list[str]],
+    is_update: bool,
+) -> bool:
+    dst = home / rel
+    if dst.name in NEVER_TOUCH or is_forbidden(dst):
+        raise SeatsError(f"refused protected path: {rel}")
+    try:
+        if dst.is_symlink() and (Path(os.readlink(dst)) == target or dst.resolve() == target.resolve()):
+            return False
+    except OSError:
+        pass
+
+    kind = "link" if target.is_relative_to(kit_root) else "external-link"
+    was_managed = rel in manifest["entries"]
+    is_drift = is_update and was_managed
+    backup_base = f"backups/{utc_stamp()}-drift" if is_drift else manifest["backup_dir"]
+    bak_rel = None
+    if os.path.lexists(dst):
+        if known_skills is not None and dst.is_dir() and not dst.is_symlink():
+            for entry in sorted(dst.iterdir()):
+                if (
+                    not entry.name.startswith(".")
+                    and entry.name != "synced"
+                    and entry.name not in known_skills
+                ):
+                    reports["unknown"].append(f"{rel}/{entry.name} -> {backup_base}/{rel}/{entry.name}")
+        if rel.endswith("/agents"):
+            reports["agents"].extend(
+                collect_replaced_agents(dst, rel, target.resolve(), f"{backup_base}/{rel}")
+            )
+        bak_rel = move_to_backup(kit_root, dst, rel, manifest, kind, backup_base)
+    elif not was_managed:
+        manifest["entries"][rel] = {"backup": None, "kind": kind}
+        write_json_atomic(kit_root / "manifest.json", manifest)
+
+    atomic_symlink(target, dst)
+    if is_drift:
+        note = f"~/{rel} -> {bak_rel}" if bak_rel else f"~/{rel} (missing link restored)"
+        reports["drift"].append(note)
+    elif is_update and not was_managed:
+        reports["new_seats"].append(f"~/{rel}")
+    return True
+
+
+def sync_seats(
+    home: Path,
+    kit_root: Path,
+    final: Path,
+    manifest: dict,
+    extra_seats: list[str],
+    is_update: bool = False,
+    fail_after: int = 0,
+) -> tuple[int, dict[str, list[str]]]:
+    ext = read_json(final / "skills-external.json")
+    known_skills = (
+        {d.name for d in (final / "skills").iterdir() if not d.name.startswith(".")}
+        | {s["name"] for s in ext.get("skills", [])}
+        | set(ext.get("replaced", []))
+    )
+    links, skill_homes = discover_links(home, kit_root, extra_seats)
+    reports: dict[str, list[str]] = {"unknown": [], "agents": [], "drift": [], "new_seats": []}
+    changed = 0
+
+    for rel, target in links:
+        if link_managed_path(home, kit_root, rel, target, manifest, None, reports, is_update):
+            changed += 1
+            if fail_after and changed >= fail_after:
+                raise SeatsError("simulated mid-install interruption")
+
+    cur = kit_root / "current"
+    for rel in skill_homes:
+        if rel == ".codex/skills":
+            codex_dir = home / rel
+            if codex_dir.is_dir() and not codex_dir.is_symlink():
+                for entry in sorted(codex_dir.iterdir()):
+                    if entry.name.startswith("."):
+                        continue
+                    bak_rel = move_to_backup(
+                        kit_root,
+                        entry,
+                        f"{rel}/{entry.name}",
+                        manifest,
+                        "codex-entry",
+                        manifest["backup_dir"],
+                    )
+                    changed += 1
+                    if entry.name not in known_skills:
+                        reports["unknown"].append(f"{rel}/{entry.name} -> {bak_rel}")
+        elif link_managed_path(
+            home, kit_root, rel, cur / "skills", manifest, known_skills, reports, is_update
+        ):
+            changed += 1
+
+    write_json_atomic(kit_root / "manifest.json", manifest)
+    return changed, reports
+
+
+def merge_hooks(events: dict, profile: dict, files: dict[str, str], home: Path) -> dict:
+    """A seat's hooks with the manifest's lines in them. Of what is there, only a kit line that the manifest now writes
+    differently, or whose file is gone, goes."""
+    want: list[tuple[str, dict]] = []
+    for event, rows in profile.get("events", {}).items():
+        for row in rows:
+            command = " ".join([f"node '{home / KIT_HOOKS / files[row['hook']]}'", *(f"'{a}'" for a in row.get("args", []))])
+            line = {"type": "command", "command": command, **{k: row[k] for k in ("if", "timeout") if k in row}}
+            matcher = {"matcher": row["matcher"]} if "matcher" in row else {}
+            flat = profile.get("format") == "antigravity" and not matcher
+            want.append((event, line if flat else {**matcher, "hooks": [line]}))
+    ours = {(event, files[row["hook"]]) for event, rows in profile.get("events", {}).items() for row in rows}
+
+    def goes(event: str, line: dict) -> bool:
+        found = re.search(re.escape(KIT_HOOKS) + r"/([\w./-]+)", str(line.get("command", "")))
+        return bool(found) and ((event, found[1]) in ours or not (home / KIT_HOOKS / found[1]).is_file())
+
+    out: dict[str, list] = {}
+    for event, groups in events.items():
+        kept = []
+        for group in groups:
+            lines = group.get("hooks", [group])
+            left = [line for line in lines if not goes(event, line)]
+            if (event, group) in want or len(left) == len(lines):
+                kept.append(group)
+            elif left:
+                kept.append({**group, "hooks": left})
+        if kept or not groups:
+            out[event] = kept
+    for event, group in want:
+        if group not in out.setdefault(event, []):
+            out[event].append(group)
+    return out
+
+
+def merge_mods(env: dict, mods: list[str], home: Path) -> dict:
+    """A Claude seat's env with the kit's mods on its list of plugin folders. A folder of the seat's own stays."""
+    now = [d for d in env.get(MOD_DIRS, "").split(":") if d]
+    want = [d for d in now if not d.startswith(f"{home / KIT_HOOKS}/")] + [str(home / KIT_HOOKS / mod) for mod in mods]
+    if want == now:
+        return env
+    rest = {k: v for k, v in env.items() if k != MOD_DIRS}
+    return {**rest, MOD_DIRS: ":".join(want)} if want else rest
+
+
+def switch_on_hooks(home: Path, kit_root: Path, manifest: dict, write: bool = True) -> list[str]:
+    """Put the manifest's hooks and mods into the settings of every Claude and Antigravity seat, and name the files that needed it. The
+    links bring a hook's file to a seat; until 23 Dec 2026 nothing here made the seat run it. A file that is missing or
+    does not parse is left alone. So is Codex's: Codex runs a new hook only after a person approves it."""
+    files = {h["id"]: h["file"] for h in manifest.get("hooks", [])}
+    profiles = manifest.get("profiles", {})
+    claude = [(home / rel).parent / "settings.json" for rel, _ in discover_links(home, kit_root, [])[0] if rel.endswith("/CLAUDE.md")]
+    seats = [(path, "claude", "hooks") for path in claude]
+    seats.append((home / ".gemini/config/hooks.json", "antigravity", "siso-agent-hooks"))
+    changed: dict[Path, str] = {}
+    for link, name, section in seats:
+        path = link.resolve()
+        data = read_json(path)
+        if not data or path in changed or is_forbidden(path):
+            continue
+        now = data.get(section) or {}
+        events = merge_hooks(now, profiles.get(name, {}), files, home)
+        new = {**data, section: events}
+        env = data.get("env") or {}
+        if name == "claude" and (merged := merge_mods(env, claude_mods(manifest), home)) != env:
+            new["env"] = merged
+        if events == now and new.get("env") == data.get("env"):
+            continue
+        changed[path] = str(link.relative_to(home))
+        if not write:
+            continue
+        backup = kit_root / f"backups/hooks-{utc_stamp()}" / changed[path]
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, backup)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(new, indent=2, ensure_ascii=False) + "\n")
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    return list(changed.values())
+
+
+def print_reports(reports: dict[str, list[str]]) -> None:
+    for item in reports["unknown"]:
+        print(f"UNKNOWN SKILL (backed up, not in kit): {item}")
+    for item in reports["agents"]:
+        print(f"REPLACED AGENT (backed up, not in kit): {item}")
+    for item in reports["drift"]:
+        print(f"REPAIRED DRIFT: {item}")
+    for item in reports["new_seats"]:
+        print(f"LINKED NEW SEAT: {item}")
+
+
+def print_hooks(home: Path, kit_root: Path) -> None:
+    for rel in switch_on_hooks(home, kit_root, read_json(kit_root / "current/hooks/hooks.manifest.json")):
+        print(f"SWITCHED HOOKS: ~/{rel}")
+
+
+def cmd_install(args: argparse.Namespace, home: Path, kit_root: Path, source: str) -> int:
+    machine = detect_machine(args.machine)
+    tip = resolve_checkout_head(source)
+    commit = args.commit or tip
+    if not SHA_RE.match(commit):
+        raise SeatsError(f"invalid commit sha: {commit}")
+
+    sha, external = plan_release(source, commit, machine, home)
+    final = stage_release(kit_root, source, commit, tip, machine, sha, external)
+    verdict, reason = after_check(home, kit_root, final, check_links=False)
+    if verdict == "broken":
+        rmtree_readonly(final)
+        raise BrokenRelease(reason)
+
+    cur = kit_root / "current"
+    prev = kit_root / "previous"
+    old_sha = release_sha(cur)
+    if old_sha and old_sha != sha and (kit_root / "releases" / old_sha).is_dir():
+        atomic_symlink(kit_root / "releases" / old_sha, prev)
+    atomic_symlink(final, cur)
+
+    manifest = load_manifest(kit_root)
+    fail_after = int(os.environ.get("SISO_SEATS_FAIL_AFTER_N_LINKS", "0"))
+    changed, reports = sync_seats(
+        home, kit_root, final, manifest, args.seat, is_update=False, fail_after=fail_after
+    )
+    save_state(kit_root, sha, verdict, reason)
+    prune_releases(kit_root)
+    print_reports(reports)
+    suffix = f" [{reason}]" if reason else ""
+    print(
+        f"installed {sha[:12]} ({machine}, {verdict}): {changed} link(s) updated, "
+        f"{len(reports['unknown'])} unknown skill(s), {len(reports['agents'])} replaced agent(s){suffix}"
+    )
+    return 0
+
+
+def refuse_release(kit_root: Path, bad: str, keep: str, reason: str) -> int:
+    """Remove a broken release, go back to `keep` if agents were already on the bad one, and remember why."""
+    if release_sha(kit_root / "current") != keep:
+        atomic_symlink(kit_root / "releases" / keep, kit_root / "current")
+    rmtree_readonly(kit_root / "releases" / bad)
+    save_state(kit_root, keep, "ok", "", {"from": bad, "to": keep, "reason": reason})
+    print(f"broken: {bad[:12]} ({reason}); staying on {keep[:12]}")
+    return 1
+
+
+def stay_put(kit_root: Path, current: str, reason: str, st: dict) -> int:
+    """Could not tell: agents keep the release they are on, and the next run checks again. Once that has lasted
+    UNSURE_LIMIT_S it exits 1, so the updater reports a machine that is falling behind."""
+    since = st.get("unsure_since") or time.time()
+    save_state(kit_root, current, "could-not-tell", reason, st.get("last_rollback"), since)
+    print(f"could-not-tell: {reason} (staying on {current[:12]}, will check again)")
+    return 1 if time.time() - since > UNSURE_LIMIT_S else 0
+
+
+def recheck_current(home: Path, kit_root: Path, current: str, st: dict) -> int:
+    """Finish a check that an earlier run could not complete."""
+    verdict, reason = after_check(home, kit_root, kit_root / "releases" / current)
+    previous = release_sha(kit_root / "previous")
+    can_go_back = previous and previous != current and (kit_root / "releases" / previous).is_dir()
+    if verdict == "broken" and can_go_back:
+        return refuse_release(kit_root, current, previous, reason)
+    if verdict == "could-not-tell":
+        return stay_put(kit_root, current, reason, st)
+    save_state(kit_root, current, verdict, reason, st.get("last_rollback"))
+    print(f"re-checked {current[:12]}: {verdict}" + (f" ({reason})" if reason else ""))
+    return 1 if verdict == "broken" else 0
+
+
+def cmd_update(args: argparse.Namespace, home: Path, kit_root: Path, source: str) -> int:
+    releases = kit_root / "releases"
+    current = release_sha(kit_root / "current")
+    if not current:
+        raise SeatsError("not installed; run `siso-seats install` first")
+    st = read_json(kit_root / "state.json")
+
+    # Repair drift and link newly created seats first, whatever happens to the new release.
+    repaired = 0
+    if (releases / current).is_dir():
+        manifest = load_manifest(kit_root)
+        repaired, reports = sync_seats(
+            home, kit_root, releases / current, manifest, args.seat, is_update=True
+        )
+        print_reports(reports)
+        print_hooks(home, kit_root)
+
+    machine = detect_machine(args.machine)
+    try:
+        tip = resolve_checkout_head(source)
+        commit = args.commit or tip
+        target, external = plan_release(source, commit, machine, home)
+        if target == current and (releases / current).is_dir():
+            if st.get("sha") != current or st.get("verdict") != "ok":
+                return recheck_current(home, kit_root, current, st)
+            print(f"up to date ({current[:12]})" + (f" ({repaired} link(s) repaired)" if repaired else ""))
+            return 0
+        held = st.get("last_rollback") or {}
+        if held.get("from") == target and not args.commit and not args.retry:
+            print(
+                f"holding {current[:12]} ({target[:12]} was refused: {held['reason']}; "
+                "try again: siso-seats update --retry)"
+            )
+            return 0
+        final = stage_release(kit_root, source, commit, tip, machine, target, external)
+    except CouldNotTell as exc:
+        return stay_put(kit_root, current, str(exc), st)
+
+    # Check everything before agents see it: a run that dies half-way must never leave them on a broken release.
+    verdict, reason = after_check(home, kit_root, final, check_links=False)
+    if verdict == "broken":
+        return refuse_release(kit_root, target, current, reason)
+    if verdict == "could-not-tell":
+        return stay_put(kit_root, current, reason, st)
+
+    atomic_symlink(releases / current, kit_root / "previous")
+    atomic_symlink(final, kit_root / "current")
+    bad_link = find_bad_link(home, kit_root, final)
+    if bad_link:
+        return refuse_release(kit_root, target, current, bad_link)
+    save_state(kit_root, target, verdict, reason)
+    print_hooks(home, kit_root)
+    prune_releases(kit_root)
+    print(f"updated {current[:12]} -> {target[:12]} ({verdict})")
+    return 0
+
+
+def cmd_rollback(_args: argparse.Namespace, home: Path, kit_root: Path, _source: str) -> int:
+    cur = kit_root / "current"
+    prev = kit_root / "previous"
+    prev_sha = release_sha(prev)
+    cur_sha = release_sha(cur)
+    if not prev_sha or not (kit_root / "releases" / prev_sha).is_dir():
+        raise SeatsError("no previous release")
+    verdict, rsn = after_check(home, kit_root, kit_root / "releases" / prev_sha, check_links=False)
+    if verdict == "broken":
+        raise BrokenRelease(f"previous release broken: {rsn}")
+    atomic_symlink(kit_root / "releases" / prev_sha, cur)
+    if cur_sha and (kit_root / "releases" / cur_sha).is_dir():
+        atomic_symlink(kit_root / "releases" / cur_sha, prev)
+    rb = {"from": cur_sha, "to": prev_sha, "reason": "manual rollback"} if cur_sha else None
+    save_state(kit_root, prev_sha, verdict, rsn, rb)
+    print_hooks(home, kit_root)
+    print(f"rolled back {cur_sha[:12] if cur_sha else 'none'} -> {prev_sha[:12]} ({verdict})")
+    return 0
+
+
+def cmd_uninstall(_args: argparse.Namespace, home: Path, kit_root: Path, _source: str) -> int:
+    mfile = kit_root / "manifest.json"
+    if not mfile.is_file():
+        raise SeatsError("nothing to uninstall (no manifest.json)")
+    manifest = read_json(mfile)
+    restored = 0
+    for rel, rec in reversed(list(manifest.get("entries", {}).items())):
+        dst = home / rel
+        if dst.is_symlink() and (str(kit_root) in os.readlink(dst) or rec.get("kind") == "external-link"):
+            dst.unlink()
+        bak = rec.get("backup")
+        if bak and os.path.lexists(kit_root / bak):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(kit_root / bak), str(dst))
+            restored += 1
+        elif not bak:
+            parent = dst.parent
+            while parent != home and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
+
+    switch_on_hooks(home, kit_root, {})  # take out the lines whose file has just gone
+    for meta in (kit_root / "current", kit_root / "previous", mfile, kit_root / "state.json"):
+        if os.path.lexists(meta):
+            meta.unlink()
+    rmtree_readonly(kit_root / "releases")
+    backups = kit_root / "backups"
+    if backups.is_dir():
+        for item in sorted(backups.rglob("*"), reverse=True):
+            if item.is_dir() and not any(item.iterdir()):
+                item.rmdir()
+    print(f"uninstalled: restored {restored} backed-up item(s)")
+    return 0
+
+
+def codex_warnings(home: Path) -> list[str]:
+    warns: list[str] = []
+    codex_seats = [home / ".codex"] + [
+        p for p in sorted(home.glob(".config/siso-seat-hub/*codex*")) if p.is_dir() and not is_forbidden(p)
+    ]
+    for cdir in codex_seats:
+        hooks_json = cdir / "hooks.json"
+        if not hooks_json.is_file():
+            continue
+        label = f"~/{cdir.relative_to(home).as_posix()}"
+        prefix = "" if cdir == home / ".codex" else f"CODEX_HOME={cdir} "
+        cfg_path = cdir / "config.toml"
+        try:
+            cfg = tomllib.loads(cfg_path.read_text("utf-8", errors="ignore")) if cfg_path.is_file() else {}
+        except (OSError, tomllib.TOMLDecodeError):
+            cfg = {}
+        if cfg.get("features", {}).get("hooks") is False:  # Codex has hooks on when the line is missing
+            warns.append(
+                f"CODEX WARN: features.hooks is off in {label}/config.toml\n"
+                f"  Fix: {prefix}codex features enable hooks"
+            )
+            continue
+        state = cfg.get("hooks", {}).get("state") or {}
+        untrusted: list[str] = []
+        for event, groups in (read_json(hooks_json).get("hooks") or {}).items():
+            snake = re.sub(r"([a-z])([A-Z])", r"\1_\2", event).lower()
+            for g_idx, group in enumerate(groups if isinstance(groups, list) else []):
+                hooks = group.get("hooks", []) if isinstance(group, dict) else []
+                for h_idx, hook in enumerate(hooks):
+                    rec = (
+                        state.get(f"{hooks_json}:{snake}:{g_idx}:{h_idx}")
+                        or state.get(f"{hooks_json.resolve()}:{snake}:{g_idx}:{h_idx}")
+                        or {}
+                    )
+                    if not rec.get("trusted_hash") or rec.get("enabled") is False:
+                        untrusted.append(hook.get("command", f"{event}:{g_idx}:{h_idx}"))
+        if untrusted:
+            warns.append(
+                f"CODEX WARN: untrusted hook(s) in {label}: {', '.join(untrusted)}\n"
+                f"  Fix: {prefix}codex  (approve /hooks prompt)"
+            )
+    return warns
+
+
+def cmd_status(args: argparse.Namespace, home: Path, kit_root: Path, _source: str) -> int:
+    cur = kit_root / "current"
+    prev = kit_root / "previous"
+    st = read_json(kit_root / "state.json")
+    cur_sha = release_sha(cur)
+    prev_sha = release_sha(prev)
+    rel_root = kit_root / "releases"
+    rels = (
+        [d.name for d in rel_root.iterdir() if d.is_dir() and not d.name.startswith(".")]
+        if rel_root.is_dir()
+        else []
+    )
+    commit = (cur / ".commit").read_text("utf-8").strip() if (cur / ".commit").is_file() else "none"
+    print(
+        f"current: {cur_sha[:12] if cur_sha else 'none'} (commit {commit[:12]}) | "
+        f"previous: {prev_sha[:12] if prev_sha else 'none'} | releases: {len(rels)}"
+    )
+    reason_suffix = f" ({st['reason']})" if st.get("reason") else ""
+    print(f"check: {st.get('verdict', 'unknown')}{reason_suffix}")
+    last_rb = st.get("last_rollback")
+    if last_rb:
+        rb_from = (last_rb.get("from") or "?")[:12]
+        rb_to = (last_rb.get("to") or "?")[:12]
+        print(f"last rollback: {rb_from} -> {rb_to} ({last_rb.get('reason', '')})")
+
+    bad = 0
+    if not cur_sha or not (cur / "seat.md").is_file():
+        print("FAIL: not installed or broken current symlink")
+        bad += 1
+    else:
+        links, skill_homes = discover_links(home, kit_root, args.seat)
+        expected = [*links, *((s, cur / "skills") for s in skill_homes if s != ".codex/skills")]
+        for rel, target in expected:
+            dst = home / rel
+            if not (dst.is_symlink() and dst.exists() and dst.resolve() == target.resolve()):
+                print(f"DRIFT: ~/{rel} (expected -> {target})")
+                bad += 1
+        for rel in switch_on_hooks(home, kit_root, read_json(cur / "hooks/hooks.manifest.json"), write=False):
+            print(f"DRIFT: ~/{rel} (hooks differ from the kit's; the next `siso-seats update` puts them right)")
+            bad += 1
+    for warn in codex_warnings(home):
+        print(warn)
+    if bad == 0:
+        print("OK: all managed seat links healthy")
+    return 1 if bad else 0
+
+
+def cmd_sizes(_args: argparse.Namespace, home: Path, kit_root: Path, _source: str) -> int:
+    """Each model's instruction file: what an agent reads now, and the file the kit put in the backup when it took over."""
+    def size(path: Path) -> str:
+        if not path.is_file():
+            return "no file"
+        text = path.read_bytes()
+        return f"{len(text.splitlines())} lines, {len(text):,} bytes"
+
+    entries = read_json(kit_root / "manifest.json").get("entries", {})
+    rows = [("file", "now", "before the kit")] + [
+        (f"~/{rel}", size(home / rel), size(kit_root / (entry.get("backup") or "none")))
+        for rel, entry in sorted(entries.items()) if rel.endswith(".md")]
+    for name, now, before in rows:
+        print(f"{name:<{max(len(r[0]) for r in rows)}}  {now:<22}  {before}")
+    print(f"the release before this one: {size(kit_root / 'previous/seat.md')}")
+    return 0
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog="siso-seats", description=__doc__)
+    ap.add_argument("cmd", choices=("install", "update", "rollback", "uninstall", "status", "sizes"))
+    ap.add_argument("--home", default=None)
+    ap.add_argument("--source", default=None)
+    ap.add_argument("--machine", default=None, help="laptop, mini or the worker's name (default: what this machine is)")
+    ap.add_argument("--commit", default=None)
+    ap.add_argument("--retry", action="store_true")
+    ap.add_argument("--seat", action="append", default=[])
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    home = Path(args.home or os.environ.get("HOME", str(Path.home()))).resolve()
+    source = args.source or os.environ.get("SISO_SEATS_SOURCE") or str(home / "Projects/siso-os")
+    kit_root = home / ".siso/kit"
+    if args.cmd in ("status", "sizes"):
+        return (cmd_status if args.cmd == "status" else cmd_sizes)(args, home, kit_root, source)
+    kit_root.mkdir(parents=True, exist_ok=True)
+    handlers = {
+        "install": cmd_install,
+        "update": cmd_update,
+        "rollback": cmd_rollback,
+        "uninstall": cmd_uninstall,
+    }
+    with (kit_root / ".lock").open("a") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        return handlers[args.cmd](args, home, kit_root, source)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except CouldNotTell as exc:
+        print(f"siso-seats: could-not-tell: {exc}", file=sys.stderr)
+        sys.exit(2)
+    except SeatsError as exc:
+        print(f"siso-seats: {exc}", file=sys.stderr)
+        sys.exit(1)

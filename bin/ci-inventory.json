@@ -1,0 +1,19 @@
+{
+  "schema": "siso.ci-inventory/1",
+  "about": "Every test-named file in this repo must run in bin/ci-run or be listed here (a private one in factory/overlay/ci-inventory.json) with an owner and a reason (FD-47). bin/ci-run fails on an unlisted test it does not run, and on any entry here that is stale (file gone, or ci-run already runs it). known_red pins the exact failing cases of suites that are red on main (FD-48): one more failing case fails the run; a pinned case that passes must be deleted here, so every list can only shrink.",
+  "known_red": {},
+  "nested": {
+    "tools/context_diet/test_context_diet.py": {
+      "by": "bin/tests/test_context_diet_w4d.py",
+      "owner": "Context diet owner",
+      "why": "bin/tests/test_context_diet_w4d.py imports and runs all TestCase classes from tools/context_diet/test_context_diet.py in ci-run without modifying bin/ci-run."
+    },
+    "tools/gh_hub/test_gh_hub.py": {
+      "by": "bin/tests/test_siso_gh_hub.py",
+      "owner": "siso-gh-hub owner",
+      "why": "The suite sits next to its code; the runner imports all of it."
+    }
+  },
+  "host_only": {},
+  "excluded": {}
+}

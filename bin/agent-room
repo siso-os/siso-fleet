@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Read-only T3 laptop audit. --check-mib N checks ONE additional light batch
+with an explicit total RAM estimate (MiB). Exit 0 fits, 1 wait, 2 unknown.
+No reservation, no launches. Heavy work still goes through factory room.
+With --placement alone, pipe JSON with complete=true, allowFallback=false,
+allowPrompts=false, request and routes (a list). Each request and route has
+environmentId, projectId, isolation (shared or worktree), providerInstanceId
+and model. Exit 0 means a supplied route matched, 1 blocked, 2 invalid.
+"""
+import argparse
+import collections
+import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import time
+
+MIB = 1024 ** 2
+UID = os.getuid()
+USER = Path(f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service")
+SLICE = "app.slice/app-t3code.slice/app-t3code-agents.slice"
+
+
+def runs(database, now):
+    # Only run metadata. One app-server can serve many simultaneous Codex runs.
+    start = now - datetime.timedelta(days=1)
+    events = []
+    live = collections.Counter()
+    db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.5)
+    try:
+        rows = db.execute("""
+            SELECT CASE WHEN lower(provider) LIKE 'claude%' THEN 'Claude'
+                        WHEN lower(provider) LIKE 'codex%' THEN 'Codex' ELSE 'Other' END,
+                   status, requested_at, completed_at
+            FROM orchestration_v2_projection_runs
+            WHERE status = 'running' OR completed_at >= ?
+        """, (start.strftime("%Y-%m-%dT%H:%M:%S"),))
+        for name, status, began, ended in rows:
+            if status == "running":
+                live[name] += 1
+                end = now
+            else:
+                end = min(now, datetime.datetime.fromisoformat(ended))
+            begin = max(start, datetime.datetime.fromisoformat(began))
+            if begin < end:
+                events.extend([(begin, 1), (end, -1)])
+    finally:
+        db.close()
+    active = peak = 0
+    for _, delta in sorted(events):  # end before start at a tie
+        active += delta
+        peak = max(peak, active)
+    return {"running": dict(live), "peak_overlap_24h": peak}
+
+
+def bucket(cgroup, comm, script=b""):
+    if f"/{SLICE}/" in cgroup:
+        if comm == "node" and script.endswith(b"/tf-mcp.ts"):
+            return "Token Factory MCP"
+        if comm == "notebooklm-mcp":
+            return "NotebookLM MCP"
+        if "/t3code-codex-" in cgroup:
+            return "Codex + other children"
+        if "/t3code-claude-" in cgroup:
+            return "Claude + other children"
+        return "Other T3 agents"
+    if "siso-isles-sky.service" in cgroup:
+        return "SISO Isles theme"
+    if comm in ("owe", "owe-render", "owe-daemon"):
+        return "Desktop wallpaper"
+    if "siso-voice-window.service" in cgroup:
+        return "Voice notes server"
+    # Electron's renderer may remain in the original Hyprland scope.
+    if "/app-com.t3tools.T3Code-" in cgroup or comm in ("t3code", "T3-Code-Nightly"):
+        return "T3 desktop + server"
+    if comm in ("asr-worker", "superwhisper") or "superwhisper" in cgroup.lower():
+        return "Dictation"
+    if comm in ("zen-bin", "Isolated Web Co", "Web Content", "WebExtensions", "chromium", "firefox"):
+        return "Browser processes"
+    if comm == "node":
+        return "Node outside T3"
+    if comm == "quickshell":
+        return "Quickshell"
+    return "Other user processes"
+
+
+def ticks(p):
+    # A PID may be reused between samples. Match both PID and start time.
+    fields = (p / "stat").read_bytes().rsplit(b")", 1)[1].split()
+    return (p.name, fields[19]), int(fields[11]) + int(fields[12])
+
+
+def processes():
+    before = {}
+    start = time.monotonic()
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            if p.stat().st_uid == UID:
+                key, value = ticks(p)
+                before[key] = value
+        except OSError:
+            continue
+    time.sleep(1)
+    hz = os.sysconf("SC_CLK_TCK")
+    groups = collections.defaultdict(collections.Counter)
+    missed = 0
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            if p.stat().st_uid != UID or int(p.name) == os.getpid():
+                continue
+            cg = (p / "cgroup").read_text()
+            name = (p / "comm").read_text(errors="replace").strip()
+            script = b""
+            if name == "node" and f"/{SLICE}/" in cg:
+                with (p / "cmdline").open("rb") as f:
+                    # Match only the script basename. Never emit paths or arguments.
+                    script = next((x for x in f.read(1024).split(b"\0")[1:5]
+                                   if x.endswith(b"/tf-mcp.ts")), b"")
+            key, value = ticks(p)
+            cpu = (value - before.get(key, value)) / hz / (time.monotonic() - start)
+            fields = {v[0]: int(v[1]) for line in (p / "smaps_rollup").read_text().splitlines()
+                      if (v := line.split()) and v[0] in ("Pss:", "SwapPss:")}
+            groups[bucket(cg, name, script)].update(
+                processes=1, cpu_cores=cpu, pss_kib=fields["Pss:"], swap_pss_kib=fields["SwapPss:"])
+        except (OSError, KeyError, UnicodeError):  # exited or protected
+            missed += 1
+    for group in groups.values():
+        group["cpu_cores"] = round(group["cpu_cores"], 2)
+    return dict(groups), missed
+
+
+def pressure(path):
+    line = next(s for s in path.read_text().splitlines() if s.startswith("some "))
+    return float(dict(x.split("=") for x in line.split()[1:])["avg60"])
+
+
+def capacity(root=USER, proc=Path('/proc')):
+    agents = root / SLICE
+    desktop = [root / "session.slice", root / "app.slice/app-graphical.slice",
+               *root.glob("app.slice/app-com.t3tools.T3Code-*.scope")]
+    if len(desktop) < 3:
+        raise ValueError("T3 desktop scope missing")
+
+    def number(path):
+        raw = path.read_text().strip()
+        return None if raw == "max" else int(raw)
+
+    def headroom(scope, limit):
+        cap = number(scope / limit)
+        return None if cap is None else cap - number(scope / "memory.current")
+
+    current = number(agents / "memory.current")
+    high = number(agents / "memory.high")
+    hard = number(agents / "memory.max")
+    if high is None or hard is None:
+        raise ValueError("agent limits missing")
+    limits = [high - current, hard - current]
+    # All Codex runs may land in the same scope. Use the tightest one for a mixed batch.
+    for scope in agents.rglob("t3code-codex-*.scope"):
+        limits.extend(headroom(scope, f) for f in ("memory.high", "memory.max"))
+    mem = {l.split()[0]: int(l.split()[1]) for l in (proc / "meminfo").read_text().splitlines()}
+    available = mem["MemAvailable:"] * 1024
+    events = dict(l.split() for l in (agents / "memory.events").read_text().splitlines())
+    stalls = [pressure(d / "memory.pressure") for d in [*desktop, agents]]
+    stalls.append(pressure(proc / "pressure/memory"))
+    return {
+        "available_mib": available // MIB,
+        "disk_free_gib": shutil.disk_usage(Path.home()).free // (1024 ** 3),
+        "slice_mib": current // MIB,
+        "slice_high_mib": high // MIB,
+        "slice_max_mib": hard // MIB,
+        "slice_swap_mib": number(agents / "memory.swap.current") // MIB,
+        "oom_kills_lifetime": int(events["oom_kill"]),
+        "budget_mib": max(0, min(available - 2048 * MIB, *(v for v in limits if v is not None)) // MIB),
+        "desktop_cpu_pct": max(pressure(d / "cpu.pressure") for d in desktop),
+        "memory_stall_pct": max(stalls),
+        "load1": round(os.getloadavg()[0], 2),
+        "cores": len(os.sched_getaffinity(0)),
+    }
+
+
+def reasons(m, estimate):
+    # Same floors as room.py and desktop PSI thresholds as laptop-cap check.
+    return [label for condition, label in (
+        (m["disk_free_gib"] < 20, "low disk"),
+        (m["load1"] >= .75 * m["cores"], "high load"),
+        (m["desktop_cpu_pct"] >= 10, "desktop CPU stalls"),
+        (m["memory_stall_pct"] >= 2, "memory stalls"),
+        (m["budget_mib"] < estimate, "insufficient RAM budget"),
+    ) if condition]
+
+
+PLACEMENT_LIMIT = 1_000_000  # characters
+ROUTE_FAILURES = {
+    "environmentId": "environment_absent",
+    "projectId": "project_absent",
+    "isolation": "isolation_unsupported",
+    "providerInstanceId": "provider_unavailable",
+    "model": "model_unavailable",
+}
+
+
+def placement(stream):
+    """Compare one request with a caller-supplied snapshot of eligible routes."""
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
+
+    def valid_route(row):
+        return (isinstance(row, dict) and row.keys() == ROUTE_FAILURES.keys()
+                and row["isolation"] in ("shared", "worktree")
+                and all(isinstance(v, str) and v and v == v.strip() and v.isprintable()
+                        for v in row.values()))
+
+    try:
+        if stream is None or stream.isatty():
+            return 2, "stdin_required"
+        raw = stream.read(PLACEMENT_LIMIT + 1)
+        if len(raw) > PLACEMENT_LIMIT:
+            return 2, "input_too_large"
+        data = json.loads(raw, object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError):
+        return 2, "invalid_input"
+
+    flags = {"complete", "allowFallback", "allowPrompts"}
+    if (not isinstance(data, dict) or data.keys() != flags | {"request", "routes"}
+            or not all(isinstance(data[k], bool) for k in flags)
+            or not valid_route(data["request"]) or not isinstance(data["routes"], list)
+            or not all(valid_route(row) for row in data["routes"])):
+        return 2, "invalid_input"
+    if not data["complete"]:
+        return 2, "incomplete_routes"
+    if data["allowFallback"]:
+        return 1, "fallback_forbidden"
+    if data["allowPrompts"]:
+        return 1, "prompts_forbidden"
+
+    # Each reason applies only to routes that matched every preceding field.
+    candidates = data["routes"]
+    for field, reason in ROUTE_FAILURES.items():
+        candidates = [row for row in candidates if row[field] == data["request"][field]]
+        if not candidates:
+            return 1, reason
+    return 0, "route_match"
+
+
+def t3_db():
+    """T3's database: state.sqlite, or statev<N>.sqlite after a schema change. The newest one."""
+    data = Path.home() / ".t3/userdata"
+    return max([*data.glob("state.sqlite"), *data.glob("statev[0-9].sqlite")], default=data / "state.sqlite")
+
+
+def main():
+    # Keep even malformed placement arguments out of argparse's echoed errors.
+    if any(arg.partition("=")[0] == "--placement" for arg in sys.argv[1:]):
+        if sys.argv[1:] != ["--placement"]:
+            print("invalid_arguments")
+            return 2
+        code, reason = placement(sys.stdin)
+        print(reason)
+        return code
+
+    if any(arg.partition("=")[0] == "--preflight" for arg in sys.argv[1:]):
+        rest = [arg for arg in sys.argv[1:] if arg != "--preflight"]
+        tools_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from control_plane import launch_preflight
+        return launch_preflight.main(rest, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-mib", type=int, metavar="N")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    if args.check_mib is not None and args.check_mib <= 0:
+        parser.error("expected a positive MiB estimate")
+    groups, missed = processes()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    data = {"at": now.isoformat(timespec="seconds"), "groups": groups, "skipped": missed}
+    try:
+        data["runs"] = runs(t3_db(), now)
+    except (sqlite3.Error, ValueError, TypeError):
+        data["runs"] = None
+    try:
+        m = capacity()
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        m = None
+    data["capacity"] = m
+    unknown = m is None or data["runs"] is None
+    hold = [] if m is None else reasons(m, args.check_mib or 1)
+    verdict = "fits" if args.check_mib else "no pressure gate hit"
+    if unknown or hold:
+        verdict = "unknown" if unknown else "wait"
+    data.update(verdict=verdict, reasons=hold, check_mib=args.check_mib)
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        r = data["runs"]
+        if r is None:
+            print("T3 run metadata unavailable")
+        else:
+            print("Running:", r["running"] or "none", " |  24h peak overlap:", r["peak_overlap_24h"])
+        print(f"{'Current user':<26} {'procs':>5} {'PSS MiB':>9} {'swap MiB':>9} {'cores':>6}")
+        for name, group in sorted(data["groups"].items(), key=lambda item: -item[1]["pss_kib"]):
+            print(f"{name:<26} {group['processes']:5} {group['pss_kib']/1024:9.1f} {group['swap_pss_kib']/1024:9.1f} {group['cpu_cores']:6.2f}")
+        print(f"Skipped {data['skipped']} protected or exited processes. Swap is logical, separate from RAM.")
+        if m:
+            print("Agent slice {slice_mib} MiB (high {slice_high_mib}, max {slice_max_mib}), "
+                  "{oom_kills_lifetime} lifetime OOM kills".format(**m))
+            print("Host available {available_mib} MiB, RAM budget {budget_mib} MiB, load {load1}/{cores}, "
+                  "60s stalls: memory {memory_stall_pct}%, desktop CPU {desktop_cpu_pct}%".format(**m))
+        else:
+            print("Capacity telemetry unavailable")
+        print("Light batch:", verdict, *hold, sep="  ")
+    return 2 if unknown else int(bool(hold and args.check_mib))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

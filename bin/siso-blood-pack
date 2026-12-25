@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Install verified release binaries to ~/.local/bin. Check against local receipts."""
+import argparse
+import hashlib
+import os
+import platform
+import shlex
+import sys
+import tarfile
+import tempfile
+import urllib.request
+from pathlib import Path
+
+
+PINS = {
+    "arteria": {
+        "linux-x64": [
+            "arteria-linux-x86_64.tar.gz",
+            "2fe1132174b163e668fce1e199f04723a9cddd752ca57c04e0a078146838c3ae"
+        ],
+        "macos-arm64": [
+            "arteria-macos-arm64.tar.gz",
+            "d779bc697765cf4adeafee3df21135b731a13307dee46ecbca52b36f87dfde70"
+        ],
+        "owner": "regueiroangel",
+        "tag": "v0.2.0"
+    },
+    "blood-just": {
+        "linux-x64": [
+            "blood-just-v1.60.0-linux-x86_64.tar.gz",
+            "babb9f221d900eed7338a47f7b1cfe20df649da0f234db6aeeeb11a1fee16a79"
+        ],
+        "macos-arm64": [
+            "blood-just-v1.60.0-macos-arm64.tar.gz",
+            "9b5de5d0e2fc348736ff74d264c38a2c1e9be6ae254bcc9414a8abbff697e43d"
+        ],
+        "owner": "adonm",
+        "tag": "v1.60.0"
+    },
+    "bloodshot": {
+        "linux-x64": [
+            "bloodshot-0.1.0-linux-x86_64.tar.gz",
+            "824e50e73b5b92699be8ab2727fdb169c12021c4831177d13c36a46bdd8d90e2"
+        ],
+        "macos-arm64": [
+            "bloodshot-0.1.0-macos-arm64.tar.gz",
+            "42e7654da93ce8a8da456c99687933dd591233df68e8b55659ceb7ad469b909c"
+        ],
+        "owner": "SphericalKat",
+        "tag": "v0.1.0"
+    },
+    "bloody-secrets": {
+        "linux-x64": [
+            "bloody-secrets-x86_64-linux.tar.gz",
+            "7d1ddcbd9464f7f75b449f2ed58060ab6d5e9b1ff43c8236aeb160347cf94bde"
+        ],
+        "macos-arm64": [
+            "bloody-secrets-aarch64-macos.tar.gz",
+            "847d73c623c545ba2b6978915a02add8deb3826300dd12921e9ad9c0e31de247"
+        ],
+        "owner": "FuturixAI-and-Quantum-Works",
+        "tag": "v0.3.0"
+    },
+    "bloody-tsc": {
+        "linux-x64": [
+            "bloody-tsc-v0.2.2-linux-x64.tar.gz",
+            "1378c1a5fc1af9d3005ab85fa81153254fe1016952246b066400d90dcd2b8722"
+        ],
+        "macos-arm64": [
+            "bloody-tsc-v0.2.2-macos-arm64.tar.gz",
+            "a7b29126211f1fb8bd7ba25fb8c61af5a4eb8fe78ddd190e8e427f35f6c919d8"
+        ],
+        "owner": "smolcars",
+        "tag": "v0.2.2"
+    },
+    "fleam": {
+        "linux-x64": [
+            "fleam-linux-x86_64.tar.gz",
+            "eeed9487aa620b3c0d3da3cee25c5174d22755fffa1eecd9b569963d4271dd60"
+        ],
+        "macos-arm64": [
+            "fleam-macos-arm64.tar.gz",
+            "e1659ba8f2227f60e790ac2bd8efe2633a9092376a1d8935d703a17bab0dee7a"
+        ],
+        "owner": "regueiroangel",
+        "tag": "v0.1.2"
+    },
+    "motion-judge": {
+        "linux-x64": [
+            "motion-judge-linux-x86_64.tar.gz",
+            "e8915797860abbbdf9cbcc4ad6f513cdff280a651b0e86c2fb6edfe3aff0742b"
+        ],
+        "macos-arm64": [
+            "motion-judge-macos-arm64.tar.gz",
+            "597396f00669220eab540c773d7dfa8a18f13c22e21bb908ff9a150684909ee4"
+        ],
+        "owner": "andcross-studio",
+        "tag": "v2.2.0"
+    },
+    "nono": {
+        "linux-x64": [
+            "nono-v0.84.0-x86_64-unknown-linux-gnu.tar.gz",
+            "2d113ca50d83caf8c8ce3e04a7cc563c5a7e27056f591eaf44dc0d555baf7b85"
+        ],
+        "macos-arm64": [
+            "nono-v0.84.0-aarch64-apple-darwin.tar.gz",
+            "7979b3eeb3d3c13338e55ddeb05a2a9208cd637567c4bc16be28c377cdc5527a"
+        ],
+        "owner": "nolabs-ai",
+        "tag": "v0.84.0"
+    },
+    "rattle-guard": {
+        "linux-x64": [
+            "rattle-guard-v0.7.0-x86_64-unknown-linux-gnu.tar.gz",
+            "ae11fbe99abfe962b29dd7ab7f73c09b4c7773129b3e1221d0fa323230567a37"
+        ],
+        "macos-arm64": [
+            "rattle-guard-v0.7.0-aarch64-apple-darwin.tar.gz",
+            "748d1572505aa9f3922287aee8a7172071ac93168c57e6a5df84d8e4084fd2d3"
+        ],
+        "owner": "Krshs90",
+        "tag": "v0.7.0"
+    },
+    "spoor": {
+        "linux-x64": [
+            "spoor-0.3.0-linux-x86_64.tar.gz",
+            "28186127c509ea550c4d4c882ceda908c3994d950bb5a97c4a097df56b485bbe"
+        ],
+        "macos-arm64": [
+            "spoor-0.3.0-macos-arm64.tar.gz",
+            "b33f0aa7cd440ecbd3c63d6a8df628c0f6c67dfd8d78858f1cbd2ef529600b7f"
+        ],
+        "owner": "Zozi96",
+        "tag": "v0.3.0"
+    },
+    "systole": {
+        "linux-x64": [
+            "systole-linux-amd64.tar.gz",
+            "d4118f9b6588932ffffc0ef4df3893783db1f62d32addfd66399f2ec10afc9b9"
+        ],
+        "macos-arm64": [
+            "systole-macos-arm64.tar.gz",
+            "1580f12a76d93a21443c0108cf0b2570b6f5539d47b2b66e8c16efa8afa59b94"
+        ],
+        "owner": "imranbarbhuiya",
+        "tag": "v0.3.0"
+    },
+    "tear": {
+        "linux-x64": [
+            "tear-0.4.0-x86_64-unknown-linux-gnu.tar.gz",
+            "2f1b9d104b7f88c412cfd1c900f65d94dfa3154814ec979ac7695ab4a194b6d5"
+        ],
+        "macos-arm64": [
+            "tear-0.4.0-aarch64-apple-darwin.tar.gz",
+            "fb77325173b8660bb5395e0dea41222d4b065c109d0e385e145f91c048af360e"
+        ],
+        "owner": "anomalyco",
+        "tag": "v0.4.0"
+    },
+    "uq": {
+        "linux-x64": [
+            "uq_linux_amd64.tar.gz",
+            "a5f3d232cd2142649be17bb3e0567ede4bd9a908aacbb85329a0edd936d3dd27"
+        ],
+        "macos-arm64": [
+            "uq_darwin_arm64.tar.gz",
+            "416010c8bb9f711038b9500c43e9c60dacb0edb7a5b82b84a4c5f63c556d0ed9"
+        ],
+        "owner": "kaumnen",
+        "tag": "v0.2.0"
+    }
+}
+BIN = Path.home() / '.local/bin'
+STATE = Path.home() / '.local/share/siso-blood-pack'
+
+
+def architecture():
+    return {('Darwin', 'arm64'): 'macos-arm64',
+            ('Linux', 'x86_64'): 'linux-x64'}.get((platform.system(), platform.machine()))
+
+
+def atomic(path, data, mode=0o755):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(data)
+            f.close()
+            temp.chmod(mode)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def wrapper():
+    return ("""#!/bin/sh
+if [ "${1-}" = scan ]; then shift; fi
+exec """ + shlex.quote(str(STATE / 'detect-secrets')) + ' scan -n "$@"\n').encode()
+
+
+def binary(name):
+    return STATE / 'detect-secrets' if name == 'bloody-secrets' else BIN / name
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def install(name, url, expected):
+    member = {'blood-just': 'just', 'bloody-secrets': 'detect-secrets'}.get(name, name)
+    with urllib.request.urlopen(url, timeout=60) as response, tempfile.TemporaryFile() as f:
+        sha = hashlib.sha256()
+        while chunk := response.read(1024 * 1024):
+            sha.update(chunk)
+            f.write(chunk)
+        if sha.hexdigest() != expected:
+            raise ValueError('SHA256 mismatch')
+        f.seek(0)
+        with tarfile.open(fileobj=f, mode='r:gz') as archive:
+            matches = [m for m in archive if m.isfile() and Path(m.name).name == member]
+            if len(matches) != 1:
+                raise ValueError('expected exactly one ' + member)
+            data = archive.extractfile(matches[0]).read()
+    atomic(binary(name), data)
+    if name == 'bloody-secrets':
+        atomic(BIN / 'siso-bloody-secrets', wrapper())
+    atomic(STATE / (name + '.receipt'), (expected + ' ' + digest(data)).encode(), 0o600)
+
+
+def check(name, expected):
+    path = binary(name)
+    if name == 'bloody-secrets':
+        script = BIN / 'siso-bloody-secrets'
+        if not os.access(script, os.X_OK) or script.read_bytes() != wrapper():
+            return False
+    receipt = STATE / (name + '.receipt')
+    return (os.access(path, os.X_OK) and receipt.is_file()
+            and receipt.read_text() == expected + ' ' + digest(path.read_bytes()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--list', action='store_true')
+    mode.add_argument('--check', action='store_true')
+    mode.add_argument('--install', nargs='*', metavar='TOOL')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    names = args.install or list(PINS)
+    unknown = set(names) - PINS.keys()
+    if unknown:
+        parser.error('unknown tools: ' + ', '.join(sorted(unknown)))
+    arch = architecture()
+    if args.list or (args.install is None and not args.check and not args.dry_run):
+        for name in names:
+            print(name, PINS[name]['tag'])
+        return 0
+    if not arch:
+        print('skip unsupported platform', platform.system(), platform.machine())
+        return 0
+    failed = False
+    for name in names:
+        pin = PINS[name]
+        filename, expected = pin[arch]
+        url = f"https://github.com/{pin['owner']}/{name}/releases/download/{pin['tag']}/{filename}"
+        try:
+            if args.check:
+                ok = check(name, expected)
+                print(name, 'ok' if ok else 'missing or changed')
+                failed |= not ok
+            elif args.dry_run:
+                print(url, expected)
+            else:
+                install(name, url, expected)
+                print(name, pin['tag'], 'installed')
+        except (ValueError, OSError, tarfile.TarError) as exc:
+            print(name, exc, file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

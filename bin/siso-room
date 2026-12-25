@@ -1,0 +1,32 @@
+#!/bin/sh
+# siso-room: is there room on this machine for one more agent, job or burst of processor work?
+# status, agents and burst are rust/siso-room-fast. check, run and --help are siso-room.py, beside this file.
+# Build it: siso-native ensure --id siso-room-fast. Back to Python for everyone here: touch ~/.siso/native/off/siso-room-fast
+fast=siso-room-fast
+here=$(readlink -f "$0" 2>/dev/null || echo "$0")
+here=${here%/*}
+
+ours=no
+for arg in "$@"; do
+  case $arg in
+    status | agents | burst) ours=yes ;;
+    --json | --admit | --slots | --slots=* | --timeout | --timeout=* | [0-9]*) ;;
+    --) break ;;
+    *) ours=no; break ;;
+  esac
+done
+
+if [ "$ours" = yes ]; then
+  off=${SISO_NATIVE_DISABLE:-}
+  case ",${SISO_NATIVE_DISABLE_IDS:-}," in *",$fast,"*) off=1 ;; esac
+  bin=${SISO_NATIVE_BIN_DIR:-$HOME/.siso/native/bin}/$fast
+  [ -e "${bin%/*/*}/off/$fast" ] && off=1
+  case $off in
+    1 | true | yes | on) ;;
+    *)
+      [ -x "$bin" ] && exec "$bin" "$@"
+      echo "siso-room: no Rust build here, so Python answers (slower). Build it: siso-native ensure --id $fast" >&2
+      ;;
+  esac
+fi
+exec python3 "$here/siso-room.py" "$@"

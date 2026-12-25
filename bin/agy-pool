@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""agy-pool: many Gemini agents in one `agy acp` process, on a Mac.
+
+T3 starts one `agy acp` for every Gemini agent. On 22 Dec 2026, 21 of them held 3.3 GB of the Mini's 16. One process holds
+20 idle sessions in 205 MB, and five working ones in 200 MB. T3 reads the program path of each account from its settings,
+so an account whose path is a script ending in
+
+    exec agy-pool "$REAL_AGY" "$@"
+
+shares its processes, and T3 does not change. Anything but `acp` runs the real agy, and so does `acp` when the pool does
+not answer: an agent never fails to start because of this file.
+
+What T3 starts becomes `nc`, about 1 MB, joined to a small server (`agy-pool serve`, a launchd job of its own, so agents
+stop sharing T3's turn on the processor). The server gives each agent a place in an `agy acp` with fewer than PER agents
+and starts another when they are full. It passes ACP lines through. It changes only the ids of an agent's requests, which
+would collide, and answers `initialize` from the first answer. A session belongs to the agent that opened it.
+When an agent goes, its sessions are cancelled and closed. An agy with nobody left is stopped after IDLE seconds.
+
+Only the SHARED variables reach the shared process, never the first agent's thread id or T3 login: every later agent
+would act as that thread. T3 sends each session its own login in `session/new`.
+"""
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+import time
+
+PER = int(os.environ.get("AGY_POOL_PER", "8"))
+IDLE = float(os.environ.get("AGY_POOL_IDLE", "300"))
+HOME = Path(os.environ.get("AGY_POOL_HOME", Path.home() / ".local/state/agy-pool"))
+SHARED = re.compile(r"(HOME|USER|LOGNAME|SHELL|PATH|TMPDIR|LANG|SSH_AUTH_SOCK|GEMINI_HOME)$|(LC|AGY|MISE)_")
+LABEL = "com.siso.agy-pool."
+LINE = 256 * 1024 * 1024  # one ACP line may hold a file or an image
+
+
+class Agy:
+    """One shared `agy acp`."""
+
+    def __init__(self, pool, hello):
+        self.pool, self.hello, self.clients, self.waiting = pool, hello, set(), {}
+        self.owner, self.early, self.count, self.answer = {}, {}, 0, None
+        self.greeting = asyncio.Event()
+
+    async def start(self):
+        self.proc = await asyncio.create_subprocess_exec(*self.pool.command, stdin=subprocess.PIPE, limit=LINE,
+                                                         stdout=subprocess.PIPE, stderr=self.pool.log)
+        asyncio.ensure_future(self.read())
+        self.ask(None, "hello", "initialize", self.hello)
+
+    def ask(self, client, theirs, method, params):
+        self.count += 1
+        self.waiting[self.count] = (client, theirs, method, params)
+        self.write({"jsonrpc": "2.0", "id": self.count, "method": method, "params": params})
+
+    def write(self, message):
+        if self.proc.returncode is None:
+            self.proc.stdin.write(json.dumps(message, ensure_ascii=False).encode() + b"\n")
+
+    async def read(self):
+        try:
+            while line := await self.proc.stdout.readline():
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                self.route(message)
+        finally:
+            self.pool.agys.discard(self)
+            self.greeting.set()
+            for client in list(self.clients):
+                client.close()
+            if self.proc.returncode is None:
+                self.proc.kill()
+
+    def route(self, message):
+        if "method" not in message:
+            client, theirs, method, params = self.waiting.pop(message.get("id"), (None, None, None, None))
+            if theirs == "hello" and client is None:
+                self.answer = message
+                self.greeting.set()
+                return
+            session = (message.get("result") or {}).get("sessionId") or (
+                params.get("sessionId") if method in ("session/load", "session/resume") and "result" in message else None)
+            if session and client in self.clients:
+                self.own(session, client, {**message, "id": theirs})
+            elif client in self.clients:
+                client.send({**message, "id": theirs})
+            elif session:  # the agent left while its session opened
+                self.drop(session)
+            return
+        session = (message.get("params") or {}).get("sessionId")
+        client = self.owner.get(session)
+        if client is None and len(self.clients) == 1:
+            client = next(iter(self.clients))
+        if client is not None:
+            client.send(message)
+        elif session is None:
+            for each in self.clients:
+                each.send(message)
+        elif any(method in ("session/new", "session/fork") for _, _, method, _ in self.waiting.values()):
+            self.early.setdefault(session, []).append(message)  # that session has not been answered yet
+        elif "id" in message:  # its agent has left: agy must not wait for an answer
+            self.write({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32602, "message": "session is closed"}})
+
+    def own(self, session, client, answer=None):
+        self.owner[session] = client
+        if answer:
+            client.send(answer)
+        for message in self.early.pop(session, []):
+            client.send(message)
+
+    def drop(self, session):
+        self.owner.pop(session, None)
+        self.early.pop(session, None)
+        self.write({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})
+        self.ask(None, None, "session/close", {"sessionId": session})
+
+    def leave(self, client):
+        self.clients.discard(client)
+        for session in [s for s, c in self.owner.items() if c is client]:
+            self.drop(session)
+        self.empty_since = time.monotonic()
+
+
+class Client:
+    """One agent, as T3 sees it."""
+
+    def __init__(self, pool, writer):
+        self.pool, self.writer, self.agy = pool, writer, None
+
+    def send(self, message):
+        if not self.writer.is_closing():
+            self.writer.write(json.dumps(message, ensure_ascii=False).encode() + b"\n")
+
+    def close(self):
+        self.writer.close()
+
+    async def run(self, reader):
+        try:
+            while line := await reader.readline():
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if message.get("method") == "initialize":
+                    self.agy = await self.pool.place(self, message.get("params"))
+                    if self.agy.answer is None:
+                        return
+                    self.send({**self.agy.answer, "id": message.get("id")})
+                elif self.agy is None:
+                    return
+                elif "method" in message and "id" in message:
+                    params = message.get("params") or {}
+                    if message["method"] in ("session/load", "session/resume") and params.get("sessionId"):
+                        self.agy.own(params["sessionId"], self)  # its history comes before the answer
+                    self.agy.ask(self, message["id"], message["method"], params)
+                else:
+                    if message.get("method") == "$/cancel_request":
+                        theirs = message["params"]["requestId"]
+                        ours = [i for i, (c, t, _, _) in self.agy.waiting.items() if c is self and t == theirs]
+                        if not ours:
+                            continue
+                        message["params"]["requestId"] = ours[0]
+                    self.agy.write(message)
+                    await self.agy.proc.stdin.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            if self.agy:
+                self.agy.leave(self)
+            self.close()
+
+
+class Pool:
+    def __init__(self, command, log):
+        self.command, self.log, self.agys, self.lock = command, log, set(), asyncio.Lock()
+
+    async def place(self, client, hello):
+        async with self.lock:
+            open_ones = [a for a in self.agys if a.hello == hello and len(a.clients) < PER and a.proc.returncode is None]
+            agy = max(open_ones, key=lambda a: len(a.clients), default=None)
+            if agy is None:
+                agy = Agy(self, hello)
+                await agy.start()
+                self.agys.add(agy)
+            agy.clients.add(client)
+        await agy.greeting.wait()
+        return agy
+
+    async def tidy(self):
+        """Stop an agy nobody uses, then this server when none is left."""
+        quiet = time.monotonic()
+        while self.agys or time.monotonic() - quiet < IDLE:
+            await asyncio.sleep(min(5, IDLE / 4))
+            for agy in [a for a in self.agys if not a.clients and time.monotonic() - a.empty_since >= IDLE]:
+                agy.proc.terminate()
+            quiet = time.monotonic() if self.agys else quiet
+
+
+async def serve(sock, command):
+    pool = Pool(command, open(sock.with_suffix(".log"), "wb"))
+    sock.unlink(missing_ok=True)
+    server = await asyncio.start_unix_server(lambda r, w: Client(pool, w).run(r), str(sock), limit=LINE)
+    sock.chmod(0o600)
+    async with server:
+        await pool.tidy()
+    for left in (sock, sock.with_suffix(".plist"), sock.with_suffix(".log")):
+        left.unlink(missing_ok=True)
+    if sys.platform == "darwin":
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}{sock.stem}"], capture_output=True)
+
+
+def reachable(sock):
+    import socket
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(str(sock))
+            return True
+        except OSError:
+            return False
+
+
+def join(real, args):
+    """Become `nc` on the pool's socket, starting the pool first when needed. Returns only when that failed."""
+    env = {k: v for k, v in os.environ.items() if SHARED.match(k)}
+    HOME.mkdir(parents=True, mode=0o700, exist_ok=True)
+    version = os.stat(real).st_mtime_ns  # an updated agy gets a new pool, and the old one ends with its last agent
+    name = hashlib.sha256(json.dumps([real, version, args, sorted(env.items())]).encode()).hexdigest()[:12]
+    sock, label = HOME / f"{name}.sock", LABEL + name
+    if not reachable(sock):
+        job = HOME / f"{name}.plist"
+        job.touch(0o600)
+        job.write_bytes(plistlib.dumps({
+            "Label": label, "ProgramArguments": [sys.executable, os.path.abspath(__file__), "serve", str(sock), real, *args],
+            "EnvironmentVariables": env, "ProcessType": "Interactive", "WorkingDirectory": str(Path.home())}))
+        where = f"gui/{os.getuid()}"
+        for step in (["bootstrap", where, str(job)], ["kickstart", f"{where}/{label}"]):
+            subprocess.run(["launchctl", *step], capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+        until = time.monotonic() + 6
+        while not reachable(sock):
+            if time.monotonic() > until:
+                return
+            time.sleep(.05)
+    os.execv("/usr/bin/nc", ["nc", "-U", str(sock)])
+
+
+def main():
+    if sys.argv[1] == "serve":
+        return asyncio.run(serve(Path(sys.argv[2]), sys.argv[3:]))
+    real, args = sys.argv[1], sys.argv[2:]
+    if args[:1] == ["acp"] and not {"--help", "-h", "--login"} & set(args) and sys.platform == "darwin":
+        try:
+            join(real, args)
+        except (OSError, subprocess.SubprocessError) as why:
+            print(f"agy-pool: {why}; starting agy alone", file=sys.stderr)
+    os.execv(real, [real, *args])
+
+
+if __name__ == "__main__":
+    main()

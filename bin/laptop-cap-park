@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""laptop-cap-park: move big idle entries of /tmp to disk and leave a link at the same path.
+
+Why (24 Dec 2026): /tmp on the laptop is memory. It held 4.9 GB, and files an agent writes there count against the agents'
+shared 6 GB. They hit that limit and stalled for ten minutes, and no process the guard could end would have freed it.
+
+An entry moves when it holds MIN_MB or more, nothing in it changed for IDLE_MIN minutes, it is ours, and no process has it as
+folder, open file, program or argument. The copy is compared with the original before the original goes. The path keeps
+working through the link. When the link is gone (its owner removed it, or /tmp aged it out after a day), so is the reason to
+keep the copy, and the next run removes it.
+
+  laptop-cap-park            say what would move
+  laptop-cap-park --go       move it (agent-tmp-age.service, every 15 min)
+Settings (env): LAPTOP_CAP_PARK_FROM=/tmp, _TO=~/.cache/tmp-parked, _MIN_MB=5, _IDLE_MIN=20
+"""
+import filecmp, os, shutil, subprocess, sys, time
+
+env = lambda k, d: os.environ.get("LAPTOP_CAP_PARK_" + k, d)
+FROM = env("FROM", "/tmp")
+TO = os.path.expanduser(env("TO", "~/.cache/tmp-parked"))
+MIN = float(env("MIN_MB", "5")) * 1e6
+IDLE = float(env("IDLE_MIN", "20")) * 60
+
+
+def used():
+    """The entries of FROM that some process works in, has open, runs from, or was given by name."""
+    names, pre = set(), FROM.rstrip("/") + "/"
+    for p in filter(str.isdigit, os.listdir("/proc")):
+        seen = []
+        for link in ("cwd", "exe"):
+            try: seen.append(os.readlink(f"/proc/{p}/{link}"))
+            except OSError: pass
+        try: seen += [os.readlink(f"/proc/{p}/fd/{f}") for f in os.listdir(f"/proc/{p}/fd")]
+        except OSError: pass
+        for name in ("cmdline", "maps"):
+            try: seen += open(f"/proc/{p}/{name}", errors="replace").read().replace("\0", "\n").split()
+            except OSError: pass
+        for text in seen:
+            at = text.find(pre)
+            if at >= 0: names.add(text[at + len(pre):].split("/")[0].strip("'\";,)"))
+    return names
+
+
+def look(path):
+    """Bytes held and the newest change, of the entry and everything in it. Raises OSError when it cannot tell."""
+    def fail(error): raise error
+    st = os.lstat(path)
+    size, new = st.st_blocks * 512, max(st.st_mtime, st.st_ctime)
+    for folder, dirs, files in os.walk(path, onerror=fail) if os.path.isdir(path) else ():
+        for name in dirs + files:
+            st = os.lstat(os.path.join(folder, name))
+            size, new = size + st.st_blocks * 512, max(new, st.st_mtime, st.st_ctime)
+    return size, new
+
+
+def same(a, b):
+    if os.path.isfile(a): return filecmp.cmp(a, b, shallow=False)
+    d = filecmp.dircmp(a, b, ignore=[], hide=[])
+    if d.left_only or d.right_only or d.common_funny: return False
+    _, wrong, bad = filecmp.cmpfiles(a, b, d.common_files, shallow=False)
+    return not wrong and not bad and all(same(os.path.join(a, s), os.path.join(b, s)) for s in d.common_dirs
+                                         if not os.path.islink(os.path.join(a, s)))
+
+
+def drop(path):
+    shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
+
+
+def park(name):
+    src, dst, old = os.path.join(FROM, name), os.path.join(TO, name), os.path.join(FROM, ".parked-" + name)
+    if os.path.lexists(dst) or os.path.lexists(old): return False
+    new = look(src)[1]
+    done = subprocess.run(["cp", "-a", "--reflink=auto", "--", src, dst], capture_output=True).returncode == 0
+    if not done or not same(src, dst) or look(src)[1] != new or name in used():   # somebody came back to it meanwhile
+        if os.path.lexists(dst): drop(dst)
+        return False
+    os.rename(src, old)
+    os.symlink(dst, src)
+    drop(old)
+    return True
+
+
+def main(go):
+    os.makedirs(TO, exist_ok=True)
+    busy, moved, gone = used(), 0.0, 0
+    for e in list(os.scandir(FROM)):
+        if e.name.startswith(".") or e.is_symlink() or e.name in busy or os.path.ismount(e.path): continue
+        try:
+            if e.stat(follow_symlinks=False).st_uid != os.getuid() or not (e.is_dir() or e.is_file()): continue
+            size, new = look(e.path)
+            if size < MIN or time.time() - new < IDLE: continue
+            if not go: print(f"would move {size / 1e6:.0f} MB {e.path}")
+            if not go or park(e.name): moved += size
+        except OSError as error:
+            print(f"left {e.path}: {error}")
+    for e in list(os.scandir(TO)):
+        link = os.path.join(FROM, e.name)
+        if os.path.islink(link) and os.readlink(link) == e.path or e.name in busy: continue
+        if not go: print(f"would remove {e.path}, its link is gone")
+        else: drop(e.path)
+        gone += 1
+    print(f"laptop-cap-park: {moved / 1e6:.0f} MB from memory to disk, {gone} copies without a link{'' if go else ' (nothing done)'}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--go"]): sys.exit(__doc__)
+    main(sys.argv[1:] == ["--go"])

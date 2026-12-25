@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+# siso-runtime-sync: link
+"""siso-stalled: an agent that stopped, or a change that did not land, and that nobody picked up, gets one message.
+
+  siso-stalled            who has stopped on this machine, and who would be told; sends nothing
+  siso-stalled --owner R  the chat to ring about repo R: the open one that last made a change there (the landing timer asks this)
+  siso-stalled --send     the same, and tells them (launchd on the Mini, every 15 minutes: files/mini/com.siso.stalled.plist)
+
+The first three are read from T3's own records, the last from GitHub:
+  failed    a chat whose last turn failed an hour ago or more. The chat itself is told why, and to carry on.
+  flagged   the same, but a safety filter stopped it. Nothing is sent: the filter asks for a new session, and what to say in
+            it is a person's call. It is listed here with the reason (the log is ~/Library/Logs/siso/stalled.out).
+  unclosed  a helper that has given its answer 20 minutes ago or more while T3 still shows it working, so its parent
+            waits for nothing. Its parent is told to read the answer.
+  waiting   a change in one of our repos that is ready, or that a machine put on hold, and is not in main an hour after its last
+            push. The helper gets manual landing instructions, as does its lead if the chat is put away. When three or more
+            changes wait in one repo, the owner of the landing timer also hears about it. Timing completed merges alone
+            can miss a stalled queue. Before each message, GitHub is checked again. No message goes out if the change
+            has landed, depends on an open change or is queued inside a newer one. Close a change fully covered by a
+            newer one. A red check or conflict calls for a fix first. The message includes the first line of the failure
+            and quotes comments made since the last push.
+
+Never told: a turn somebody stopped by hand, a chat that is settled, snoozed, archived or already going again, anything
+older than a day (a change: three days), a draft, a change somebody put on hold. Each stop is told once, ever. An older watcher nagged chats the owner wanted closed and was switched off.
+To stop this one: launchctl bootout gui/501/com.siso.stalled
+"""
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+DATA = Path(os.environ.get('T3CODE_HOME', Path.home() / '.t3')) / 'userdata'
+# T3's database: state.sqlite, or statev<N>.sqlite after a schema change. The newest one.
+DB = max([*DATA.glob('state.sqlite'), *DATA.glob('statev[0-9].sqlite')], default=DATA / 'state.sqlite')
+TOLD = Path.home() / '.local/state/siso-stalled/told.json'
+FAILED_MIN, UNCLOSED_MIN, DAY_MIN = 60, 20, 24 * 60
+WAITING_MIN, WAITING_DAYS, PILE = 60, 3, 3
+ITSELF, LEAD = 't.thread_id', "coalesce(json_extract(t.payload_json, '$.lineage.rootThreadId'), t.thread_id)"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent) + '/tools')
+from control_plane.leases import repo_key  # noqa: E402
+from control_plane.overlay import load_overlay_json  # noqa: E402
+
+PRIVATE = load_overlay_json('factory/overlay/bin-siso-stalled.json', {})
+OWNER = load_overlay_json('factory/overlay/bin-fleet_overlay.json', {}).get('owner', 'the owner')
+SISO_ORG, OMARCHY_NAME = repo_key('siso-omarchy')
+SISO_REPO = f'{SISO_ORG}/siso'
+OMARCHY_REPO = f'{SISO_ORG}/{OMARCHY_NAME}'
+OURS = (*PRIVATE.get('owners', ()), SISO_ORG, 'siso-os')
+DOORS = {**PRIVATE.get('doors', {}),
+         SISO_REPO: 'bin/land --prove && bin/land', OMARCHY_REPO: 'omarchy-land {n}', 'siso-os/siso-ecosystem': 'gh pr merge {n} --auto -R {repo}'}
+BY_HAND = 'gh pr merge {n} --squash --match-head-commit {head} -R {repo}, once its checks are green'
+CHANGE = '''number title url createdAt headRefOid
+  mergeable baseRefName isCrossRepository repository { nameWithOwner defaultBranchRef { name
+    target { ... on Commit { history(first: 100) { nodes { oid messageHeadline authoredDate } } } } } } labels(first: 20) { nodes { name } }
+  comments(last: 10) { nodes { body createdAt authorAssociation } } commits(last: 1) { nodes { commit { messageHeadline authoredDate committedDate statusCheckRollup { state } } } }
+  timelineItems(last: 1, itemTypes: READY_FOR_REVIEW_EVENT) { nodes { ... on ReadyForReviewEvent { createdAt } } }'''
+OPEN = 'query($q: String!) { search(type: ISSUE, first: 100, query: $q) { nodes { ... on PullRequest { ' + CHANGE + ' } } } }'
+AGAIN = 'query($o: String!, $r: String!, $n: Int!) { repository(owner: $o, name: $r) { pullRequest(number: $n) { state isDraft body ' + CHANGE + '''
+  reviews(last: 10) { nodes { body state submittedAt authorAssociation } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+  ... on CheckRun { databaseId name conclusion completedAt } ... on StatusContext { context state createdAt description } } } } } } } } } }'''
+RED = ('FAILURE', 'ERROR', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED', 'CANCELLED')
+# The landing timer's own words, when it is the change that has to be mended. "It was not judged: main is red" is not one of them.
+REFUSED = re.compile(r'This change (?:breaks the tests|did not land: (?:verify-red|\S+ (?:has a red check|failed the same check|conflicts)))')
+# The line of a job's log that says what is wrong. GitHub's own summary says "Process completed with exit code 1".
+REASON = re.compile(r'(?:FAIL(?:ED)?\b|not ok \d|✖ |RED: |NOT REFUSED|##\[error\](?!Process completed)|(?:\w*Error|error)(?: \[\w+\])?: |.*\bis below the\b)')
+CHANGE_NO = r'(?:https://github\.com/([\w.-]+/[\w.-]+)/pull/|([\w.-]+/[\w.-]+)?#)(\d+)\b'
+# How our changes say that another one lands first: read from the 1,747 texts of 14 to 24 Dec 2026.
+FIRST = [re.compile(p.replace('#N', re.sub(r'\((?!\?)', '(?:', CHANGE_NO)), re.I) for p in (
+    r'#N[^#]*\b(?:lands?|merged?|merges|goes(?: in)?|comes) first\b', r'#N (?:must|has to|needs to) (?:be|land|go|merge)\b[^#]*\bbefore this',
+    r'\b(?:lands?|merges?|goes in) (?:only )?(?:after|behind|once) #N', r'\b(?:waits? (?:for|on)|waiting (?:for|on)|depends on|blocked (?:by|on)|needs|stacked on|built on) #N',
+    r'^\W*on top of #N', r"\b(?:not|never|n't) (?:land|merge)\b[^#]*\b(?:before|until) #N")]
+T = 'orchestration_v2_projection_'
+
+
+def minutes(then, now):
+    return (now - dt.datetime.fromisoformat(then.replace('Z', '+00:00'))).total_seconds() / 60
+
+
+def closed(chat, now):
+    """This chat has been put away, by a person or by T3 after days of quiet."""
+    snoozed = chat.get('snoozedUntil')
+    return bool(chat.get('archivedAt') or chat.get('deletedAt') or chat.get('settledOverride') == 'settled'
+                or snoozed and minutes(snoozed, now) < 0)
+
+
+def reason(db, chat, run):
+    """Why T3 says this turn failed, on one line; '' when it does not say."""
+    last = db.execute(f"select payload_json from {T}turn_items where thread_id = ? and run_id = ? and type = 'error' "
+                      'order by rowid desc limit 1', (chat, run)).fetchone()
+    why = ' '.join(((json.loads(last[0]) if last else {}).get('failure') or {}).get('message', '').split())
+    return why if len(why) <= 400 else why[:400] + '...'
+
+
+def stopped(db, now):
+    """[(kind, run id, chat to tell, title of the chat that stopped, minutes ago, why)]"""
+    chats = {i: json.loads(p) for i, p in db.execute(f'select thread_id, payload_json from {T}threads')}
+    since = (now - dt.timedelta(days=2)).strftime('%Y-%m-%dT%H:%M:%S')
+    last = {}
+    for run in db.execute(f'select thread_id, ordinal, run_id, status, completed_at from {T}runs where requested_at > ? '
+                          'order by thread_id, ordinal', (since,)):
+        last[run[0]] = run  # the newest turn of each chat
+    out = []
+    for chat, _, run, status, ended in last.values():
+        about = chats.get(chat, {})
+        parent = (about.get('delegatedFrom') or {}).get('threadId') or (about.get('lineage') or {}).get('parentThreadId')
+        if status == 'failed' and ended and not parent and not closed(about, now):
+            if FAILED_MIN <= minutes(ended, now) <= DAY_MIN:
+                why = reason(db, chat, run)
+                out.append(('flagged' if 'flagged' in why else 'failed', run, chat, about.get('title', ''), minutes(ended, now), why))
+        elif status == 'running' and parent in chats and not closed(chats[parent], now):
+            tries = {i for i, in db.execute(f'select attempt_id from {T}run_attempts where thread_id = ? and run_id = ?', (chat, run))}
+            turns = [json.loads(p) for p, in db.execute(f'select payload_json from {T}provider_turns where thread_id = ?', (chat,))]
+            ends = [t.get('completedAt') for t in turns if t.get('runAttemptId') in tries]
+            if ends and all(ends) and UNCLOSED_MIN <= minutes(max(ends), now) <= DAY_MIN:
+                out.append(('unclosed', run, parent, about.get('title', ''), minutes(max(ends), now), ''))
+    return out
+
+
+def messages(stops):
+    """One message for each chat to tell, however many of its helpers are stuck: [(chat, run ids, text)]"""
+    by_chat = defaultdict(list)
+    for kind, run, chat, title, ago, why in stops:
+        if kind != 'flagged':
+            by_chat[chat, kind].append((run, title, ago, why))
+    out = []
+    for (chat, kind), rows in by_chat.items():
+        if kind == 'failed':
+            why = f' The reason T3 recorded: "{rows[0][3]}"' if rows[0][3] else ''
+            text = (f'PLEASE: your last turn failed {rows[0][2]:.0f} minutes ago and nothing has happened here since.{why} If the work '
+                    f'is not finished, carry on from where it stopped. If it is finished, or needs {OWNER}, say so in one line.')
+        else:
+            names = '; '.join(f'"{title}" ({ago:.0f} minutes ago)' for _, title, ago, _ in rows)
+            text = (f'PLEASE: these helpers have given their answer, but T3 still shows them working, so you may be waiting '
+                    f'for nothing: {names}. Read each answer with t3_thread_read and carry on.')
+        out.append((chat, [r[0] for r in rows], text + ' (siso-stalled, sent once for each stop)'))
+    return out
+
+
+def github(query, **given):
+    """What GitHub answers. In a question about many changes one it does not know is None there; no answer is an error."""
+    said = subprocess.run(['gh', 'api', 'graphql', '-f', f'query={query}', *(x for k, v in given.items() for x in ('-F' if isinstance(v, int) else '-f', f'{k}={v}'))],
+                          capture_output=True, text=True, timeout=60)
+    data = json.loads(said.stdout or '{}').get('data')
+    if not data or said.returncode and given:
+        raise RuntimeError(f'GitHub did not say which changes wait: {said.stderr.strip()[-300:]}')
+    return data
+
+
+def open_changes(now):
+    asked = f"is:pr is:open draft:false archived:false updated:>{now - dt.timedelta(days=WAITING_DAYS):%Y-%m-%d} " + ' '.join(f'user:{o}' for o in OURS)
+    return github(OPEN, q=asked)['search']['nodes']
+
+
+def ask_again(c):
+    """This change as it is now, with its text, its reviews and each of its checks."""
+    o, r = c['repository']['nameWithOwner'].split('/')
+    return github(AGAIN, o=o, r=r, n=c['number'])['repository']['pullRequest']
+
+
+def are_open(changes):
+    """Which of these (repo, number) are open changes: one that has landed, was closed or is an issue holds nobody up."""
+    asked = ' '.join(f'c{i}: repository(owner: "{r.split("/")[0]}", name: "{r.split("/")[1]}") {{ issueOrPullRequest(number: {n}) {{ ... on PullRequest {{ state }} }} }}'
+                     for i, (r, n) in enumerate(changes))
+    said = github(f'{{ {asked} }}')
+    return [x for i, x in enumerate(changes) if ((said.get(f'c{i}') or {}).get('issueOrPullRequest') or {}).get('state') == 'OPEN']
+
+
+def made(db, by=LEAD):
+    """[(chat, repo, number)] for each change a chat here made, the ones T3 saw it make first, then the newest first. A helper's is its lead's,
+    or with `by=ITSELF` its own.
+    T3 keeps them in the chat's own record. Its table projection_thread_pull_requests has that name and is empty (24 Dec 2026)."""
+    rows = db.execute(f"""select {by}, lower(json_extract(p.value, '$.repository')),
+        json_extract(p.value, '$.number') from {T}threads t, json_each(t.payload_json, '$.pullRequests') p where json_extract(p.value, '$.source') in ('created', 'agent')
+        order by json_extract(p.value, '$.source') = 'created' desc, json_extract(p.value, '$.linkedAt') desc""").fetchall()
+    if not rows:
+        raise RuntimeError('T3 knows no chat that made a change: it keeps them somewhere else now, and nobody can be told')
+    return rows
+
+
+def is_open(db, chat, now):
+    about = db.execute(f'select payload_json from {T}threads where thread_id = ?', (chat,)).fetchone()
+    return bool(about) and not closed(json.loads(about[0]), now)
+
+
+def owner(db, repo, now):
+    """Whom to ring about a repo: the open chat that last made a change there, else in the repo with the landing tools, else anywhere.
+    Names written down here went stale: on 24 Dec two of the four chats the alarms rang were closed, and one was on another machine."""
+    rows = made(db)
+    for where in (repo.lower(), OMARCHY_REPO, None):
+        for chat in dict.fromkeys(c for c, r, _ in rows if where in (r, None)):
+            if is_open(db, chat, now):
+                return chat
+    return rows[0][0]  # all closed: a chat that wakes up is better than an alarm that nobody gets
+
+
+def landed(c):
+    """The commit on main that is this change's last one, or None. siso's `bin/land` pushes a rebased copy to main and can leave the change open;
+    a rebase keeps the title and the minute it was written. On 24 Dec 2026 two such were passed on as waiting, an hour after they had landed."""
+    tip = c['commits']['nodes'][0]['commit']
+    main = ((c['repository']['defaultBranchRef'].get('target') or {}).get('history') or {}).get('nodes') or []
+    return next((m['oid'] for m in main if tip.get('authoredDate') and (m['messageHeadline'], m['authoredDate']) == (tip['messageHeadline'], tip['authoredDate'])), None)
+
+
+def rest(path):
+    said = subprocess.run(['gh', 'api', path], capture_output=True, text=True, timeout=60)
+    if said.returncode:
+        raise RuntimeError(f'GitHub did not answer {path}: {said.stderr.strip()[-300:]}')
+    return json.loads(said.stdout)
+
+
+def inside(c):
+    """The newer open change that holds every commit of this one, merges aside, as (number, in the merge queue, its own text puts this one first), or None.
+    A draft does not count, nor one that goes into another branch: those are built on top of this one, and wait for it."""
+    repo, n, base, head = c['repository']['nameWithOwner'], c['number'], c['baseRefName'], c['headRefOid']
+
+    def missing(where):  # the commits of this change that `where` lacks; None when there are more than GitHub names
+        said = rest(f'repos/{repo}/compare/{where}...{head}')
+        return {x['sha']: x for x in said['commits'] if len(x['parents']) == 1} if said['total_commits'] == len(said['commits']) else None
+    own = missing(base)
+    for other in rest(f'repos/{repo}/commits/{list(own)[-1]}/pulls') if own else ():
+        if other['state'] == 'open' and other['number'] > n and not other['draft'] and other['base']['ref'] == base:
+            left = missing(other['head']['sha'])
+            if left is not None and not own.keys() & left.keys():
+                o, r = repo.split('/')
+                # A train that names this one as a member counts as queued: omarchy-land lands every member and GitHub closes them. A member
+                # closed before then is left out of the train built next, which takes open changes only (25 Dec: #804, #806 and #808 after #810).
+                train = re.match(r'^(hotfix/)?train[-/]', other['head'].get('ref') or '') and re.search(rf'^- #{n} ', other['body'] or '', re.M)
+                queued = train or github(f'{{ repository(owner: "{o}", name: "{r}") {{ pullRequest(number: {other["number"]}) {{ mergeQueueEntry {{ state }} }} }} }}')['repository']['pullRequest']['mergeQueueEntry']
+                return other['number'], bool(queued), (repo, n) in lands_after({**c, 'number': other['number'], 'body': other['body']})
+    return None
+
+
+def why_red(repo, check):
+    """The first line that says what is wrong with this check, or '' when it cannot be had: the message goes out all the same."""
+    if not check.get('databaseId'):
+        return first_line(check.get('description') or '')
+    try:
+        log = subprocess.run(['gh', 'api', f"repos/{repo}/actions/jobs/{check['databaseId']}/logs"], capture_output=True, text=True, errors='replace', timeout=60)
+    except subprocess.TimeoutExpired:
+        return ''
+    script = False
+    for line in log.stdout.splitlines() if not log.returncode else ():
+        line = re.sub(r'^\S+Z ', '', re.sub(r'\x1b\[[0-9;]*m', '', line)).strip()
+        if line.startswith(('##[group]', '##[endgroup]')):
+            script = line.startswith('##[group]')  # the step's own script, not what it said
+        elif not script and REASON.match(line):
+            return first_line(line.removeprefix('##[error]'))
+    return ''
+
+
+def due(c, now):
+    """Minutes since its last push when it should be in main by now, else None: too fresh, too old, or kept back by a person."""
+    labels = {x['name'].lower() for x in c['labels']['nodes']}
+    by_machine = any('It is on `hold`' in x['body'] or "own rules refused it" in x['body'] for x in c['comments']['nodes'])
+    off = labels & {'wip', 'do-not-merge', 'no-auto-land', 'needs-owner'} or 'hold' in labels and not by_machine
+    ago = minutes(pushed(c), now)
+    if (off or c['isCrossRepository'] or c['baseRefName'] != c['repository']['defaultBranchRef']['name'] or not WAITING_MIN <= ago <= WAITING_DAYS * DAY_MIN
+            or c['title'].lower().lstrip('[( ').startswith(('wip', 'hold', 'do not merge'))):
+        return None
+    return ago
+
+
+def pushed(c):
+    return max([c['createdAt'], c['commits']['nodes'][0]['commit']['committedDate'], *(x['createdAt'] for x in c['timelineItems']['nodes'])])
+
+
+def waiting(db, changes, now):
+    """[(key, chat to tell or None, repo, title, minutes, the change)] for each change that should be in main by now."""
+    out, makers = [], made(db, ITSELF) + made(db) if changes else []  # the builder knows it; the lead hears of it once that chat is put away
+    for c in changes:
+        repo, ago = c['repository']['nameWithOwner'], due(c, now)
+        if ago is not None:
+            maker = next((chat for chat, r, m in makers if (r, m) == (repo.lower(), c['number']) and is_open(db, chat, now)), None)
+            out.append((f"{c['url']}@{c['headRefOid'][:12]}", maker, repo, c['title'], ago, c))
+    return out
+
+
+def lands_after(c):
+    """[(repo, number)] of the changes that this one's own text puts before it."""
+    repo, out = c['repository']['nameWithOwner'], []
+    for part in re.split(r'\n|(?<=[.;!?])\s', c['body'] or ''):
+        if any(p.search(part) for p in FIRST) and not re.search(r"\b(?:if|unless|whether|whichever|no longer|does not|doesn't)\b", part, re.I):
+            mine = part if re.search(r"\b(?:not|never|n't) (?:land|merge)\b", part, re.I) else re.sub(r'\bbefore ' + CHANGE_NO, '', part)  # "it must be out before #7": 7 waits for this one
+            out += [(m[1] or m[2] or repo, int(m[3])) for m in re.finditer(CHANGE_NO, mine)]
+    return [x for x in dict.fromkeys(out) if x != (repo, c['number'])]
+
+
+def written(c):
+    """What our own people and agents wrote on it since its last push, oldest first. A stranger's words do not go into an agent's chat."""
+    empty = {'CHANGES_REQUESTED': 'A review asks for changes.', 'COMMENTED': 'A review has remarks in the code.'}
+    words = [(x['createdAt'], x['body'], x) for x in c['comments']['nodes']] + [(x['submittedAt'], x['body'] or empty.get(x['state']), x) for x in c['reviews']['nodes']]
+    return [body for at, body, x in sorted(words, key=lambda w: w[0] or '') if at and at > pushed(c) and (body or '').strip() and x['authorAssociation'] in ('OWNER', 'MEMBER', 'COLLABORATOR')]
+
+
+def red(c, words):
+    """The check that is red, by GitHub's marks or by the landing timer's comment, or None."""
+    checks = c['commits']['nodes'][0]['commit']['statusCheckRollup'] or {}
+    if checks.get('state') in ('FAILURE', 'ERROR'):
+        bad = [x for x in checks['contexts']['nodes'] if (x.get('conclusion') or x.get('state')) in RED]
+        if not bad:
+            return 'a check that GitHub does not name'
+        first = min(bad, key=lambda x: (x.get('conclusion') == 'CANCELLED', x.get('completedAt') or x.get('createdAt') or ''))
+        why = why_red(c['repository']['nameWithOwner'], first)
+        return f"`{first.get('name') or first.get('context')}`" + (f': "{why}"' if why else '')
+    refused = [x for x in words if REFUSED.match(x)][-1:]
+    if refused:
+        test = re.search(r'FAIL (\S+?:\d+):\d+ :: (.+?) ::', refused[0])
+        return f'`{test[1]}` ("{test[2][:120]}"), says the landing timer' if test else f'the landing timer\'s try: "{first_line(refused[0])}"'
+    return None
+
+
+def first_line(text):
+    line = (text.strip().splitlines() or [''])[0].strip()
+    return line if len(line) <= 240 else line[:240] + '...'
+
+
+def last_word(c, maker, now):
+    """(kind, text) from the change as it is this minute; no text when there is nothing to ask of anybody."""
+    was, c = c, ask_again(c)
+    if c['state'] != 'OPEN':
+        return c['state'].lower(), ''
+    ago = due(c, now)
+    if c['isDraft'] or ago is None or c['headRefOid'] != was['headRefOid']:
+        return 'kept back', ''
+    repo, n, url = c['repository']['nameWithOwner'], c['number'], c['url']
+    there = landed(c)
+    if there:
+        return 'on main', (f"PLEASE close {url} (\"{c['title']}\"): its last commit is already on main as {there[:12]}. See that nothing else in it is missing there, "
+                           f"then `gh pr close {n} -R {repo}`. Do not land it again. (siso-stalled, sent once for each push)")
+    before = lands_after(c)
+    if before and (before := are_open(before)):
+        return 'after ' + ', '.join(f'{r}#{m}' for r, m in before), ''
+    if holder := inside(c):
+        other, queued, me_first = holder
+        return (f'in #{other}', '') if queued else (f'in #{other}', (
+            f"PLEASE: all of {url} (\"{c['title']}\") is in {repo}#{other}, which is open. Close this one with `gh pr close {n} -R {repo}`, and see that #{other} lands."
+            f"{f' The text of #{other} says that this one lands first: if that still holds, land this one and leave it open.' if me_first else ''} (siso-stalled, sent once for each push)"))
+    words, held = written(c), any(x['name'].lower() == 'hold' for x in c['labels']['nodes'])
+    fault = red(c, words)
+    if 'CONFLICTING' in (c['mergeable'], c['mergeable'] == 'UNKNOWN' and was['mergeable']) or any(REFUSED.match(x) and 'conflicts with' in first_line(x) for x in words):
+        kind, why = 'conflict', 'It conflicts with main: merge main into it and push.'
+    elif fault:
+        kind, why = 'red', f'It is red in {fault}. Mend that and push; landing it as it is will not work.'
+    elif held:
+        kind, why = 'held', 'It is on hold, and its last comment says why: mend that first.'
+    else:
+        kind, why = 'noted' if words else 'waiting', '' if words else 'Nothing I can see stops it. '
+    others = [x for x in words if not REFUSED.match(x)]
+    if others:
+        why = f'{why} Read this first, written on it after that push: "{first_line(others[-1])}" '.lstrip()
+    if kind in ('noted', 'waiting'):
+        door = DOORS.get(repo, BY_HAND).format(n=n, repo=repo, head=c['headRefOid'])
+        why += (f"{'If that does not stop it' if words else 'Do not wait for a machine'}: land it now with `{door}`, in a checkout of {'that branch' if repo == SISO_REPO else 'that repo'}.")
+    elif held:
+        why = f'{why.rstrip()} Then take the label `hold` off.'
+    return kind, (f"PLEASE: {'your change' if maker else 'a change whose chat is closed or not on this Mac,'} {url} (\"{c['title']}\") is not in main {ago:.0f} minutes after its last push. "
+                  f"{why.rstrip()} If it is not wanted any more, close it. (siso-stalled, sent once for each push)")
+
+
+def remember(told):
+    TOLD.parent.mkdir(parents=True, exist_ok=True)
+    TOLD.write_text(json.dumps(told[-1000:]))
+
+
+def main(argv):
+    told = json.loads(TOLD.read_text()) if TOLD.exists() else []
+    with sqlite3.connect(f'file:{DB}?mode=ro', uri=True, timeout=20) as db:
+        now = dt.datetime.now(dt.timezone.utc)
+        if argv[:1] == ['--owner']:
+            print(owner(db, argv[1], now))
+            return 0
+        stops = [s for s in stopped(db, now) if s[1] not in told]
+        try:
+            late, unread = waiting(db, open_changes(now), now), 0
+            rings = {repo: owner(db, repo, now) for _, _, repo, *_ in late}
+        except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:  # the agents that stopped are told all the same
+            late, unread = [], 1
+            print(f'siso-stalled: {e}', file=sys.stderr)
+    for kind, _, chat, title, ago, why in stops:
+        print(f'{kind:8} {ago:4.0f} min  {title[:60]}  -> {chat}  {why}'.rstrip())
+    failures, send = unread, '--send' in argv
+    if send:
+        told += [run for kind, run, *_ in stops if kind == 'flagged']  # listed above, once
+        remember(told)
+
+    def tell(chat, keys, text):
+        nonlocal failures, told
+        if not send:
+            return
+        told += keys  # written down first: a message that may have arrived is not sent again
+        remember(told)
+        try:
+            sent = subprocess.run(['t3', 'thread', 'send', chat, text], capture_output=True, text=True, timeout=120)
+            wrong = sent.returncode and sent.stderr.strip()[-300:]
+        except subprocess.TimeoutExpired:  # the others are told all the same
+            wrong = 'T3 did not answer in 120 seconds'
+        if wrong:
+            failures += 1
+            print(f'not sent to {chat}: {wrong}', file=sys.stderr)
+
+    for chat, runs, text in messages(stops):
+        tell(chat, runs, text)
+    piles = defaultdict(list)
+    for key, chat, repo, title, ago, c in late:
+        if key not in told:
+            try:
+                kind, text = last_word(c, chat, dt.datetime.now(dt.timezone.utc))
+            except (RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:  # not told and not written down: asked again next time
+                failures += 1
+                print(f'siso-stalled: {key}: {e}', file=sys.stderr)
+                continue
+            if text or not send:  # what stays silent would fill the log every 15 minutes
+                print(f'{kind:8} {ago:4.0f} min  {title[:60]}  -> {(chat or "nobody made it here: " + rings[repo]) if text else "nobody is told"}  {key}')
+            if not text:
+                continue
+            tell(chat or rings[repo], [key], text)
+        piles[repo].append(ago)
+    for repo, pile in piles.items():
+        key = f'pile {repo} {now:%Y-%m-%d}'
+        if len(pile) >= PILE and key not in told:
+            print(f'pile     {len(pile):4}      {repo}  -> {rings[repo]}')
+            tell(rings[repo], [key], f'PLEASE: {len(pile)} changes in {repo} are not in main an hour or more after their last push, the oldest after {max(pile):.0f} '
+                                     'minutes. One late change is its own fault; this many is the landing machine. Is it running, and what did it say last? '
+                                     '`tail ~/Library/Logs/siso/omarchy-land.out` and `.err` on the Mini. (siso-stalled, once a day for each repo)')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

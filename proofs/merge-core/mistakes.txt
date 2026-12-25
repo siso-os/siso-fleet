@@ -1,0 +1,23 @@
+skippedIsPassed~mark == 1 || (mark == 2 && !named)~mark == 1 || mark == 2
+skippedNeverCounts~mark == 1 || (mark == 2 && !named)~mark == 1
+askedTheOtherWay~(mark == 2 && !named)~(mark == 2 && named)
+unknownIsPassed~mark == 1 || (mark == 2 && !named)~mark <= 1 || (mark == 2 && !named)
+failedIsPassed~mark == 1 || (mark == 2 && !named)~mark != 0 && (mark != 2 || !named)
+onlyTheFirstCanFail~mark == 3 || rest~mark == 3
+unknownIsFailed~mark == 3 || rest~mark == 3 || mark == 0 || rest
+nothingFails~mark == 3 || rest~rest
+firstCheckForgotten~while i > 0 {\n        i -= 1;\n        let now = or_failed~while i > 1 {\n        i -= 1;\n        let now = or_failed
+firstAnswerForgotten~while i > 0 {\n        i -= 1;\n        let now = or_met~while i > 1 {\n        i -= 1;\n        let now = or_met
+anyCheckAnswers~(answers == need && counts(mark, named)) || rest~counts(mark, named) || rest
+itOnlyHasToBeThere~(answers == need && counts(mark, named)) || rest~answers == need || rest
+everyOneOfThem~(answers == need && counts(mark, named)) || rest~(answers == need && counts(mark, named)) && rest
+oneRequirementIsEnough~a && b~a || b
+lastRequirementOnly~a && b~a
+lastRequirementForgotten~while g < many {~while g + 1 < many {
+firstRequirementForgotten~let mut g: u8 = 0;~let mut g: u8 = 1;
+goodBeforeFailed~if failed { 1 } else if good { 0 }~if good { 0 } else if failed { 1 }
+goesWhenItCouldQueue~else if may_queue { 2 }~else if may_queue { 0 }
+queuesWhatFailed~if failed { 1 }~if failed && !may_queue { 1 }
+neverQueues~else if may_queue { 2 } else { 3 }~else { 3 }
+queuesAnywhere~else if may_queue { 2 } else { 3 }~else { 2 }
+failedIsNotLookedAt~let failed = any_failed(all);~let failed = any_failed(marks);

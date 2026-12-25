@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""siso-kitchen — deterministic harness hygiene gate & 7-day token-waste radar.
+
+Commands:
+  siso-kitchen check [--home DIR]     Settings every seat must keep, and seat-limits freshness. Text and skills are checked by siso-seats status.
+  siso-kitchen spend [--days N]       Live N-day token, boot-tax, compaction, and stdout-flood telemetry.
+  siso-kitchen quota                  Live multi-pool headroom (Claude seats, Codex, Gemini Neon) via seat-route status.
+"""
+import collections, glob, json, os, re, subprocess, sys, time
+from datetime import datetime, timezone
+
+REQUIRED_DENY = (
+    "Artifact", "Workflow", "ScheduleWakeup", "ReportFindings", "ListAgents",
+    "NotebookEdit", "TodoWrite", "EnterPlanMode", "ExitPlanMode",
+    "TaskCreate", "TaskUpdate", "CronCreate", "LSP",
+    "Agent(Explore)", "Agent(Plan)", "Agent(claude-code-guide)",
+    "Agent(statusline-setup)", "Agent(web-fetch)",
+)
+REQUIRED_OFF_SKILLS = (
+    "artifact-design", "artifact-diagramming", "artifact-capabilities",
+    "workflow-authoring", "plugin-authoring", "update-config",
+    "anthropic-skills:artifact-emulator", "anthropic-skills:built-in-browser",
+    "anthropic-skills:chrome-browser", "anthropic-skills:computer-use",
+    "anthropic-skills:deep-research", "anthropic-skills:docs",
+    "anthropic-skills:docx", "anthropic-skills:google-workspace",
+    "anthropic-skills:import-memory", "anthropic-skills:morning",
+    "anthropic-skills:pdf", "anthropic-skills:pptx",
+    "anthropic-skills:skill-creator", "anthropic-skills:xlsx",
+)
+SEAT_ROUTE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "seat-route")
+MAX_BASH_OUT = 15000
+MAX_MCP_OUT = 15000
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))) + "/tools")
+from control_plane.overlay import load_overlay_json  # noqa: E402
+
+PRIVATE = load_overlay_json("factory/overlay/bin-siso-kitchen.json", {})
+CLAUDE_HOMES = (".claude", *PRIVATE.get("claude_homes", ()))
+CODEX_HOMES = (".codex", *PRIVATE.get("codex_homes", ()))
+
+
+def cmd_check(home):
+    fails = []
+    md_seats = [*(f"{h}/CLAUDE.md" for h in CLAUDE_HOMES), *(f"{h}/AGENTS.md" for h in CODEX_HOMES), ".gemini/AGENTS.md"]
+    seats = 0
+    for rel in md_seats:
+        p = os.path.join(home, rel)
+        if not os.path.isfile(p):
+            continue
+        seats += 1
+        for ref in re.findall(r"`(~/Projects/[^`\s<>*]+)`", open(p, encoding="utf-8").read()):
+            if not os.path.exists(os.path.join(home, ref[2:])):
+                fails.append(f"{p}: broken path reference {ref} (fix it in kit/text/)")
+    if not seats:
+        fails.append(f"{home}: no seat instruction files found")
+
+    for rel in (f"{h}/settings.json" for h in CLAUDE_HOMES):
+        p = os.path.join(home, rel)
+        if not os.path.isfile(p):
+            continue
+        try:
+            d = json.load(open(p, encoding="utf-8"))
+        except Exception as e:
+            fails.append(f"{p}: invalid JSON ({e})")
+            continue
+        deny = set(d.get("permissions", {}).get("deny", []))
+        miss_deny = [x for x in REQUIRED_DENY if x not in deny]
+        if miss_deny:
+            fails.append(f"{p}: missing {len(miss_deny)} denied 0-call tools/agents ({', '.join(miss_deny[:4])}); fix: seat settings.json")
+        ov = d.get("skillOverrides", {})
+        miss_off = [s for s in REQUIRED_OFF_SKILLS if ov.get(s) != "off"]
+        if miss_off:
+            fails.append(f"{p}: {len(miss_off)} dead/plugin skills not off ({', '.join(miss_off[:4])}); fix: seat settings.json")
+        env = d.get("env", {})
+        for k, cap in (("BASH_MAX_OUTPUT_LENGTH", MAX_BASH_OUT), ("MAX_MCP_OUTPUT_TOKENS", MAX_MCP_OUT)):
+            val = env.get(k)
+            if not val or not str(val).isdigit() or int(val) > cap:
+                fails.append(f"{p}: env.{k}={val!r} missing or > {cap}; fix: seat settings.json")
+        if not os.path.isfile(os.path.expanduser(rg_rc := env.get("RIPGREP_CONFIG_PATH") or "")):  # a dead pointer: rg runs unfenced
+            fails.append(f"{p}: env.RIPGREP_CONFIG_PATH={rg_rc!r} unset or no file there; fix: siso-resource-deploy files")
+
+    for rel in (f"{h}/config.toml" for h in CODEX_HOMES):
+        p = os.path.join(home, rel)
+        if not os.path.isfile(p):
+            continue
+        txt = open(p, encoding="utf-8").read()
+        for flag in ("memories", "apps", "plugins"):
+            if not re.search(rf"(?m)^{flag}\s*=\s*false\b", txt):
+                fails.append(f"{p}: missing `{flag} = false` under [features] (causes 10-35KB plugin/app bloat)")
+
+    # 10 Dec miss: the full-send prompt gate must be registered in every seat.
+    for rel in (*(f"{h}/settings.json" for h in CLAUDE_HOMES), *(f"{h}/hooks.json" for h in CODEX_HOMES),
+                ".gemini/config/hooks.json"):
+        p = os.path.join(home, rel)
+        if not os.path.isdir(os.path.dirname(p)):
+            continue
+        txt = open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
+        if "full-send-gate.py" not in txt or "UserPromptSubmit" not in txt:
+            fails.append(f"{p}: full-send-gate UserPromptSubmit hook missing")
+
+    limits_file = os.path.join(home, "SISO_Workspace", "_data", "seat-limits", "limits.json")
+    if os.path.isfile(limits_file):
+        try:
+            lim = json.load(open(limits_file, encoding="utf-8"))
+            w = lim.get("written_at") or ""
+            ts = datetime.fromisoformat(w.replace("Z", "+00:00")) if w else None
+            age_s = (datetime.now(timezone.utc) - ts).total_seconds() if ts else 999999
+            if age_s > 1800:
+                fix = "fix: seat-route tick" if os.path.isfile(SEAT_ROUTE) else "seat-route not installed"
+                fails.append(f"{limits_file}: stale ({int(age_s // 60)}m old > 30m); {fix}")
+        except Exception as e:
+            fails.append(f"{limits_file}: unreadable ({e})")
+
+    if fails:
+        for f in fails:
+            print(f"FAIL {f}")
+        print(f"KITCHEN FAIL: {len(fails)} issue(s)")
+        return 1
+    print(f"PASS siso-kitchen: {seats} seats, Claude floor + output caps + Codex plugins/apps off + full-send gate")
+    return 0
+
+
+def cmd_spend(home, days):
+    cutoff = time.time() - days * 86400
+    by_model = collections.Counter()
+    sessions = []
+    for base in (f"{h}/projects" for h in CLAUDE_HOMES):
+        eb = os.path.join(home, base)
+        if not os.path.isdir(eb):
+            continue
+        for f in glob.glob(os.path.join(eb, "*", "*.jsonl")):
+            if os.path.getmtime(f) < cutoff:
+                continue
+            turns = tot = comp = first = 0
+            bash_b = 0
+            tool_map = {}
+            for line in open(f, errors="ignore"):
+                if '"compact_boundary"' in line[:500]:
+                    comp += 1
+                if '"usage"' in line and '"type":"assistant"' in line[:2500]:
+                    try:
+                        j = json.loads(line)
+                        m = j["message"]
+                        u = m["usage"]
+                        ctx = u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                        if turns == 0:
+                            first = ctx
+                        turns += 1
+                        tk = ctx + u.get("output_tokens", 0)
+                        tot += tk
+                        by_model[m.get("model", "?")] += tk
+                        for blk in m.get("content") or []:
+                            if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                                tool_map[blk.get("id")] = blk.get("name", "?")
+                    except Exception:
+                        pass
+                elif '"tool_result"' in line[:1000]:
+                    try:
+                        j = json.loads(line)
+                        for blk in j.get("message", {}).get("content") or []:
+                            if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                                if tool_map.get(blk.get("tool_use_id")) == "Bash":
+                                    c = blk.get("content", "")
+                                    if isinstance(c, str):
+                                        bash_b += len(c)
+                    except Exception:
+                        pass
+            if tot:
+                sessions.append((tot, turns, first, comp, bash_b, os.path.basename(os.path.dirname(f))[-32:]))
+    tot_all = sum(s[0] for s in sessions) or 1
+    tot_turns = sum(s[1] for s in sessions)
+    tot_comp = sum(s[3] for s in sessions)
+    boot_tok = sum(s[2] * s[1] for s in sessions)
+    opus_tok = sum(v for k, v in by_model.items() if "opus" in k.lower())
+    print(f"SISO Kitchen Spend ({days}d): {len(sessions)} sessions | {tot_turns:,} turns | {tot_all/1e9:.2f}B tok | {tot_comp} compactions")
+    print(f"  Opus share: {opus_tok/tot_all*100:.1f}% | Boot-tax share: {boot_tok/tot_all*100:.1f}% ({boot_tok/1e9:.2f}B tok) | Bash text: {sum(s[4] for s in sessions)/1e6:.1f} MB")
+    for s in sorted(sessions, reverse=True)[:5]:
+        print(f"  {s[0]/1e6:6.1f}M tok | {s[1]:4d} turns | boot={s[2]//1000:2d}k | comp={s[3]:2d} | bash={s[4]//1024:4d}KB | {s[5]}")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "check"
+    home = os.path.expanduser("~")
+    days = 7
+    i = 1
+    while i < len(args):
+        if args[i] == "--home" and i + 1 < len(args):
+            home = os.path.expanduser(args[i + 1]); i += 2
+        elif args[i] == "--days" and i + 1 < len(args):
+            days = int(args[i + 1]); i += 2
+        else:
+            print(__doc__.strip(), file=sys.stderr); return 2
+    if cmd == "check":
+        return cmd_check(home)
+    if cmd == "spend":
+        return cmd_spend(home, days)
+    if cmd == "quota":
+        if not os.path.isfile(SEAT_ROUTE):
+            print("quota unavailable: seat-route not installed")
+            return 0
+        return subprocess.call([sys.executable, SEAT_ROUTE, "status"])
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

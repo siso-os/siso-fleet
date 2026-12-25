@@ -1,0 +1,17 @@
+#!/usr/bin/env -S python3 -S
+"""siso-gh-matrix: $0 GitHub Pro public-runner parallel sweep dispatcher (siso-os/* only).
+
+Enforces a hard fail-closed privacy wall (public allowlist + secret/client/IP deny scan +
+40-runner public concurrency cap) before dispatching workflow_dispatch shards.
+Package: tools/context_diet/gh_matrix.py.
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools"))
+
+from context_diet.gh_matrix import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

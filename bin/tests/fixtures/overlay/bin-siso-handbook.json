@@ -1,0 +1,20 @@
+{
+  "walls": [
+    "**ACME LIVE is frozen**"
+  ],
+  "box_houses": "ACME or SISO",
+  "box_manual": "`docs/boxes.md` in example-org/app",
+  "checkouts": [
+    {
+      "label": "ACME app",
+      "roots": {
+        "acme": [
+          "~/no-such-folder/acme"
+        ]
+      },
+      "usual": {
+        "acme": "~/ACME_Workspace/app"
+      }
+    }
+  ]
+}

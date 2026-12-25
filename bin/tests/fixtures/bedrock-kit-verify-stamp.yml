@@ -1,0 +1,49 @@
+# verify (stamped by siso-kit): pinned actions, exact Node, bedrock and the kit checked out beside the code at a
+# pinned commit, `npm test` through strict-test-assert, receipts re-proven live. Kit-owned: edit it in the kit.
+name: verify
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+# Each trunk commit gets its own group: GitHub keeps one pending run a group, so a ref-wide group skipped trunk checks.
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    # A self-hosted label from the repo variables (pushes: SISO_CI_RUNS_ON; pull requests, whose code may come from a
+    # fork, only on their own opt-in: SISO_CI_PR_RUNS_ON), else GitHub's ubuntu-24.04.
+    runs-on: ${{ github.event_name == 'pull_request' && (vars.SISO_CI_PR_RUNS_ON || 'ubuntu-24.04') || (vars.SISO_CI_RUNS_ON || 'ubuntu-24.04') }}
+    timeout-minutes: 20
+    env:
+      TZ: UTC
+      SISO_BEDROCK: .bedrock
+      SISO_KIT: .bedrock
+      SISO_PG_TMP: /dev/shm
+      SISO_UPSTREAM_VERSION: ${{ vars.SISO_UPSTREAM_VERSION }}
+    steps:
+      # The kernel's owner/repo is the repo variable SISO_BEDROCK_REPO. Unset, checkout read this repo: "not our ref".
+      - run: test -n "$REPO" || { echo "::error::set the repo variable SISO_BEDROCK_REPO (owner/repo of the kernel)"; exit 1; }
+        env:
+          REPO: ${{ vars.SISO_BEDROCK_REPO }}
+      - run: test -n "$SISO_UPSTREAM_VERSION" || { echo "::error::set SISO_UPSTREAM_VERSION to the current Bedrock release"; exit 1; }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ vars.SISO_BEDROCK_REPO }}
+          ref: 0000000000000000000000000000000000000000
+          path: .bedrock
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.23.5
+      - run: cd .bedrock && npm ci --ignore-scripts && npm rebuild @ast-grep/cli
+      - run: if [ -f package-lock.json ]; then npm ci --ignore-scripts; fi
+      - run: npm run typecheck
+      - run: npm run verify
+      - run: npm test
+      - run: node .agents/siso-kit.ts prove . check --verify-live

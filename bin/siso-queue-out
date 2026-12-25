@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""siso-queue-out <pull request> [--look]: take one change out of Bedrock's merge queue, when its own run there is already red.
+
+GitHub keeps a red change in the queue until it reaches the front, and everything behind it is built on top of it for nothing. This takes one
+out; merge-guard refuses the bare GitHub call that does it. (Closing a pull request takes it out too, and is up to whoever owns it.) It never
+merges. It refuses, and changes nothing, unless all of this holds:
+  - the change is in the queue now, and the run is the one of its CURRENT group, not of an older one;
+  - a job that a required check asks for has failed there. Which jobs those are is read from the workflow in that very commit;
+    A job that is red only because one before it failed or was stopped (`certified`) says nothing by itself;
+  - the commit its group is built on passed that same job: the change ahead, or main for the first one. A red may be theirs.
+What it cannot see: a cause outside the queue. On 24 Dec a new tag turned `shape` red for every change, after the one ahead had passed.
+GitHub not answering, or answering something it does not know, is a refusal. --look says what it would do.
+Exit 0: out (or would be). 1: it stays, or GitHub went silent on the call itself and it says `unknown`."""
+import json, os, re, subprocess, sys
+
+REPO, FLOW = 'siso-os/siso-ecosystem', '.github/workflows/verify.yml'
+GH = os.environ.get('SISO_QUEUE_OUT_GH') or 'gh'
+RED = ('failure', 'timed_out')  # a cancelled job was stopped by somebody: it says nothing about the change
+
+
+class Refused(Exception):
+    pass
+
+
+def ask(*args):
+    try:
+        p = subprocess.run([GH, 'api', *args], capture_output=True, text=True, timeout=30)
+        if p.returncode:
+            raise ValueError((p.stderr.strip().splitlines() or ['no reason given'])[0][:160])
+        return json.loads(p.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise Refused(f'GitHub did not answer ({e})')
+
+
+def needed(flow):
+    """{job: the jobs it waits for} in the workflow."""
+    jobs, name = {}, None
+    for line in flow.split('\njobs:\n', 1)[-1].splitlines():
+        if m := re.match(r'  ([\w-]+):\s*(#.*)?$', line):
+            name = m[1]
+            jobs[name] = []
+        elif name and (m := re.match(r'    needs:\s*(.*)', line)):
+            one = re.fullmatch(r'\[([\w\s,-]+)\]|([\w-]+)', m[1].split(' #')[0].strip())
+            if not one:
+                raise Refused(f'what `{name}` needs is not written on one line, so it cannot be read')
+            jobs[name] = re.findall(r'[\w-]+', one[0])
+    return jobs
+
+
+def asked_for(jobs, required):
+    """The jobs that decide the required checks: those checks, and every job they need, and those need in turn."""
+    found, todo = set(), list(required)
+    while todo:
+        job = todo.pop()
+        if job not in jobs:
+            raise Refused(f'the workflow has no job `{job}`')
+        if job not in found:
+            found.add(job)
+            todo += jobs[job]
+    return found
+
+
+def own_red(needs, required, mine, under):
+    """The failed jobs that count and are this change's own. `under`: the jobs of the commit its group is built on."""
+    job = lambda n: n.split(' (')[0]  # `tests (1/3)` is one of the runs of `tests`
+    asked, broke = asked_for(needs, required), {job(n) for n, said in mine.items() if said in (*RED, 'cancelled')}
+    red = [n for n, said in mine.items() if said in RED and job(n) in asked and not broke & (asked_for(needs, [job(n)]) - {job(n)})]
+    if not red:
+        raise Refused('no job that counts is red in its current run' + ('' if all(mine.values()) else ', which is still going'))
+    own = [n for n in red if under.get(n) == 'success']
+    if not own:
+        raise Refused(f"{', '.join(red)} is red, but what its group is built on has not passed that job, so the red may come from there")
+    return own
+
+
+def queue():
+    got = ask('graphql', '-f', 'query={repository(owner:"%s",name:"%s"){mergeQueue(branch:"main"){entries(first:100){nodes{baseCommit{oid} headCommit{oid} pullRequest{number id}}}}}}' % tuple(REPO.split('/')))
+    try:
+        return [(e['pullRequest']['number'], e['pullRequest']['id'], (e['headCommit'] or {}).get('oid'), (e['baseCommit'] or {}).get('oid')) for e in got['data']['repository']['mergeQueue']['entries']['nodes']]
+    except (KeyError, TypeError):
+        raise Refused('GitHub did not say what is in the queue')
+
+
+def jobs(commit):
+    """{job: how it ended, None while it has not} of the newest queue run on exactly this commit."""
+    runs = [r for r in ask(f'repos/{REPO}/actions/runs?event=merge_group&head_sha={commit}&per_page=100')['workflow_runs'] if r['path'] == FLOW and r['head_sha'] == commit]
+    if not runs:
+        return {}
+    got = ask(f"repos/{REPO}/actions/runs/{max(r['id'] for r in runs)}/jobs?per_page=100")
+    if got['total_count'] != len(got['jobs']):
+        raise Refused('the run has more jobs than one page shows')
+    return {j['name']: j['conclusion'] for j in got['jobs']}
+
+
+def look(pr):
+    """(its place in the queue, its own red jobs), or Refused."""
+    line = queue()
+    at = next((i for i, e in enumerate(line) if e[0] == pr), None)
+    if at is None:
+        raise Refused('it is not in the queue')
+    entry = line[at]
+    _, _, commit, under = entry
+    if not (commit and under) or (at and line[at - 1][2] != under):
+        raise Refused('GitHub has not built its group yet on what stands ahead of it now')
+    rules = [c['context'] for r in ask(f'repos/{REPO}/rules/branches/main') if r['type'] == 'required_status_checks' for c in r['parameters']['required_status_checks']]
+    if not rules:
+        raise Refused('GitHub names no required check')
+    p = subprocess.run([GH, 'api', '-H', 'Accept: application/vnd.github.raw', f'repos/{REPO}/contents/{FLOW}?ref={commit}'], capture_output=True, text=True, timeout=30)
+    if p.returncode:
+        raise Refused('GitHub did not give the workflow of that commit')
+    return entry, own_red(needed(p.stdout), rules, jobs(commit), jobs(under))
+
+
+def take_out(entry):
+    """'' when it is out, else why it is not. An answer that did not come says nothing, so the queue itself is asked."""
+    try:
+        done = ask('graphql', '-f', 'query=mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{id}}}', '-f', f'id={entry[1]}')
+        trouble = f"GitHub said no: {done['errors'][0].get('message')}" if done.get('errors') else ''
+    except Refused as e:
+        trouble = str(e)
+    if not trouble:
+        return ''
+    try:
+        return trouble if any(e[0] == entry[0] for e in queue()) else ''
+    except Refused as e:
+        print(f'unknown: {REPO}#{entry[0]} may be out or not: {trouble}, and then {e}. Look again.')
+        raise SystemExit(1)
+
+
+def main(args):
+    numbers = [a for a in args if re.fullmatch(r'[1-9]\d*', a)]
+    if len(numbers) != 1 or set(args) - {*numbers, '--look'}:
+        print(__doc__)
+        return 1
+    pr = int(numbers[0])
+    try:
+        entry, red = look(pr)
+        if '--look' not in args:
+            if entry not in queue():  # main may have moved while we read: then it has a new group, with a run of its own
+                raise Refused('its group changed just now')
+            if trouble := take_out(entry):
+                raise Refused(trouble)
+    except Refused as e:
+        print(f'refused: {REPO}#{pr} stays in the queue: {e}')
+        return 1
+    except Exception as e:  # an answer of another shape than the one we know
+        print(f'refused: {REPO}#{pr} stays in the queue: GitHub answered something unknown ({type(e).__name__}: {e})')
+        return 1
+    print(f"{'would take out' if '--look' in args else 'out'}: {REPO}#{pr}, group {entry[2][:9]}, red: {', '.join(red)}")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# trunk-keep: keep read-only trunk checkouts within 2 minutes of origin without touching dirty lanes.
+# Usage:
+#   trunk-keep [--config <tsv>] [--state-dir <dir>] [--timeout <sec>]
+#   trunk-keep status [--config <tsv>] [--state-dir <dir>]
+#
+# State file format (<state-dir>/<name>):
+#   OK <short_sha> <epoch> <moved_commits>
+#   DIRTY <short_sha> <epoch> <reason>
+#   FETCH_ERR <short_sha> <epoch> <reason>
+#   MISSING - <epoch> <path>
+#
+# Config rows: name<TAB>path<TAB>remote<TAB>branch[<TAB>optional]. An optional trunk that this machine does not
+# have records nothing (no MISSING warning, and a state left from when it existed is removed).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+CONFIG="${TRUNK_KEEP_CONFIG:-$ROOT_DIR/agents/trunks.tsv}"
+STATE_DIR="${TRUNK_KEEP_STATE:-$HOME/.local/state/trunk-keep}"
+FETCH_TIMEOUT="${TRUNK_KEEP_TIMEOUT:-45}"
+MODE="sync"
+
+if [[ "${1:-}" == "status" ]]; then
+  MODE="status"
+  shift
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config) CONFIG="$2"; shift 2 ;;
+    --state-dir) STATE_DIR="$2"; shift 2 ;;
+    --timeout) FETCH_TIMEOUT="$2"; shift 2 ;;
+    -h|--help)
+      sed -n '2,12p' "$0"
+      exit 0
+      ;;
+    *) echo "trunk-keep: unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+expand_path() {
+  local p="$1"
+  case "$p" in
+    '~/'*) printf '%s/%s\n' "$HOME" "${p#'~/'}" ;;
+    '~')   printf '%s\n' "$HOME" ;;
+    *)     printf '%s\n' "$p" ;;
+  esac
+}
+
+write_state() {
+  local name="$1" line="$2"
+  mkdir -p "$STATE_DIR"
+  local tmp="$STATE_DIR/.${name}.tmp.$$"
+  printf '%s\n' "$line" > "$tmp"
+  mv -f "$tmp" "$STATE_DIR/$name"
+}
+
+if [[ "$MODE" == "status" ]]; then
+  now="$(date +%s)"
+  ok_parts=()
+  dirty_parts=()
+  if [[ ! -f "$CONFIG" ]]; then
+    echo "trunks: config missing ($CONFIG)"
+    exit 1
+  fi
+  while IFS=$'\t' read -r name raw_path remote branch flags _rest; do
+    [[ -z "${name:-}" || "$name" == \#* ]] && continue
+    sf="$STATE_DIR/$name"
+    if [[ ! -f "$sf" ]]; then
+      [[ "${flags:-}" == *optional* ]] && continue  # an optional trunk this machine does not have
+      dirty_parts+=("${name}=never")
+      continue
+    fi
+    read -r st sha ts info < "$sf" || continue
+    age=$(( now - ${ts:-0} ))
+    if [[ "$st" == "OK" ]]; then
+      ok_parts+=("${name}=${sha} ✓ ${age}s")
+    else
+      dirty_parts+=("${name}=${st}(${info:-?})")
+    fi
+  done < "$CONFIG"
+  out="trunks:"
+  (( ${#ok_parts[@]} )) && out+=" $(IFS=' | '; echo "${ok_parts[*]}")"
+  if (( ${#dirty_parts[@]} )); then
+    out+=" | WARN: $(IFS=', '; echo "${dirty_parts[*]}")"
+  else
+    out+=" | DIRTY: none"
+  fi
+  echo "$out"
+  exit 0
+fi
+
+if [[ ! -f "$CONFIG" ]]; then
+  echo "trunk-keep: config not found: $CONFIG" >&2
+  exit 1
+fi
+
+mkdir -p "$STATE_DIR"
+
+# Airtime yield: if siso-air governor reports active Wi-Fi congestion or House-Active Auto-Yield ("Dad Mode")
+# within the last 60s, skip this 2-minute sync tick silently (zero packets) unless TRUNK_KEEP_FORCE=1.
+airtime_congested() {
+  [[ "${TRUNK_KEEP_FORCE:-0}" == "1" ]] && return 1
+  local sf="${SISO_AIRTIME_STATE:-$HOME/.local/state/siso-airtime/state.json}"
+  [[ -f "$sf" ]] || return 1
+  local mtime now
+  now="$(date +%s)"
+  mtime="$(stat -c %Y "$sf" 2>/dev/null || stat -f %m "$sf" 2>/dev/null || echo 0)"
+  (( now - mtime <= 60 )) || return 1
+  grep -Eq '"yieldToHouse":[[:space:]]*true|"congestion":[[:space:]]*"(air|both)"' "$sf"
+}
+
+if airtime_congested; then
+  exit 0
+fi
+
+# Portable timeout wrapper (macOS lacks GNU timeout by default).
+# Every fetch runs with gc.auto=0 and maintenance.auto=false (prevents multi-GiB tmp_pack_* leak on big repos;
+# git-tidy, at the end of this file, does that work instead),
+# plus protocol v2 + skipping negotiation for minimal RTT/bytes when commits actually move.
+FETCH_GIT_FLAGS=(-c gc.auto=0 -c maintenance.auto=false -c protocol.version=2 -c fetch.negotiationAlgorithm=skipping)
+
+run_ls_remote() {
+  local dir="$1" remote="$2" branch="$3" out=""
+  if command -v timeout >/dev/null 2>&1; then
+    out="$(timeout "$FETCH_TIMEOUT" git -c protocol.version=2 -C "$dir" ls-remote --heads "$remote" "refs/heads/$branch" 2>/dev/null || true)"
+  else
+    out="$(git -c protocol.version=2 -C "$dir" ls-remote --heads "$remote" "refs/heads/$branch" 2>/dev/null || true)"
+  fi
+  awk 'NR==1 { print $1 }' <<< "$out"
+}
+
+run_fetch() {
+  local dir="$1" remote="$2" branch="$3"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$FETCH_TIMEOUT" git "${FETCH_GIT_FLAGS[@]}" -C "$dir" fetch -q "$remote" "$branch"
+  else
+    git "${FETCH_GIT_FLAGS[@]}" -C "$dir" fetch -q "$remote" "$branch"
+  fi
+}
+
+# Files git does not track are no reason to stay behind: git itself refuses a move that would overwrite one.
+check_dirty_reason() {
+  local dir="$1"
+  if ! git -C "$dir" diff --quiet --ignore-submodules -- || ! git -C "$dir" diff --cached --quiet --ignore-submodules --; then
+    echo "tracked-changes"
+    return 0
+  fi
+  return 1
+}
+
+sync_one() {
+  local name="$1" raw_path="$2" remote="$3" branch="$4" flags="${5:-}"
+  local dir now head_sha full_head remote_sha target_sha cur_branch ahead moved dirty_reason
+  dir="$(expand_path "$raw_path")"
+  now="$(date +%s)"
+
+  if [[ ! -d "$dir" ]] || ! git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+    if [[ "$flags" == *optional* ]]; then
+      rm -f "$STATE_DIR/$name"  # not on this machine: nothing to keep current, nothing to warn about
+      return 0
+    fi
+    write_state "$name" "MISSING - $now $dir"
+    return 0
+  fi
+
+  # One run at a time for each checkout, by a lock on descriptor 9 that the kernel drops when the call or the process ends.
+  # Perl, because macOS has no flock. As a folder judged dead after 10 minutes, a slow fetch was joined by a second run.
+  perl -e 'use Fcntl ":flock"; open(F, ">&=9") && flock(F, LOCK_EX|LOCK_NB) or exit 1' || return 0
+
+  head_sha="$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || echo '-')"
+  full_head="$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo '')"
+
+  # Fast path: single protocol-v2 ls-remote ref check skips full `git fetch` when remote SHA == HEAD.
+  remote_sha="$(run_ls_remote "$dir" "$remote" "$branch")"
+  if [[ "$remote_sha" =~ ^[0-9a-f]{40}$ && -n "$full_head" && "$remote_sha" == "$full_head" ]]; then
+    if dirty_reason="$(check_dirty_reason "$dir")"; then
+      write_state "$name" "DIRTY $head_sha $now $dirty_reason"
+      return 0
+    fi
+    cur_branch="$(git -C "$dir" branch --show-current 2>/dev/null || true)"
+    if [[ -z "$cur_branch" || "$cur_branch" == "$branch" ]]; then
+      write_state "$name" "OK $head_sha $now 0"
+    else
+      write_state "$name" "DIRTY $head_sha $now branch=$cur_branch"
+    fi
+    return 0
+  fi
+
+  if ! run_fetch "$dir" "$remote" "$branch" 2>/dev/null; then
+    write_state "$name" "FETCH_ERR $head_sha $now fetch-failed"
+    return 0
+  fi
+
+  target_sha="$(git -C "$dir" rev-parse --short FETCH_HEAD)"
+
+  # Refuse if any staged or unstaged changes exist
+  if dirty_reason="$(check_dirty_reason "$dir")"; then
+    write_state "$name" "DIRTY $head_sha $now $dirty_reason"
+    return 0
+  fi
+
+  cur_branch="$(git -C "$dir" branch --show-current 2>/dev/null || true)"
+
+  # A branch left here with nothing unsaved and no commit for a day is finished with. It keeps its commits; this folder goes
+  # back to the trunk so new chats start with current rules, code and guards.
+  local log
+  log="$(git -C "$dir" rev-parse --path-format=absolute --git-path logs/HEAD 2>/dev/null || true)"
+  if [[ -n "$cur_branch" && "$cur_branch" != "$branch" && -n "$(find "$log" -mmin +1440 2>/dev/null || true)" ]]; then
+    cur_branch=""
+  fi
+
+  if [[ -z "$cur_branch" ]]; then
+    # Detached read-only trunk checkout (standard on Omarchy laptop)
+    if [[ "$(git -C "$dir" rev-parse HEAD)" == "$(git -C "$dir" rev-parse FETCH_HEAD)" ]]; then
+      write_state "$name" "OK $head_sha $now 0"
+      return 0
+    fi
+    moved="$(git -C "$dir" rev-list --count HEAD..FETCH_HEAD 2>/dev/null || echo 0)"
+    if git -C "$dir" checkout -q --detach FETCH_HEAD 2>/dev/null; then
+      write_state "$name" "OK $target_sha $now $moved"
+    else
+      write_state "$name" "DIRTY $head_sha $now checkout-refused"
+    fi
+  elif [[ "$cur_branch" == "$branch" ]]; then
+    # On target trunk branch (e.g., main or a machine's own trunk): ff-only if 0 unpushed commits
+    ahead="$(git -C "$dir" rev-list --count FETCH_HEAD..HEAD 2>/dev/null || echo 1)"
+    if [[ "$ahead" != "0" ]]; then
+      write_state "$name" "DIRTY $head_sha $now ahead=$ahead"
+      return 0
+    fi
+    if [[ "$(git -C "$dir" rev-parse HEAD)" == "$(git -C "$dir" rev-parse FETCH_HEAD)" ]]; then
+      write_state "$name" "OK $head_sha $now 0"
+      return 0
+    fi
+    moved="$(git -C "$dir" rev-list --count HEAD..FETCH_HEAD 2>/dev/null || echo 0)"
+    if git -C "$dir" merge --ff-only -q FETCH_HEAD 2>/dev/null; then
+      write_state "$name" "OK $target_sha $now $moved"
+    else
+      write_state "$name" "DIRTY $head_sha $now non-ff"
+    fi
+  else
+    write_state "$name" "DIRTY $head_sha $now branch=$cur_branch"
+  fi
+}
+
+while IFS=$'\t' read -r name raw_path remote branch flags _rest; do
+  [[ -z "${name:-}" || "$name" == \#* ]] && continue
+  sync_one "$name" "$raw_path" "$remote" "$branch" "${flags:-}" 9>>"$STATE_DIR/.held-$name"
+done < "$CONFIG"
+
+# These fetches leave a pack each and never tidy up after themselves (FETCH_GIT_FLAGS): once a day, join them.
+"$SCRIPT_DIR/git-tidy" || true

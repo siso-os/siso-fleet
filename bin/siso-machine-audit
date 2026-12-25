@@ -1,0 +1,1136 @@
+#!/usr/bin/env python3
+"""siso-machine-audit: zero-token cross-platform (Omarchy Linux + macOS Mac Mini) efficiency auditor & safe reaper.
+
+Audits and reports in one fast call (JSON or human table):
+  1. System load, RAM, swap/zram, Linux PSI, tmpfs (/tmp, /dev/shm)
+  2. Shared siso-mcp-gateway health + duplicate per-agent stdio MCP detector
+  3. Daemon/timer hygiene: failed/crash-looping units, RAM hogs, prohibited laptop bloat, Mini VM oversubscription
+  4. Leaked ephemeral infra: orphaned PG16 test clusters (PPID=1, 0 clients), orphaned headless test Chrome/Chromium (PPID=1, 0 CDP clients), stale Docker dev stacks
+  5. Live agent runtime footprint (agy / claude / codex / t3)
+  6. Disk OS (`siso-disk doctor --json`) score & SQLite bloat (T3's database, atlas.sqlite, thread_history)
+
+With `--reap`, performs ONLY verified fail-closed cleanups:
+  - Cleanly stops orphaned PG16 test clusters (> --pg-min-age-min old, PPID=1, 0 clients) via pg_ctl -m fast stop
+    and removes their verified disposable temp dir.
+  - Terminates orphaned headless test Chrome/Chromium instances (> --chrome-min-age-min old, PPID=1, disposable temp
+    --user-data-dir, 0 established TCP CDP clients) and their helper child trees.
+  - Delegates tmpfs/disk cleanup to `siso-disk tmp --apply --json` (single storage mutator invariant).
+Never kills active user agents, system Postgres, or live containers without explicit user flags.
+Exits 1 only for a CRITICAL finding, so a scheduled run shows as failing when somebody has to act, not on every warning.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+SCHEMA = "siso.machine-audit/1"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent) + "/tools")
+from control_plane.overlay import load_overlay_json  # noqa: E402
+
+PRIVATE = load_overlay_json("factory/overlay/bin-siso-machine-audit.json", {})
+GATEWAY_HEALTH_URL = os.environ.get("SISO_MCP_GATEWAY_HEALTH", "http://127.0.0.1:18440/health")
+STDIO_MCP_MARKERS = (
+    "tf-mcp.ts",
+    "siso-spells-mcp",
+    "siso-codegraph-mcp",
+    "siso-control-mcp",
+    "wg-mcp.ts",
+    "siso-ui-bank-mcp",
+    "notebooklm-mcp",
+)
+LAPTOP_FORBIDDEN_UNITS = (
+    "siso-ci.service",
+    "ci-burst-poll.timer",
+    "pixel-adb.timer",
+    "netlog.service",
+    "siso-spend-feed.timer",
+    *PRIVATE.get("laptop_forbidden_units", ()),
+)
+DISPOSABLE_PG_ROOTS = ("/tmp/", "/dev/shm/")
+DISPOSABLE_PG_PREFIXES = (
+    "vr05-", "vr05-sock-", "infra-v3-pg-", "radar-", "hh-auth-", "e8-", "tpg-", "pg-tpl-",
+    *PRIVATE.get("pg_prefixes", ()),
+)
+NESTED_PG_PREFIXES = ("radar-", "hh-auth-", *PRIVATE.get("nested_pg_prefixes", ()))  # the data dir sits two levels down
+PG_SYS_BACKENDS = (
+    "checkpointer", "background writer", "walwriter",
+    "autovacuum", "logical replication", "archiver", "stats", "logger",
+)
+CHROME_MAIN_MARKERS = (
+    "Google Chrome.app/Contents/MacOS/Google Chrome",
+    "Chromium.app/Contents/MacOS/Chromium",
+    "/google-chrome",
+    "/chromium",
+    "chrome-headless-shell",
+)
+DISPOSABLE_CHROME_ROOTS = ("/tmp/", "/private/tmp/", "/dev/shm/")
+DISPOSABLE_CHROME_PREFIXES = (
+    *PRIVATE.get("chrome_prefixes", ()),
+    "puppeteer_dev_chrome_profile-",
+    "playwright_",
+    "mut-uip-",
+    "box-role-drill-",
+    "sxbg",
+)
+PROTECTED_CHROME_PATH_MARKERS = (
+    "Library/Application Support",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".t3/userdata",
+)
+
+
+def _run(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, "", str(exc)
+
+
+def parse_etime_seconds(etime: str) -> int:
+    """Parse ps etime format `[[DD-]HH:]MM:SS` into seconds."""
+    s = (etime or "").strip()
+    if not s:
+        return 0
+    days = 0
+    if "-" in s:
+        d_part, s = s.split("-", 1)
+        if not d_part.isdigit():
+            return 0
+        days = int(d_part)
+    parts = s.split(":")
+    if not all(p.isdigit() for p in parts):
+        return 0
+    nums = [int(p) for p in parts]
+    if len(nums) == 2:
+        return days * 86400 + nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return days * 86400 + nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return 0
+
+
+def parse_ps_rows(raw: str) -> list[dict[str, Any]]:
+    rows = []
+    for line in raw.splitlines():
+        m = re.match(r"\s*(\d+)\s+(\d+)\s+(\d+)\s+([0-9.]+)\s+(\S+)\s+(.*)$", line)
+        if not m:
+            continue
+        rows.append({
+            "pid": int(m.group(1)),
+            "ppid": int(m.group(2)),
+            "rss_kb": int(m.group(3)),
+            "cpu_pct": float(m.group(4)),
+            "etime": m.group(5),
+            "age_s": parse_etime_seconds(m.group(5)),
+            "args": m.group(6).strip(),
+        })
+    return rows
+
+
+def collect_processes() -> list[dict[str, Any]]:
+    cmd = (
+        ["ps", "-eo", "pid=,ppid=,rss=,%cpu=,etime=,args="]
+        if platform.system() == "Linux"
+        else ["ps", "-Ao", "pid=,ppid=,rss=,%cpu=,etime=,args="]
+    )
+    rc, out, _ = _run(cmd, timeout=5.0)
+    return parse_ps_rows(out) if rc == 0 else []
+
+
+def probe_system() -> dict[str, Any]:
+    os_name = platform.system().lower()
+    cores = os.cpu_count() or 1
+    try:
+        l1, l5, l15 = os.getloadavg()
+    except OSError:
+        l1 = l5 = l15 = 0.0
+    info: dict[str, Any] = {
+        "host": platform.node(),
+        "os": os_name,
+        "cores": cores,
+        "load1": round(l1, 2),
+        "load5": round(l5, 2),
+        "load15": round(l15, 2),
+    }
+    if os_name == "linux":
+        mem: dict[str, int] = {}
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        toks = v.split()
+                        if toks and toks[0].isdigit():
+                            mem[k.strip()] = int(toks[0]) * 1024
+        except OSError:
+            pass
+        info["ram_total_mib"] = round(mem.get("MemTotal", 0) / (1 << 20), 1)
+        info["ram_avail_mib"] = round(mem.get("MemAvailable", 0) / (1 << 20), 1)
+        sw_tot = mem.get("SwapTotal", 0)
+        sw_free = mem.get("SwapFree", 0)
+        info["swap_total_mib"] = round(sw_tot / (1 << 20), 1)
+        info["swap_used_mib"] = round(max(0, sw_tot - sw_free) / (1 << 20), 1)
+        psi: dict[str, Any] = {}
+        for kind in ("cpu", "memory", "io"):
+            try:
+                txt = Path(f"/proc/pressure/{kind}").read_text()
+                m = re.search(r"some\s+avg10=([0-9.]+)\s+avg60=([0-9.]+)", txt)
+                if m:
+                    psi[kind] = {"some_avg10": float(m.group(1)), "some_avg60": float(m.group(2))}
+            except OSError:
+                pass
+        info["psi"] = psi
+        tmpfs = {}
+        for mp in ("/tmp", "/dev/shm"):
+            try:
+                st = os.statvfs(mp)
+                tot = st.f_blocks * st.f_frsize
+                used = (st.f_blocks - st.f_bfree) * st.f_frsize
+                tmpfs[mp] = {
+                    "used_mib": round(used / (1 << 20), 1),
+                    "total_mib": round(tot / (1 << 20), 1),
+                    "used_pct": round(used * 100.0 / tot, 1) if tot else 0.0,
+                }
+            except OSError:
+                pass
+        info["tmpfs"] = tmpfs
+    elif os_name == "darwin":
+        rc, out, _ = _run(["sysctl", "-n", "hw.memsize"])
+        if rc == 0 and out.strip().isdigit():
+            info["ram_total_mib"] = round(int(out.strip()) / (1 << 20), 1)
+        rc, out, _ = _run(["sysctl", "vm.swapusage"])
+        if rc == 0:
+            m_used = re.search(r"used\s*=\s*([0-9.]+)([MG])", out)
+            if m_used:
+                val = float(m_used.group(1))
+                info["swap_used_mib"] = round(val * (1024 if m_used.group(2) == "G" else 1), 1)
+    return info
+
+
+def probe_mcp(procs: list[dict[str, Any]]) -> dict[str, Any]:
+    gw: dict[str, Any] = {"ok": False, "pid": None, "rss_mib": 0.0, "backends": {}}
+    try:
+        with urllib.request.urlopen(GATEWAY_HEALTH_URL, timeout=2.0) as r:
+            doc = json.loads(r.read().decode("utf-8", "replace"))
+            gw["ok"] = bool(doc.get("ok"))
+            gw["pid"] = doc.get("pid")
+            gw["rss_mib"] = round(int(doc.get("rssBytes") or 0) / (1 << 20), 1)
+            gw["backends"] = {
+                k: {"available": v.get("available"), "running": v.get("running"), "requests": v.get("requests", 0)}
+                for k, v in (doc.get("backends") or {}).items()
+            }
+    except Exception as exc:
+        gw["error"] = str(exc)
+
+    gw_pid = gw.get("pid")
+    gw_pids = {p["pid"] for p in procs if "siso-mcp-gateway" in p["args"]}
+    if gw_pid:
+        gw_pids.add(int(gw_pid))
+
+    dup_stdio = []
+    for p in procs:
+        args = p["args"]
+        if "siso-mcp-gateway" in args:
+            continue
+        matched = next((m for m in STDIO_MCP_MARKERS if m in args), None)
+        if not matched:
+            continue
+        if p["ppid"] in gw_pids:
+            continue
+        dup_stdio.append({
+            "pid": p["pid"],
+            "ppid": p["ppid"],
+            "marker": matched,
+            "rss_mib": round(p["rss_kb"] / 1024.0, 1),
+            "age_s": p["age_s"],
+        })
+    return {
+        "gateway": gw,
+        "duplicate_stdio_count": len(dup_stdio),
+        "duplicate_stdio_rss_mib": round(sum(x["rss_mib"] for x in dup_stdio), 1),
+        "duplicate_stdio": dup_stdio,
+    }
+
+
+def probe_agents(procs: list[dict[str, Any]]) -> dict[str, Any]:
+    buckets: dict[str, list[dict[str, Any]]] = {"agy": [], "claude": [], "codex": [], "t3": []}
+    for p in procs:
+        a = p["args"]
+        if "agy acp" in a:
+            buckets["agy"].append(p)
+        elif ("/claude " in a or a.startswith("claude ")) and "--output-format" in a:
+            buckets["claude"].append(p)
+        elif "codex" in a and "app-server" in a:
+            buckets["codex"].append(p)
+        elif "t3code" in a or "t3 serve" in a:
+            buckets["t3"].append(p)
+    summary = {}
+    stale = []
+    for k, lst in buckets.items():
+        summary[k] = {
+            "count": len(lst),
+            "rss_mib": round(sum(x["rss_kb"] for x in lst) / 1024.0, 1),
+        }
+        if k in ("agy", "claude"):
+            for x in lst:
+                if x["age_s"] >= 12 * 3600:
+                    stale.append({"kind": k, "pid": x["pid"], "etime": x["etime"], "rss_mib": round(x["rss_kb"] / 1024.0, 1)})
+    return {"summary": summary, "stale_over_12h": stale}
+
+
+def detect_orphaned_pg(procs: list[dict[str, Any]], min_age_s: int = 1800) -> list[dict[str, Any]]:
+    home_tmp = os.path.expanduser("~/tmp/")
+    allowed_roots = (*DISPOSABLE_PG_ROOTS, home_tmp, *map(os.path.expanduser, PRIVATE.get("pg_roots", ())))
+    masters = []
+    children: dict[int, list[dict[str, Any]]] = {}
+    for p in procs:
+        a = p["args"]
+        if "postgres -D " in a and "/opt/homebrew/var/postgresql@16" not in a:
+            m = re.search(r"-D\s+(\S+)", a)
+            if m:
+                masters.append((p, m.group(1)))
+        elif "postgres:" in a:
+            children.setdefault(p["ppid"], []).append(p)
+
+    orphans = []
+    for p, ddir in masters:
+        if not any(ddir.startswith(r) for r in allowed_roots):
+            continue
+        kids = children.get(p["pid"], [])
+        clients = [k for k in kids if not any(s in k["args"] for s in PG_SYS_BACKENDS)]
+        if p["ppid"] == 1 and len(clients) == 0 and p["age_s"] >= min_age_s:
+            orphans.append({
+                "pid": p["pid"],
+                "age_s": p["age_s"],
+                "etime": p["etime"],
+                "data_dir": ddir,
+                "rss_mib": round((p["rss_kb"] + sum(k["rss_kb"] for k in kids)) / 1024.0, 1),
+            })
+    return orphans
+
+
+def _chrome_has_cdp_client(pid: int) -> bool:
+    """Return True if pid has any ESTABLISHED TCP client (or if lsof is unavailable/errors: fail-closed)."""
+    lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None)
+    if not lsof_bin:
+        return True
+    rc, out, err = _run([lsof_bin, "-Pan", "-p", str(pid), "-iTCP", "-sTCP:ESTABLISHED"], timeout=3.0)
+    if rc not in (0, 1):
+        return True
+    if rc == 1 and err.strip():
+        return True
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    return len(lines) > 1
+
+
+def _disposable_chrome_parts(udir: str, home_tmp: str) -> tuple[str, ...]:
+    """Path parts below the disposable root that holds this profile, or () when it is not disposable.
+    Resolved first, so `/tmp/../home/me/x` and a symlink out of /tmp are judged by where they really are."""
+    real = os.path.realpath(udir)
+    if any(m in p for m in PROTECTED_CHROME_PATH_MARKERS for p in (udir, real)):
+        return ()
+    for root in (*DISPOSABLE_CHROME_ROOTS, home_tmp):
+        base = os.path.realpath(root)
+        if real.startswith(base + os.sep):
+            return Path(real).relative_to(base).parts
+    if "/var/folders/" in real and "/T/" in real:
+        parts = Path(real.split("/T/", 1)[1]).parts
+        return parts if parts and parts[0].startswith(DISPOSABLE_CHROME_PREFIXES) else ()
+    return ()
+
+
+def _collect_descendants(root_pid: int, children_map: dict[int, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    desc: list[dict[str, Any]] = []
+    stack = list(children_map.get(root_pid, []))
+    seen = {root_pid}
+    while stack:
+        cur = stack.pop()
+        cpid = cur["pid"]
+        if cpid in seen:
+            continue
+        seen.add(cpid)
+        desc.append(cur)
+        stack.extend(children_map.get(cpid, []))
+    return desc
+
+
+def detect_orphaned_chrome(
+    procs: list[dict[str, Any]],
+    min_age_s: int = 600,
+    has_cdp_client: Callable[[int], bool] = _chrome_has_cdp_client,
+) -> list[dict[str, Any]]:
+    """Detect fail-closed orphaned headless test Chrome/Chromium instances (PPID=1, disposable temp profile, 0 CDP clients)."""
+    home_tmp = os.path.expanduser("~/tmp/")
+    children_map: dict[int, list[dict[str, Any]]] = {}
+    candidates: list[tuple[dict[str, Any], str]] = []
+
+    for p in procs:
+        children_map.setdefault(p["ppid"], []).append(p)
+        a = p["args"]
+        if "--type=" in a or "chrome_crashpad_handler" in a:
+            continue
+        if not any(marker in a for marker in CHROME_MAIN_MARKERS):
+            continue
+        if not re.search(r"(?:^|\s)--headless(?:=\S+|\s|$)", a):
+            continue
+        m_udir = re.search(r"--user-data-dir=(\S+)", a)
+        if not m_udir:
+            continue
+        udir = m_udir.group(1).strip("\"'")
+        if not _disposable_chrome_parts(udir, home_tmp):
+            continue
+        candidates.append((p, udir))
+
+    root_orphan_pids = {p["pid"] for p, _ in candidates if p["ppid"] == 1}
+    orphans: list[dict[str, Any]] = []
+    for p, udir in candidates:
+        if p["ppid"] != 1 and p["ppid"] not in root_orphan_pids:
+            continue
+        if p["age_s"] < min_age_s:
+            continue
+        if has_cdp_client(p["pid"]):
+            continue
+        desc = _collect_descendants(p["pid"], children_map)
+        helper_pids = [d["pid"] for d in desc]
+        orphans.append({
+            "pid": p["pid"],
+            "ppid": p["ppid"],
+            "age_s": p["age_s"],
+            "etime": p["etime"],
+            "user_data_dir": udir,
+            "helper_count": len(helper_pids),
+            "helper_pids": helper_pids,
+            "rss_mib": round((p["rss_kb"] + sum(d["rss_kb"] for d in desc)) / 1024.0, 1),
+        })
+    return orphans
+
+
+def detect_orphaned_ffmpeg(
+    procs: list[dict[str, Any]],
+    min_age_s: int = 1800,
+    has_tcp_client: Callable[[int], bool] = _chrome_has_cdp_client,
+) -> list[dict[str, Any]]:
+    """Detect fail-closed orphaned loopback RTMP test ffmpeg listeners (PPID=1, -listen 1, rtmp://127.0.0.1, pipe:1, 0 TCP clients)."""
+    orphans: list[dict[str, Any]] = []
+    for p in procs:
+        if p["ppid"] != 1 or p["age_s"] < min_age_s:
+            continue
+        a = p["args"]
+        head = a.split(None, 1)[0] if a else ""
+        if os.path.basename(head) != "ffmpeg":
+            continue
+        if not re.search(r"(?:^|\s)-listen\s+1(?:\s|$)", a):
+            continue
+        m_url = re.search(r"(?:^|\s)-i\s+(rtmp://(?:127\.0\.0\.1|localhost):\d+/\S+)", a)
+        if not m_url or not re.search(r"(?:^|\s)pipe:1(?:\s|$)", a):
+            continue
+        if has_tcp_client(p["pid"]):
+            continue
+        orphans.append({
+            "pid": p["pid"],
+            "ppid": p["ppid"],
+            "age_s": p["age_s"],
+            "etime": p["etime"],
+            "rtmp_url": m_url.group(1),
+            "rss_mib": round(p["rss_kb"] / 1024.0, 1),
+        })
+    return orphans
+
+
+def probe_stale_docker() -> list[dict[str, Any]]:
+    if not shutil.which("docker"):
+        return []
+    rc, out, _ = _run(["docker", "ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Status}}"], timeout=4.0)
+    if rc != 0:
+        return []
+    stale = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        cid, name, status = parts[0], parts[1], parts[2]
+        if name.startswith(tuple(PRIVATE.get("docker_dev_prefixes", ()))):
+            stale.append({"id": cid, "name": name, "status": status})
+    return stale
+
+
+def _resolve_limactl() -> str | None:
+    candidates = [
+        shutil.which("limactl"),
+        "/opt/homebrew/bin/limactl",
+        os.path.expanduser("~/SISO_Workspace/_data/lima/bin/limactl"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _lima_homes() -> list[str]:
+    raw = os.environ.get("SISO_LIMA_HOMES", "")
+    if raw.strip():
+        candidates = [h for h in raw.split(os.pathsep) if h.strip()]
+    else:
+        candidates = [
+            os.environ.get("LIMA_HOME", ""),
+            os.path.expanduser("~/.lima"),
+            os.path.expanduser("~/SISO_Workspace/_data/lima/home"),
+            "/Volumes/SISO-STORAGE-VAULT/build-scratch/siso-ci/l",
+        ]
+    homes: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or not os.path.isdir(cand):
+            continue
+        real = os.path.realpath(cand)
+        if real in seen:
+            continue
+        seen.add(real)
+        homes.append(cand)
+    return homes
+
+
+def _probe_lima_disk_image(inst_dir: str) -> dict[str, Any]:
+    for fname in ("disk", "diffdisk", "datadisk"):
+        fp = os.path.join(inst_dir, fname)
+        if not os.path.isfile(fp) or os.path.islink(fp):
+            continue
+        try:
+            st = os.lstat(fp)
+        except OSError:
+            continue
+        return {
+            "disk_path": fp,
+            "disk_allocated_gib": round((int(getattr(st, "st_blocks", 0)) * 512) / (1 << 30), 2),
+            "disk_logical_gib": round(int(st.st_size) / (1 << 30), 2),
+        }
+    return {}
+
+
+def _parse_guest_df_output(raw: str) -> dict[str, Any] | None:
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) < 6 or parts[-1] != "/":
+            continue
+        try:
+            total_b = int(parts[1])
+            used_b = int(parts[2])
+            avail_b = int(parts[3])
+            pct_s = parts[4].rstrip("%")
+            use_pct = int(pct_s) if pct_s.isdigit() else None
+        except (ValueError, IndexError):
+            continue
+        if total_b <= 0:
+            continue
+        return {
+            "total_gib": round(total_b / (1 << 30), 2),
+            "used_gib": round(used_b / (1 << 30), 2),
+            "avail_gib": round(avail_b / (1 << 30), 2),
+            "use_pct": use_pct,
+        }
+    return None
+
+
+def _noninteractive_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    env["GIT_PAGER"] = "cat"
+    env["PAGER"] = "cat"
+    env["LESS"] = "-FRX"
+    return env
+
+
+def _probe_lima_guest_disk(limactl: str, name: str, env: dict[str, str]) -> dict[str, Any] | None:
+    try:
+        p = subprocess.run(
+            [limactl, "shell", name, "--", "env", "GIT_PAGER=cat", "PAGER=cat", "LESS=-FRX", "df", "-PB1", "/"],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            env=_noninteractive_env(env),
+            stdin=subprocess.DEVNULL,
+        )
+        if p.returncode != 0:
+            return None
+        return _parse_guest_df_output(p.stdout)
+    except Exception:
+        return None
+
+
+def _probe_lima_vms() -> list[dict[str, Any]]:
+    limactl = _resolve_limactl()
+    if not limactl:
+        return []
+    vms: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for lima_home in _lima_homes():
+        env = _noninteractive_env()
+        env["LIMA_HOME"] = lima_home
+        try:
+            p = subprocess.run(
+                [limactl, "list", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                env=env,
+                stdin=subprocess.DEVNULL,
+            )
+            if p.returncode != 0:
+                continue
+            for line in p.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                doc = json.loads(line)
+                if doc.get("status") != "Running":
+                    continue
+                name = str(doc.get("name") or "")
+                key = (os.path.realpath(lima_home), name)
+                if not name or key in seen:
+                    continue
+                seen.add(key)
+                inst_dir = str(doc.get("dir") or os.path.join(lima_home, name))
+                disk_info = _probe_lima_disk_image(inst_dir)
+                guest_disk = _probe_lima_guest_disk(limactl, name, env)
+                vm_entry: dict[str, Any] = {
+                    "name": name,
+                    "cpus": doc.get("cpus", 0),
+                    "memory_gib": round(int(doc.get("memory", 0)) / (1 << 30), 1),
+                    "lima_home": lima_home,
+                    **disk_info,
+                    "guest_disk": guest_disk,
+                }
+                vms.append(vm_entry)
+        except Exception:
+            pass
+    return vms
+
+
+def dead_jobs(home: str) -> list[str]:
+    """Scheduled jobs that start a program or script of ours which is gone. Every clean-up leaves some, and they fail in silence."""
+    jobs = {}
+    for unit in glob.glob(f"{home}/.config/systemd/user/*.service"):
+        if os.path.exists(unit):
+            text = Path(unit).read_text(errors="replace").replace("\\\n", " ").replace("%h", home)
+            jobs[os.path.basename(unit)] = re.findall(r"(?m)^ExecStart=[-@:+!]*(.*)$", text)
+    for plist in glob.glob(f"{home}/Library/LaunchAgents/*.plist"):
+        try:
+            job = plistlib.loads(Path(plist).read_bytes())
+        except Exception:  # not readable as a job
+            continue
+        jobs[os.path.basename(plist)] = [job.get("Program") or "", *map(str, job.get("ProgramArguments") or [])]
+    found = []
+    for name, commands in jobs.items():
+        for path in re.findall(re.escape(home) + r"/[\w./@+-]+", "\n".join(commands)):
+            # Only what it runs: a file it is told to write may well not be there yet.
+            if ("/bin/" in path or path.endswith((".sh", ".py", ".js", ".mjs", ".ts"))) and not os.path.exists(path):
+                found.append(f"{name} ({path.replace(home, '~', 1)})")
+    return sorted(set(found))
+
+
+def probe_daemons(sys_info: dict[str, Any]) -> dict[str, Any]:
+    os_name = sys_info["os"]
+    jobs = dead_jobs(os.path.expanduser("~"))
+    if os_name == "linux":
+        rc_t, out_t, _ = _run(["systemctl", "--user", "list-timers", "--all", "--no-legend", "--no-pager", "--plain"])
+        active_timers = [l.split()[-2] for l in out_t.splitlines() if l.strip() and len(l.split()) >= 2] if rc_t == 0 else []
+        rc_s, out_s, _ = _run(["systemctl", "--user", "list-units", "--type=service", "--state=running", "--no-legend", "--no-pager", "--plain"])
+        running_services = [l.split()[0] for l in out_s.splitlines() if l.strip()] if rc_s == 0 else []
+        rc_f, out_f, _ = _run(["systemctl", "--user", "list-units", "--state=failed", "--no-legend", "--no-pager", "--plain"])
+        failed_units = [l.split()[0] for l in out_f.splitlines() if l.strip()] if rc_f == 0 else []
+        # Check forbidden bloat units
+        active_set = set(active_timers) | set(running_services)
+        forbidden_active = [u for u in LAPTOP_FORBIDDEN_UNITS if u in active_set]
+        # Also catch any transient crash-looping tunnel
+        tunnels = PRIVATE.get("tunnel_units", "siso-*-tunnel.service")
+        rc_all, out_all, _ = _run(["systemctl", "--user", "list-units", tunnels, "--no-legend", "--no-pager", "--plain"])
+        if rc_all == 0:
+            for l in out_all.splitlines():
+                toks = l.split()
+                if toks and len(toks) >= 4 and toks[3] in ("auto-restart", "failed"):
+                    failed_units.append(toks[0])
+        return {
+            "active_timer_count": len(active_timers),
+            "running_service_count": len(running_services),
+            "failed_units": sorted(set(failed_units)),
+            "dead_jobs": jobs,
+            "forbidden_laptop_units_active": forbidden_active,
+        }
+    if os_name == "darwin":
+        rc, out, _ = _run(["launchctl", "list"])
+        loaded_labels = set()
+        running = 0
+        if rc == 0:
+            for line in out.splitlines()[1:]:
+                parts = line.split("\t")
+                if len(parts) < 3 or parts[2].startswith("com.apple."):
+                    continue
+                loaded_labels.add(parts[2])
+                if parts[0] != "-":
+                    running += 1
+        # Check Lima VMs (host sparse image + bounded guest df)
+        vms = _probe_lima_vms()
+        # Check for hyper-frequent (<30s) active LaunchAgents
+        hyper_freq = []
+        # GitHub's installer sets no ProcessType, so macOS runs the runner at priority 20 and a busy Mini starves its jobs
+        held_back = []
+        la_dir = os.path.expanduser("~/Library/LaunchAgents")
+        if os.path.isdir(la_dir):
+            for pf in glob.glob(os.path.join(la_dir, "*.plist")):
+                try:
+                    with open(pf, "rb") as fh:
+                        pl = plistlib.load(fh)
+                    lbl = pl.get("Label", "")
+                    iv = pl.get("StartInterval")
+                    if lbl in loaded_labels and isinstance(iv, int) and 0 < iv < 30:
+                        hyper_freq.append(f"{lbl}({iv}s)")
+                    if lbl in loaded_labels and lbl.startswith("actions.runner.") and pl.get("ProcessType") != "Interactive":
+                        held_back.append(lbl)
+                except Exception:
+                    pass
+        return {
+            "non_apple_launchagents_loaded": len(loaded_labels),
+            "non_apple_launchagents_running": running,
+            "gh_action_runners_loaded": sum(l.startswith("actions.runner.") for l in loaded_labels),
+            "held_back_runners": sorted(held_back),
+            "dead_jobs": jobs,
+            "hyper_frequent_launchagents": sorted(hyper_freq),
+            "running_lima_vms": vms,
+            "running_lima_ram_gib": round(sum(v["memory_gib"] for v in vms), 1),
+            "running_lima_vcpus": sum(int(v.get("cpus") or 0) for v in vms),
+            "running_lima_disk_allocated_gib": round(sum(float(v.get("disk_allocated_gib") or 0.0) for v in vms), 2),
+            "running_lima_disk_logical_gib": round(sum(float(v.get("disk_logical_gib") or 0.0) for v in vms), 2),
+        }
+    return {}
+
+
+def probe_disk_os() -> dict[str, Any]:
+    bin_path = shutil.which("siso-disk") or os.path.expanduser("~/.local/bin/siso-disk")
+    if not os.path.exists(bin_path):
+        return {"ok": False, "error": "siso-disk not found"}
+    rc, out, err = _run([bin_path, "doctor", "--json"], timeout=10.0)
+    if rc != 0:
+        return {"ok": False, "error": err.strip() or f"exit {rc}"}
+    try:
+        data = json.loads(out)["data"]
+        return {
+            "ok": True,
+            "score": data.get("score"),
+            "status": data.get("status"),
+            "findings": data.get("findings", []),
+            "sqlite_dbs": [
+                {
+                    "path": s.get("path"),
+                    "main_gib": round(int(s.get("main_bytes", 0)) / (1 << 30), 2),
+                    "wal_mib": round(int(s.get("wal_bytes", 0)) / (1 << 20), 1),
+                }
+                for s in data.get("sqlite_dbs", [])
+            ],
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def permission_popup(answer: bool, state: Path, wait_s: int = 1800, now: float | None = None) -> dict[str, Any] | None:
+    """A macOS permission pop-up that nobody has clicked. macOS asks one at a time, so while it waits, every program that
+    opens a file on an external drive hangs for 20 s and then fails. Nobody sits at the Mini: one that has waited `wait_s`
+    gets a "no", by restarting this user's permission service. That grants nothing, and macOS starts the service again."""
+    if platform.system() != "Darwin":
+        return None
+    rows = [line.split(None, 2) for line in _run(["ps", "-axo", "pid=,uid=,comm="])[1].splitlines()]
+    pid = next((int(r[0]) for r in rows if len(r) == 3 and r[2].endswith("/TCC.framework/Support/tccd") and int(r[1]) == os.getuid()), 0)
+    if not pid or "CFUserNotificationReceiveResponse" not in _run(["sample", str(pid), "1", "-file", "/dev/stdout"], timeout=20.0)[1]:
+        state.unlink(missing_ok=True)
+        return None
+    now = now or time.time()
+    try:
+        seen, since = json.loads(state.read_text())
+    except (OSError, ValueError):
+        seen, since = 0, now
+    if seen != pid:
+        since = now
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps([pid, now]))
+    popup = {"service_pid": pid, "waiting_min": round((now - since) / 60), "answered_no": False}
+    if answer and now - since >= wait_s:
+        os.kill(pid, signal.SIGKILL)  # it ignores a polite stop while it waits for the click
+        state.unlink(missing_ok=True)
+        popup["answered_no"] = True
+    return popup
+
+
+def reap_orphaned_pg(orphans: list[dict[str, Any]]) -> dict[str, Any]:
+    pg_ctl = (
+        shutil.which("pg_ctl")
+        or "/opt/homebrew/opt/postgresql@16/bin/pg_ctl"
+    )
+    stopped = []
+    removed_dirs = []
+    for o in orphans:
+        ddir = o["data_dir"]
+        if os.path.exists(pg_ctl):
+            _run([pg_ctl, "-D", ddir, "-m", "fast", "-w", "-t", "5", "stop"], timeout=8.0)
+        else:
+            try:
+                os.kill(int(o["pid"]), 15)
+            except OSError:
+                pass
+        stopped.append(o["pid"])
+        parent = os.path.dirname(ddir.rstrip("/"))
+        grand = os.path.dirname(parent)
+        target = grand if os.path.basename(grand).startswith(NESTED_PG_PREFIXES) else parent
+        if os.path.basename(target).startswith(DISPOSABLE_PG_PREFIXES):
+            shutil.rmtree(target, ignore_errors=True)
+            removed_dirs.append(target)
+    return {"stopped_pids": stopped, "removed_dirs": removed_dirs}
+
+
+def reap_orphaned_chrome(orphans: list[dict[str, Any]]) -> dict[str, Any]:
+    home_tmp = os.path.expanduser("~/tmp/")
+    stopped_pids: list[int] = []
+    helper_pids_all: list[int] = []
+    removed_dirs: list[str] = []
+
+    all_targets: list[int] = []
+    for o in orphans:
+        pid = int(o["pid"])
+        hpids = [int(h) for h in o.get("helper_pids", [])]
+        for h in hpids:
+            try:
+                os.kill(h, signal.SIGTERM)
+            except OSError:
+                pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        stopped_pids.append(pid)
+        helper_pids_all.extend(hpids)
+        all_targets.extend(hpids)
+        all_targets.append(pid)
+
+    deadline = time.monotonic() + 1.5
+    while all_targets and time.monotonic() < deadline:
+        alive = []
+        for t in all_targets:
+            try:
+                os.kill(t, 0)
+                alive.append(t)
+            except OSError:
+                pass
+        if not alive:
+            all_targets = []
+            break
+        all_targets = alive
+        time.sleep(0.1)
+
+    for t in all_targets:
+        try:
+            os.kill(t, signal.SIGKILL)
+        except OSError:
+            pass
+
+    for o in orphans:
+        udir = str(o.get("user_data_dir") or "").rstrip("/")
+        parts = _disposable_chrome_parts(udir, home_tmp) if udir else ()
+        # The profile itself or a folder above it carries the test's name; only the profile is removed.
+        if any(part.startswith(DISPOSABLE_CHROME_PREFIXES) for part in parts) and os.path.isdir(udir):
+            real = os.path.realpath(udir)
+            shutil.rmtree(real, ignore_errors=True)
+            removed_dirs.append(real)
+
+    return {
+        "stopped_pids": stopped_pids,
+        "helper_pids": sorted(set(helper_pids_all)),
+        "removed_dirs": removed_dirs,
+    }
+
+
+def reap_orphaned_ffmpeg(orphans: list[dict[str, Any]]) -> dict[str, Any]:
+    stopped_pids: list[int] = []
+    targets: list[int] = []
+    for o in orphans:
+        pid = int(o["pid"])
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        stopped_pids.append(pid)
+        targets.append(pid)
+
+    deadline = time.monotonic() + 1.5
+    while targets and time.monotonic() < deadline:
+        alive = []
+        for t in targets:
+            try:
+                os.kill(t, 0)
+                alive.append(t)
+            except OSError:
+                pass
+        if not alive:
+            targets = []
+            break
+        targets = alive
+        time.sleep(0.1)
+
+    for t in targets:
+        try:
+            os.kill(t, signal.SIGKILL)
+        except OSError:
+            pass
+
+    return {"stopped_pids": stopped_pids}
+
+
+def build_findings(report: dict[str, Any]) -> list[dict[str, Any]]:
+    findings = []
+    sys_i = report["system"]
+    mcp = report["mcp"]
+    daemons = report["daemons"]
+    leaks = report["leaks"]
+    disk = report["disk_os"]
+
+    if not mcp["gateway"].get("ok"):
+        findings.append({"severity": "CRITICAL", "code": "mcp-gateway-down", "detail": f"siso-mcp-gateway unhealthy at {GATEWAY_HEALTH_URL}"})
+    if mcp["duplicate_stdio_count"] > 0:
+        findings.append({
+            "severity": "WARN",
+            "code": "duplicate-stdio-mcp",
+            "detail": f"{mcp['duplicate_stdio_count']} per-agent stdio MCP processes wasting {mcp['duplicate_stdio_rss_mib']} MiB RSS (route via siso-mcp-gateway :18440)",
+        })
+    if popup := report.get("permission_popup"):
+        findings.append({
+            "severity": "WARN",
+            "code": "permission-popup",
+            "detail": (f"macOS permission pop-up nobody clicked for {popup['waiting_min']} min; it blocks every program that opens a file on an external drive. "
+                       + ("Answered no" if popup["answered_no"] else "Click it on this Mac's screen, or --reap answers no once it has been seen for 30 min")),
+        })
+    if leaks["orphaned_pg"]:
+        findings.append({
+            "severity": "WARN",
+            "code": "orphaned-pg16",
+            "detail": f"{len(leaks['orphaned_pg'])} leaked PG16 test cluster(s) with 0 clients; run `siso-machine-audit --reap`",
+        })
+    if leaks.get("orphaned_chrome"):
+        oc = leaks["orphaned_chrome"]
+        tot_rss = round(sum(float(x.get("rss_mib") or 0.0) for x in oc), 1)
+        findings.append({
+            "severity": "WARN",
+            "code": "orphaned-headless-chrome",
+            "detail": f"{len(oc)} leaked headless Chrome instance(s) ({tot_rss} MiB RSS, 0 CDP clients); run `siso-machine-audit --reap`",
+        })
+    if leaks.get("orphaned_ffmpeg"):
+        of = leaks["orphaned_ffmpeg"]
+        tot_rss = round(sum(float(x.get("rss_mib") or 0.0) for x in of), 1)
+        findings.append({
+            "severity": "WARN",
+            "code": "orphaned-ffmpeg",
+            "detail": f"{len(of)} leaked loopback RTMP ffmpeg listener(s) ({tot_rss} MiB RSS, 0 TCP clients); run `siso-machine-audit --reap`",
+        })
+    if leaks["stale_docker"]:
+        names = ", ".join(c["name"] for c in leaks["stale_docker"])
+        findings.append({"severity": "WARN", "code": "stale-dev-docker", "detail": f"Stale dev container(s) running: {names}"})
+    if daemons.get("failed_units"):
+        findings.append({"severity": "WARN", "code": "failed-systemd-units", "detail": f"Failed/crash-looping units: {', '.join(daemons['failed_units'])}"})
+    if daemons.get("dead_jobs"):
+        findings.append({"severity": "WARN", "code": "dead-jobs", "detail": f"Scheduled jobs whose program is gone; archive the job file: {', '.join(daemons['dead_jobs'])}"})
+    if daemons.get("forbidden_laptop_units_active"):
+        findings.append({
+            "severity": "WARN",
+            "code": "forbidden-laptop-bloat",
+            "detail": f"Non-laptop / heavy bloat units active on laptop: {', '.join(daemons['forbidden_laptop_units_active'])}",
+        })
+    if sys_i["os"] == "darwin":
+        vm_ram = daemons.get("running_lima_ram_gib", 0.0)
+        host_gib = (sys_i.get("ram_total_mib") or 0.0) / 1024.0
+        if host_gib > 0 and vm_ram > host_gib * 0.5:
+            findings.append({
+                "severity": "CRITICAL",
+                "code": "vm-ram-oversubscribed",
+                "detail": f"Running Lima VMs allocate {vm_ram:.1f} GiB on a {host_gib:.0f} GiB host (>50% RAM cap)",
+            })
+        vm_vcpus = daemons.get("running_lima_vcpus", 0)
+        cores = sys_i.get("cores") or 0
+        if cores > 0 and vm_vcpus > cores:
+            findings.append({
+                "severity": "WARN",
+                "code": "vm-cpu-oversubscribed",
+                "detail": f"Running Lima VMs allocate {vm_vcpus} vCPUs on a {cores}-core host",
+            })
+        if daemons.get("hyper_frequent_launchagents"):
+            findings.append({
+                "severity": "WARN",
+                "code": "hyper-frequent-launchagents",
+                "detail": f"Active LaunchAgents firing <30s: {', '.join(daemons['hyper_frequent_launchagents'])}",
+            })
+        if daemons.get("held_back_runners"):
+            findings.append({
+                "severity": "WARN",
+                "code": "held-back-runners",
+                "detail": f"GitHub runners macOS holds back (set ProcessType Interactive and Nice 15, then reload while idle): {', '.join(daemons['held_back_runners'])}",
+            })
+        for vm in daemons.get("running_lima_vms", []):
+            gd = vm.get("guest_disk") or {}
+            use_pct = gd.get("use_pct")
+            avail_gib = gd.get("avail_gib")
+            if (use_pct is not None and use_pct >= 80) or (avail_gib is not None and avail_gib < 10.0):
+                alloc = vm.get("disk_allocated_gib")
+                logical = vm.get("disk_logical_gib")
+                host_part = f" (host {alloc}/{logical} GiB)" if alloc is not None and logical is not None else ""
+                findings.append({
+                    "severity": "WARN",
+                    "code": "vm-disk-high",
+                    "detail": (
+                        f"Lima VM '{vm.get('name')}' guest / at {use_pct}% used, "
+                        f"{avail_gib} GiB free of {gd.get('total_gib')} GiB{host_part}"
+                    ),
+                })
+    if sys_i["os"] == "linux":
+        for mp, info in (sys_i.get("tmpfs") or {}).items():
+            if info.get("used_pct", 0) >= 50.0:
+                findings.append({"severity": "WARN", "code": "tmpfs-high", "detail": f"{mp} at {info['used_pct']}% ({info['used_mib']} MiB RAM)"})
+    for db in disk.get("sqlite_dbs", []):
+        db_path = str(db.get("path") or "")
+        # Knowledge-graph DBs (atlas.sqlite) legitimately hold millions of rows; only flag if WAL is huge.
+        if os.path.basename(db_path) == "atlas.sqlite":
+            if db.get("wal_mib", 0) >= 256.0:
+                findings.append({"severity": "WARN", "code": "sqlite-wal-bloat", "detail": f"{db_path} has {db['wal_mib']} MiB uncheckpointed WAL"})
+            continue
+        if db.get("main_gib", 0) >= 3.0:
+            findings.append({"severity": "WARN", "code": "sqlite-bloat", "detail": f"{db_path} is {db['main_gib']} GiB (+ {db['wal_mib']} MiB WAL)"})
+    if report["agents"]["stale_over_12h"]:
+        findings.append({
+            "severity": "WARN",
+            "code": "stale-agents",
+            "detail": f"{len(report['agents']['stale_over_12h'])} agent worker(s) alive >12h",
+        })
+    return findings
+
+
+def render_human(report: dict[str, Any]) -> str:
+    s = report["system"]
+    m = report["mcp"]
+    d = report["daemons"]
+    a = report["agents"]["summary"]
+    lines = [
+        f"=== siso-machine-audit · {s['host']} ({s['os']}) · {report['status']} ===",
+        f"CPU/Load : {s['load1']} / {s['load5']} / {s['load15']} ({s['cores']} cores)",
+        f"Memory   : total={s.get('ram_total_mib','?')} MiB, avail={s.get('ram_avail_mib','?')} MiB, swap_used={s.get('swap_used_mib','?')} MiB",
+        f"MCP GW   : ok={m['gateway'].get('ok')} rss={m['gateway'].get('rss_mib')} MiB | duplicate stdio MCPs={m['duplicate_stdio_count']} ({m['duplicate_stdio_rss_mib']} MiB)",
+        f"Agents   : agy={a['agy']['count']}({a['agy']['rss_mib']}M) claude={a['claude']['count']}({a['claude']['rss_mib']}M) codex={a['codex']['count']}({a['codex']['rss_mib']}M) t3={a['t3']['count']}({a['t3']['rss_mib']}M)",
+    ]
+    if s["os"] == "linux":
+        lines.append(f"Daemons  : {d.get('running_service_count',0)} running services, {d.get('active_timer_count',0)} active timers, {len(d.get('failed_units',[]))} failed")
+    else:
+        vm_disk = ""
+        if float(d.get("running_lima_disk_allocated_gib") or 0.0) > 0:
+            vm_disk = f" (disk={d.get('running_lima_disk_allocated_gib', 0)}/{d.get('running_lima_disk_logical_gib', 0)} GiB)"
+        lines.append(f"Daemons  : {d.get('non_apple_launchagents_running',0)}/{d.get('non_apple_launchagents_loaded',0)} LaunchAgents running, {d.get('gh_action_runners_loaded',0)} GH runners, Lima VMs={d.get('running_lima_ram_gib',0)} GiB{vm_disk}")
+    lines.append(
+        f"Disk OS  : score={report['disk_os'].get('score')} ({report['disk_os'].get('status')}) "
+        f"| orphaned PG16={len(report['leaks']['orphaned_pg'])} "
+        f"| orphaned Chrome={len(report['leaks'].get('orphaned_chrome', []))} "
+        f"| orphaned ffmpeg={len(report['leaks'].get('orphaned_ffmpeg', []))} "
+        f"| stale Docker={len(report['leaks']['stale_docker'])}"
+    )
+    if report["reap"]:
+        lines.append(f"Reaped   : {json.dumps(report['reap'])}")
+    if report["findings"]:
+        lines.append("Findings :")
+        for f in report["findings"]:
+            lines.append(f"  [{f['severity']}] {f['code']}: {f['detail']}")
+    else:
+        lines.append("Findings : none (clean)")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--json", action="store_true", help="output machine-readable JSON")
+    ap.add_argument("--reap", action="store_true", help="safely stop verified-dead PG16/headless-Chrome/ffmpeg test leaks and invoke `siso-disk tmp --apply`")
+    ap.add_argument("--pg-min-age-min", type=int, default=30, help="minimum age (minutes) for orphaned 0-client PG16 reaping (default 30)")
+    ap.add_argument("--chrome-min-age-min", type=int, default=10, help="minimum age (minutes) for orphaned 0-CDP-client headless test Chrome reaping (default 10)")
+    ap.add_argument("--ffmpeg-min-age-min", type=int, default=30, help="minimum age (minutes) for orphaned 0-client loopback RTMP ffmpeg reaping (default 30)")
+    args = ap.parse_args(argv)
+
+    procs = collect_processes()
+    sys_info = probe_system()
+    orphans = detect_orphaned_pg(procs, min_age_s=max(60, args.pg_min_age_min * 60))
+    chrome_orphans = detect_orphaned_chrome(procs, min_age_s=max(60, args.chrome_min_age_min * 60))
+    ffmpeg_orphans = detect_orphaned_ffmpeg(procs, min_age_s=max(60, args.ffmpeg_min_age_min * 60))
+    reap_res: dict[str, Any] = {}
+    if args.reap:
+        reap_res["pg16"] = reap_orphaned_pg(orphans) if orphans else {"stopped_pids": [], "removed_dirs": []}
+        reap_res["chrome"] = reap_orphaned_chrome(chrome_orphans) if chrome_orphans else {"stopped_pids": [], "helper_pids": [], "removed_dirs": []}
+        reap_res["ffmpeg"] = reap_orphaned_ffmpeg(ffmpeg_orphans) if ffmpeg_orphans else {"stopped_pids": []}
+        disk_bin = shutil.which("siso-disk") or os.path.expanduser("~/.local/bin/siso-disk")
+        if os.path.exists(disk_bin):
+            rc, out, _ = _run([disk_bin, "tmp", "--apply", "--json"], timeout=30.0)
+            if rc == 0:
+                try:
+                    td = json.loads(out)["data"]
+                    reap_res["siso_disk_tmp"] = {
+                        "removed": len(td.get("removed", [])),
+                        "freed_mib": round(int(td.get("freed_bytes", 0)) / (1 << 20), 1),
+                    }
+                except Exception:
+                    reap_res["siso_disk_tmp"] = {"ok": False}
+        hb_bin = shutil.which("siso-handbook") or os.path.expanduser("~/.local/bin/siso-handbook")
+        if os.path.exists(hb_bin):
+            rc_h, _, _ = _run([hb_bin, "--write", "--quiet"], timeout=15.0)
+            reap_res["siso_handbook"] = {"ok": rc_h == 0}
+        # Refresh process/orphan view after reaping
+        procs = collect_processes()
+        orphans = detect_orphaned_pg(procs, min_age_s=max(60, args.pg_min_age_min * 60))
+        chrome_orphans = detect_orphaned_chrome(procs, min_age_s=max(60, args.chrome_min_age_min * 60))
+        ffmpeg_orphans = detect_orphaned_ffmpeg(procs, min_age_s=max(60, args.ffmpeg_min_age_min * 60))
+
+    report: dict[str, Any] = {
+        "schema": SCHEMA,
+        "ts": int(time.time()),
+        "system": sys_info,
+        "mcp": probe_mcp(procs),
+        "agents": probe_agents(procs),
+        "daemons": probe_daemons(sys_info),
+        "leaks": {
+            "orphaned_pg": orphans,
+            "orphaned_chrome": chrome_orphans,
+            "orphaned_ffmpeg": ffmpeg_orphans,
+            "stale_docker": probe_stale_docker(),
+        },
+        "disk_os": probe_disk_os(),
+        "permission_popup": permission_popup(args.reap, Path.home() / ".local/state/siso/permission-popup.json"),
+        "reap": reap_res,
+    }
+    findings = build_findings(report)
+    report["findings"] = findings
+    if any(f["severity"] == "CRITICAL" for f in findings):
+        report["status"] = "CRITICAL"
+    elif findings:
+        report["status"] = "WARN"
+    else:
+        report["status"] = "HEALTHY"
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_human(report))
+    return 1 if report["status"] == "CRITICAL" else 0  # a warning is a finding; the run itself did not fail
+
+
+if __name__ == "__main__":
+    sys.exit(main())

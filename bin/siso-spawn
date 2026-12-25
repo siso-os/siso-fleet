@@ -1,0 +1,1119 @@
+#!/usr/bin/env python3
+# siso-runtime-sync: link (resolves agents/templates, agents/kinds and bin/siso-route beside it in the checkout)
+"""siso-spawn: the fleet launcher on top of Bedrock's `siso-agent-kit spawn`. One command births a SISO agent:
+Bedrock renders the home (boot files, desk, settings, skill links, agent.json), then siso-spawn adds memory (owner
+store for leads), the T3 project and its first thread, and a receipt.
+
+  siso-spawn new AGENT.json [--root DIR] [--dry-run] [--no-t3] [--wait] [--message FILE] [--title T] [--json]
+  siso-spawn attach HOME [--wait] [--json]          create or resume the T3 step of a born home (idempotent)
+  siso-spawn check [HOME ...] [--all] [--json]      read-only: boot caps, skill links vs agent.json, what spawn would add
+  siso-spawn sync HOME [--prune] [--dry-run]        re-link .claude/skills from agent.json skills + skillRoots
+  siso-spawn kinds [--json]                         kinds and their launch defaults (agents/kinds/<kind>.json)
+  siso-spawn cli [--prepare] [--json]               which Bedrock CLI is used; --prepare makes/updates the lane
+
+AGENT.json is Bedrock's spec, schema siso.agent-spawn/1: schema, id, kind, home, vars, skills, skillRoots, plus an
+optional launch {provider, model, effort, group: {id, name}}. Bedrock refuses unknown keys; if the CLI in use predates
+`launch`, siso-spawn strips it before the call and keeps it in the receipt. --root DIR sets home to DIR/<id>.
+Launch settings: the spec's launch, field by field over agents/kinds/<kind>.json.
+Templates: advisor uses Bedrock's own (packages/agent-kit/templates/advisor); client-desk, lead and worker use
+siso-omarchy agents/templates/<kind>/ (Bedrock format, passed as --templates).
+
+Bedrock CLI, first that exists: $SISO_AGENT_KIT_CLI (a command line) · the newest installed release under
+~/.local/share/siso/agent-kit/releases/ that has spawn · the sparse detached siso-ecosystem worktree at origin/main,
+$SISO_WORKSPACE/_data/worktrees/siso-ecosystem/agent-kit-cli (`siso-spawn cli --prepare` makes or updates it;
+siso-spawn never installs releases).
+
+T3: the CLI has no verb for thread groups or a project's default model; `new` prints those as MCP calls
+(t3_thread_group, t3_project_update) under `pending` and keeps them in the receipt. T3 CLI mutations can answer "did
+not reply" after 30 s and still land, and its reads can hang on a loaded server: projects, threads and the first
+reply are read from T3's state DB opened read-only; the CLI is used only for project add and thread start.
+
+Env: SISO_WORKSPACE, SISO_AGENT_KIT_CLI, SISO_ECOSYSTEM_REPO, SISO_T3_BIN, SISO_T3_STATE_DB, SISO_OWNER_STORE_ROOT,
+SISO_T3_SETTLE_S (wait for a T3 mutation to land, default 150), SISO_T3_WAIT_S (--wait limit, default 900).
+Exit: 0 ok, 1 findings or a failed step, 2 bad input or a refused birth.
+"""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+KINDS = REPO / "agents" / "kinds"
+TEMPLATES = REPO / "agents" / "templates"
+SPAWN_SCHEMA = "siso.agent-spawn/1"
+SPEC_KEYS = {"schema", "id", "kind", "home", "vars", "skills", "skillRoots", "launch"}
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+BOOT_CAP_BYTES = 4096          # Bedrock packages/agent-kit/evolve.ts BOOT_MAX_BYTES
+SKILL_CAP_LINES = 120
+BOOT_FILES = ("AGENTS.md", "CLAUDE.md")
+RECEIPT = ".siso/spawn-receipt.json"
+FIRST_MESSAGE = ".siso/first-message.md"
+SPEC_FILE = "agent.json"
+LANE = "_data/worktrees/siso-ecosystem/agent-kit-cli"
+LANE_PATHS = ["/bin/siso-agent-kit.ts", "/package.json", "/tsconfig.json", "/packages/agent-kit/", "/packages/contract/",
+              "/packages/rewrite-gates/", "/packages/think/"]
+T3_TIMEOUT = 75
+
+
+class SpawnError(Exception):
+    def __init__(self, msg, code=2):
+        super().__init__(msg)
+        self.code = code
+
+
+# ---------------------------------------------------------------- environment
+
+def home():
+    return Path(os.path.expanduser("~"))
+
+
+def workspace():
+    return Path(os.environ.get("SISO_WORKSPACE") or home() / "SISO_Workspace")
+
+
+def owner_store_root():
+    return Path(os.environ.get("SISO_OWNER_STORE_ROOT") or home() / ".local/state/siso-agent-kit/owners")
+
+
+def t3_state_db():
+    """T3's database: state.sqlite, or statev<N>.sqlite after a schema change. The newest one."""
+    data = home() / ".t3/userdata"
+    return Path(os.environ.get("SISO_T3_STATE_DB") or max([*data.glob("state.sqlite"), *data.glob("statev[0-9].sqlite")], default=data / "state.sqlite"))
+
+
+def ecosystem_repo():
+    return Path(os.environ.get("SISO_ECOSYSTEM_REPO") or home() / "Projects/siso-ecosystem")
+
+
+def t3_bin():
+    """SISO_T3_BIN, else ~/.t3/runtime/versions/<activeVersion>/t3 (~/.local/bin/t3 can be a dangling shim)."""
+    env = os.environ.get("SISO_T3_BIN")
+    if env:
+        return env
+    try:
+        state = json.loads((home() / ".t3/runtime/service-state.json").read_text())
+        cand = home() / ".t3/runtime/versions" / state["activeVersion"] / "t3"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    except (OSError, ValueError, KeyError):
+        pass
+    found = shutil.which("t3")
+    if found and Path(found).resolve().exists():
+        return found
+    raise SpawnError("no T3 binary: set SISO_T3_BIN or check ~/.t3/runtime/service-state.json", 1)
+
+
+def _has_spawn(cli_ts):
+    return (Path(cli_ts).parent.parent / "packages/agent-kit/spawn.ts").is_file()
+
+
+def agent_kit_cli(need_spawn=True):
+    """-> (command list, source). See the module doc for the order."""
+    env = os.environ.get("SISO_AGENT_KIT_CLI")
+    if env:
+        return env.split(), "SISO_AGENT_KIT_CLI"
+    rel = home() / ".local/share/siso/agent-kit/releases"
+    cands = sorted(rel.glob("*/bin/siso-agent-kit.ts"), key=lambda p: p.stat().st_mtime, reverse=True) \
+        if rel.is_dir() else []
+    for c in cands:
+        if _has_spawn(c):
+            return ["node", str(c)], f"installed release {c.parent.parent.name[:7]}"
+    lane = workspace() / LANE / "bin/siso-agent-kit.ts"
+    if lane.is_file() and _has_spawn(lane):
+        return ["node", str(lane)], f"lane worktree {workspace() / LANE}"
+    if not need_spawn and cands:
+        return ["node", str(cands[0])], f"installed release {cands[0].parent.parent.name[:7]} (no spawn)"
+    raise SpawnError("no Bedrock CLI with spawn: no installed release has it and the lane worktree is missing. "
+                     "Run `siso-spawn cli --prepare` or set SISO_AGENT_KIT_CLI.", 1)
+
+
+def kit(args, stdin=None, need_spawn=True, timeout=180):
+    cmd, _ = agent_kit_cli(need_spawn)
+    try:
+        p = subprocess.run(cmd + args, input=stdin, capture_output=True, text=True, timeout=timeout, cwd=str(home()))
+    except subprocess.TimeoutExpired:
+        raise SpawnError(f"siso-agent-kit {args[0]} timed out after {timeout}s", 1)
+    except OSError as e:
+        raise SpawnError(f"cannot run the Bedrock CLI: {e}", 1)
+    return p.returncode, p.stdout, p.stderr
+
+
+def bedrock_spawn(spec, kind, dry_run):
+    """Run `siso-agent-kit spawn --stdin --json`. -> (result dict, launch_passed). Strips `launch` if refused."""
+    def run(s):
+        args = ["spawn", "--stdin", "--json"] + (["--dry-run"] if dry_run else [])
+        if kind.get("templates") == "omarchy":
+            args += ["--templates", str(TEMPLATES)]
+        rc, out, err = kit(args, stdin=json.dumps(s))
+        try:
+            return json.loads(out)
+        except ValueError:
+            raise SpawnError(f"siso-agent-kit spawn gave no JSON (rc={rc}): {(err or out).strip()[:300]}", 1)
+    res = run(spec)
+    if not res.get("ok") and "launch" in spec and any('unknown key "launch"' in e for e in res.get("errors", [])):
+        stripped = {k: v for k, v in spec.items() if k != "launch"}
+        return run(stripped), False
+    return res, "launch" in spec
+
+
+# ---------------------------------------------------------------- kinds and spec
+
+def kinds():
+    return sorted(p.stem for p in KINDS.glob("*.json")) if KINDS.is_dir() else []
+
+
+def load_kind(name):
+    p = KINDS / f"{name}.json"
+    if not p.is_file():
+        raise SpawnError(f"unknown kind {name!r}; kinds: {', '.join(kinds())}")
+    k = json.loads(p.read_text())
+    k["root"] = subst_ws(k.get("root"))
+    return k
+
+
+def subst_ws(s):
+    return s.replace("{{workspace}}", str(workspace())) if isinstance(s, str) else s
+
+
+def read_json(path):
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise SpawnError(f"cannot read {path}: {type(e).__name__}: {e}")
+    if not isinstance(d, dict):
+        raise SpawnError(f"{path}: must be a JSON object")
+    return d
+
+
+def load_spec(path, root=None):
+    spec = read_json(path)
+    if spec.get("schema") != SPAWN_SCHEMA:
+        raise SpawnError(f"{path}: schema must be {SPAWN_SCHEMA} (Bedrock agent spec)")
+    extra = sorted(set(spec) - SPEC_KEYS)
+    if extra:
+        raise SpawnError(f"{path}: unknown key(s) {', '.join(extra)}; keys: {', '.join(sorted(SPEC_KEYS))}")
+    if not isinstance(spec.get("id"), str) or not ID_RE.match(spec["id"]):
+        raise SpawnError(f"{path}: id must match {ID_RE.pattern}")
+    kind = load_kind(spec.get("kind") if isinstance(spec.get("kind"), str) else "")
+    if root:
+        spec["home"] = str(Path(os.path.expanduser(root)).resolve() / spec["id"])
+    elif not spec.get("home"):
+        if not kind.get("root"):
+            raise SpawnError(f"{path}: no home and kind {kind['kind']} has no default root: pass --root")
+        spec["home"] = str(Path(kind["root"]).resolve() / spec["id"])
+    if not os.path.isabs(spec["home"]):
+        raise SpawnError(f"{path}: home must be an absolute path")
+    spec["home"] = str(Path(spec["home"]).resolve())       # canonical (/tmp -> /private/tmp) so T3 state matches
+    launch = dict(kind.get("launch") or {})
+    if spec.get("launch") is not None:
+        if not isinstance(spec["launch"], dict):
+            raise SpawnError(f"{path}: launch must be an object")
+        launch.update(spec["launch"])
+    g = launch.get("group")
+    if g is not None and not (isinstance(g, dict) and g.get("id") and g.get("name")):
+        raise SpawnError(f"{path}: launch.group must be {{id, name}} or null")
+    return spec, kind, launch
+
+
+def vars_of(spec):
+    return spec.get("vars") if isinstance(spec.get("vars"), dict) else {}
+
+
+def sha256(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def effort_options(provider, effort):
+    if not effort:
+        return {}
+    return {"reasoningEffort" if (provider or "").startswith("codex") else "effort": effort}
+
+
+# ---------------------------------------------------------------- preflight
+
+def _is_within(a, b):
+    try:
+        Path(a).resolve().relative_to(Path(b).resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def preflight_project_root(root):
+    """Refuse the workspace-root launch mistake (13 Dec: a lane lost ~10 turns under ~/SISO_Workspace)."""
+    r = Path(root).resolve()
+    ws = workspace().resolve()
+    if r == ws or _is_within(ws, r):
+        raise SpawnError(f"refused: project root {r} is the workspace root or contains it; use the agent's own folder "
+                         "or a small repo")
+    if r == home().resolve() or r == Path("/"):
+        raise SpawnError(f"refused: project root {r} is the home or filesystem root")
+
+
+def preflight_repo(repo):
+    r = Path(os.path.expanduser(repo)).resolve()
+    if not (r / ".git").exists():
+        raise SpawnError(f"worker repo {r} is not a git checkout")
+    preflight_project_root(r)
+    return r
+
+
+# ---------------------------------------------------------------- T3
+
+def t3_run(args, stdin=None, timeout=T3_TIMEOUT):
+    try:
+        p = subprocess.run([t3_bin(), *args], input=stdin, capture_output=True, text=True, timeout=timeout,
+                           cwd=str(home()))
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    return p.returncode, p.stdout, p.stderr
+
+
+def _state_rows(sql, args=()):
+    """Read-only query of T3's state DB -> rows, or None when it can't be read. Never writes."""
+    db = t3_state_db()
+    if not db.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            return con.execute(sql, args).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+
+def t3_project_for(root):
+    """Active T3 project whose workspace root is exactly `root` -> id, None, or 'unknown' (DB unreadable)."""
+    rows = _state_rows("select project_id, workspace_root from projection_projects where deleted_at is null")
+    if rows is None:
+        return "unknown"
+    roots = {str(Path(root)), str(Path(root).resolve())}
+    for pid, wr in rows:
+        if wr in roots:
+            return pid
+    return None
+
+
+def t3_link(thread_id):
+    try:
+        env = (home() / ".t3/userdata/environment-id").read_text().strip()
+    except OSError:
+        return None
+    return f"https://app.t3.codes/threads/{env}/{urllib.parse.quote(thread_id, safe='')}" if env else None
+
+
+def thread_from_state(project, title, tid=None):
+    """The T3 CLI's reads can hang for minutes when the server is loaded: look the thread up in state first.
+    -> thread dict, None (state readable, no such thread) or 'unknown' (state unreadable)."""
+    rows = _state_rows("select thread_id, title, provider_instance_id, payload_json from orchestration_v2_projection_threads "
+                       "where project_id = ? and deleted_at is null", (str(project),))
+    if rows is None:
+        return "unknown"
+    for th_id, th_title, prov, payload in rows:
+        if (tid and th_id == tid) or (not tid and th_title == title):
+            model = None
+            try:
+                model = (json.loads(payload or "{}").get("modelSelection") or {}).get("model")
+            except (ValueError, AttributeError):
+                pass
+            return {"threadId": th_id, "title": th_title, "providerInstanceId": prov, "model": model,
+                    "link": t3_link(th_id)}
+    return None
+
+
+def first_reply(thread_id):
+    rows = _state_rows("select payload_json from orchestration_v2_projection_messages where thread_id = ? and "
+                       "role = 'assistant' and streaming = 0 order by created_at limit 1", (thread_id,))
+    for (payload,) in rows or []:
+        try:
+            return json.loads(payload).get("text")
+        except ValueError:
+            return None
+    return None
+
+
+def _first_line_err(err):
+    for line in (err or "").splitlines():
+        if "Error" in line or "error" in line:
+            return line.strip()[:240]
+    return (err or "").strip()[:240]
+
+
+def wait_s():
+    try:
+        return float(os.environ.get("SISO_T3_WAIT_S", "900"))
+    except ValueError:
+        return 900.0
+
+
+def settle_s():
+    try:
+        return max(1.0, float(os.environ.get("SISO_T3_SETTLE_S", "150")))
+    except ValueError:
+        return 150.0
+
+
+def _poll(fn):
+    """Call fn until it returns truthy or the settle window ends (T3 can land a mutation long after "no reply")."""
+    end = time.time() + settle_s()
+    while True:
+        v = fn()
+        if v or time.time() >= end:
+            return v
+        time.sleep(3)
+
+
+def t3_add_project(root, title, track=None):
+    args = ["project", "add", "--title", title]
+    for t in track or []:
+        args += ["--track", str(t)]
+    rc, out, err = t3_run(args + [str(root)])
+    pid = _poll(lambda: (lambda x: x if x and x != "unknown" else None)(t3_project_for(root)))
+    if pid:
+        return pid, ("ok" if rc == 0 else f"landed after rc={rc}")
+    raise SpawnError(f"t3 project add did not land within {settle_s():.0f}s: "
+                     f"{_first_line_err(err) or out.strip()[:200]}", 1)
+
+
+def t3_threads(project):
+    rc, out, err = t3_run(["thread", "list", "--project", str(project), "--json"])
+    if rc != 0:
+        return []
+    try:
+        return json.loads(out)
+    except ValueError:
+        return []
+
+
+def t3_start_thread(project, title, message, provider, model, options, worktree=None, branch=None):
+    args = ["thread", "start", "--title", title, "--json"]
+    if provider and model:
+        args += ["--provider", provider, "--model", model]
+        for k, v in options.items():
+            args += ["--option", f"{k}={v}"]
+    if worktree:
+        args += ["--worktree", worktree]
+        if branch:
+            args += ["--branch", branch]
+    rc, out, err = t3_run(args + [str(project), "-"], stdin=message)
+    reply = None
+    try:
+        data = json.loads(out) if out.strip() else {}
+    except ValueError:
+        data = {}
+    tid = data.get("threadId") or data.get("id") if isinstance(data, dict) else None
+    if isinstance(data, dict):
+        reply = data.get("reply") or data.get("text") or data.get("message") or data.get("output")
+    t = _poll(lambda: find_thread(project, title, tid))
+    if t:
+        return {"threadId": t["threadId"], "link": t.get("link"), "model": t.get("model"),
+                "provider": t.get("providerInstanceId"), "rc": rc, "reply": reply}
+    raise SpawnError(f"t3 thread start did not land within {settle_s():.0f}s: "
+                     f"{_first_line_err(err) or out.strip()[:200]}", 1)
+
+
+def find_thread(project, title, tid=None):
+    t = thread_from_state(project, title, tid)
+    if t != "unknown":
+        return t
+    hit = [t for t in t3_threads(project) if (tid and t.get("threadId") == tid) or (not tid and t.get("title") == title)]
+    return hit[0] if hit else None
+
+
+def wait_reply(thread_id, timeout_s):
+    end = time.time() + timeout_s
+    while time.time() < end:
+        r = first_reply(thread_id)
+        if r is not None:
+            return r
+        time.sleep(5)
+    return None
+
+
+# ---------------------------------------------------------------- launch dedupe (siso-route check, lease at birth)
+
+LAUNCH_CODES = ("DUPLICATE_LAUNCH", "OVERLAPPING_LAUNCH", "LAUNCH_WAIT", "LAUNCH_UNCHECKED")
+HOMES_REPO = "local/agent-homes"     # lease and route repo label for homes that are not repo work
+ACTIVE_RUNS = ("running", "queued", "starting", "preparing", "waiting")
+
+
+def tool_bin(env, name):
+    """$env, else this repo's own bin/<name> (siso-route, siso-lease-plane, siso-room ship beside siso-spawn)."""
+    return os.environ.get(env) or str(REPO / "bin" / name)
+
+
+def run_json(cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(home()))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"{Path(cmd[0]).name}: {type(e).__name__}"
+    try:
+        return json.loads(p.stdout), None
+    except ValueError:
+        return None, f"{Path(cmd[0]).name} rc={p.returncode}: {(p.stderr or p.stdout).strip()[:200]}"
+
+
+def launch_for(spec, kind, launch):
+    """The siso-route launch block a birth declares. Workers: agent.json launch.repo/paths/goal (their real work).
+    Everything else: the home itself, goal '<kind> <id>: <title>'."""
+    owner = launch.get("owner") or spec["id"]
+    if kind.get("project") == "repo":
+        miss = [k for k in ("repo", "paths", "goal") if not launch.get(k)]
+        if miss:
+            raise SpawnError(f"kind {kind['kind']} needs launch.{', launch.'.join(miss)} in agent.json "
+                             "(repo as owner/name, the repo paths it will change, a one-line goal)")
+        paths = launch["paths"]
+        if not (isinstance(paths, list) and paths and all(isinstance(x, str) for x in paths)):
+            raise SpawnError("launch.paths must be a non-empty list of repo paths")
+        out = {"repo": launch["repo"], "paths": paths, "goal": str(launch["goal"])}
+    else:
+        title = vars_of(spec).get("title") or spec["id"]
+        out = {"repo": HOMES_REPO, "paths": [spec["home"]], "goal": f"{kind['kind']} {spec['id']}: {title}"}
+    out["owner"] = owner
+    if launch.get("overlap_ok"):
+        out["overlap_ok"] = list(launch["overlap_ok"])
+    return out
+
+
+def threads_snapshot():
+    """Working T3 threads in every project, from T3's state DB (read-only): latest run running or queued. The thread
+    running this command (T3CODE_THREAD_ID) is left out: it is the launcher, not other work."""
+    rows = _state_rows(
+        "select t.thread_id, t.title, r.status from orchestration_v2_projection_threads t "
+        "join orchestration_v2_projection_runs r on r.thread_id = t.thread_id "
+        "where t.deleted_at is null and t.archived_at is null and r.ordinal = "
+        "(select max(r2.ordinal) from orchestration_v2_projection_runs r2 where r2.thread_id = t.thread_id)")
+    if rows is None:
+        return None
+    me = {os.environ.get("T3CODE_THREAD_ID", ""), urllib.parse.unquote(os.environ.get("T3CODE_THREAD_ID", ""))} - {""}
+    return {"threads": [{"threadId": tid, "title": title or "", "status": st, "settled": False}
+                        for tid, title, st in rows if st in ACTIVE_RUNS and tid not in me]}
+
+
+def launch_check(spec, kind, launch, a):
+    """Run `siso-route check` on a one-role route built from the spec, against live snapshots (or --leases, --threads,
+    --room files). -> {launch, codes, findings, snapshots, errors}. Only the launch codes count here."""
+    la = launch_for(spec, kind, launch)
+    errors, snaps = [], {}
+    if a.leases:
+        leases = read_json(a.leases)
+    else:
+        # --include-expired never reaps (no write); siso-route drops expired rows itself
+        leases, err = run_json([tool_bin("SISO_LEASE_PLANE_BIN", "siso-lease-plane"), "--json", "list",
+                                "--include-expired"])
+        errors += [err] if err else []
+    threads = read_json(a.threads) if a.threads else threads_snapshot()
+    if threads is None and not a.threads:
+        errors.append("T3 state DB unreadable: no running-thread snapshot")
+    if a.room:
+        room = read_json(a.room)
+    else:
+        room, err = run_json([tool_bin("SISO_ROOM_BIN", "siso-room"), "agents", "--json"])
+        errors += [err] if err else []
+    host = (room or {}).get("host") or "mini"
+    snaps = {"leases": None if leases is None else len(leases.get("leases", [])),
+             "threads": None if threads is None else len(threads.get("threads", [])),
+             "room": (room or {}).get("verdict")}
+    route = {"schema": "siso-route/1", "plans": {host: {"claudeAgent": "plan:spawn"}},
+             "rooms": {host: {"host": host, "verdict": "available"}},
+             "roles": [{"role": "implementer", "who": f"spawn:{spec['id']}", "allowed_plans": ["plan:spawn"],
+                        "allowed_machines": [host], "machine": host, "launch": la}]}
+    with tempfile.TemporaryDirectory(prefix="siso-spawn-route-") as t:
+        args = [tool_bin("SISO_ROUTE_BIN", "siso-route"), "check", f"{t}/route.json", "--json"]
+        for name, doc, flag in (("leases", leases, "--leases"), ("threads", threads, "--threads")):
+            if doc is not None:
+                Path(t, f"{name}.json").write_text(json.dumps(doc))
+                args += [flag, f"{t}/{name}.json"]
+        if room is not None:
+            Path(t, "room.json").write_text(json.dumps(room))
+            args += ["--room", f"{host}={t}/room.json"]
+        Path(t, "route.json").write_text(json.dumps(route))
+        res, err = run_json(args)
+    if res is None or "findings" not in res:
+        raise SpawnError(f"siso-route check failed: {err or str(res)[:200]}", 1)
+    found = [{k: f[k] for k in ("code", "msg", "owner", "lease", "shared", "similarity") if k in f}
+             for f in res["findings"] if f.get("code") in LAUNCH_CODES]
+    return {"launch": la, "codes": sorted({f["code"] for f in found}), "findings": found, "snapshots": snaps,
+            "errors": errors}
+
+
+def launch_verdict(chk, overlap_ok, no_t3):
+    """-> list of refusal reasons (empty: go)."""
+    why = []
+    for f in chk["findings"]:
+        if f["code"] == "DUPLICATE_LAUNCH":
+            why.append(f"DUPLICATE_LAUNCH: {f['msg']}")
+        elif f["code"] == "OVERLAPPING_LAUNCH" and not overlap_ok:
+            why.append(f"OVERLAPPING_LAUNCH with {f.get('owner')}: {f['msg']} (or pass --overlap-ok)")
+        elif f["code"] == "LAUNCH_WAIT" and not no_t3:
+            why.append(f"LAUNCH_WAIT: {f['msg']} (or birth the folder only with --no-t3)")
+    return why
+
+
+def claim_lease(spec, kind, la):
+    """Workers and leads hold their launch paths while they live: the next launch sees them (siso-route skill)."""
+    cmd = [tool_bin("SISO_LEASE_PLANE_BIN", "siso-lease-plane"), "--json", "claim", "--owner", la["owner"],
+           "--repo", la["repo"], "--paths", ",".join(la["paths"]), "--goal", la["goal"][:200],
+           "--ttl-min", str(kind.get("lease_ttl_min", 240))]
+    res, err = run_json(cmd)
+    lease = (res or {}).get("lease") or {}
+    if res and res.get("status") == "ok" and lease.get("id"):
+        return {"ok": True, "id": lease["id"], "owner": la["owner"], "repo": la["repo"], "paths": la["paths"],
+                "expires_at": lease.get("expires_at_iso")}
+    return {"ok": False, "owner": la["owner"], "repo": la["repo"], "paths": la["paths"],
+            "error": err or json.dumps({k: (res or {}).get(k) for k in ("status", "conflicts")})[:300]}
+
+
+# ---------------------------------------------------------------- new
+
+def project_root_for(spec, kind):
+    if kind.get("project") == "repo":
+        repo = vars_of(spec).get("repo")
+        if not repo:
+            raise SpawnError(f"kind {kind['kind']} needs vars.repo (a small git repo its project roots at)")
+        return preflight_repo(repo)
+    return Path(spec["home"])
+
+
+def cmd_new(a):
+    t0 = time.time()
+    spec, kind, launch = load_spec(a.agent, a.root)
+    home_dir = Path(spec["home"])
+    if home_dir.is_symlink() or (home_dir.exists() and (not home_dir.is_dir() or
+                                                        any(p.name != SPEC_FILE for p in home_dir.iterdir()))):
+        raise SpawnError(f"refused: {home_dir} already exists (repair a home with `siso-agent-kit spawn`; "
+                         "`siso-spawn check` shows what it would add)")
+    proj_root = project_root_for(spec, kind)
+    preflight_project_root(proj_root)
+    if not a.no_t3 and proj_root == home_dir:   # a worker's repo may already be a project; its thread uses a worktree
+        existing = t3_project_for(home_dir)
+        if existing and existing != "unknown":
+            raise SpawnError(f"refused: T3 project {existing} already roots at {home_dir}")
+    message_override = Path(a.message).read_text(encoding="utf-8") if a.message else None
+    chk = launch_check(spec, kind, launch, a)
+    refuse = launch_verdict(chk, a.overlap_ok, a.no_t3)
+    lease_plan = kind.get("lease") and {k: chk["launch"][k] for k in ("owner", "repo", "paths", "goal")}
+
+    if a.dry_run:
+        plan, launch_passed = (None, None) if refuse else bedrock_spawn(spec, kind, dry_run=True)
+        out = {"dry_run": True, "home": str(home_dir), "kind": kind["kind"], "project_root": str(proj_root),
+               "launch_check": chk, "refused": refuse, "would_claim_lease": lease_plan or None,
+               "would_write": (plan or {}).get("written", []), "bedrock_errors": (plan or {}).get("errors", []),
+               "launch": launch, "launch_in_spec": launch_passed, "memory": kind.get("memory"), "t3": not a.no_t3}
+        emit(a, out, lambda d: "\n".join(
+            [f"dry-run: {'REFUSED' if d['refused'] or d['bedrock_errors'] else 'would birth'} {d['kind']} at {d['home']}",
+             f"  project root: {d['project_root']}", *[f"  refused: {w}" for w in d["refused"]],
+             *[f"  launch check {f['code']}: {f['msg']}" for f in d["launch_check"]["findings"]],
+             *[f"  snapshot problem: {e}" for e in d["launch_check"]["errors"]],
+             *[f"  bedrock: {e}" for e in d["bedrock_errors"]], *[f"  would write {w}" for w in d["would_write"]],
+             f"  would claim lease: {json.dumps(d['would_claim_lease']) if d['would_claim_lease'] else 'no (kind holds no locks)'}",
+             f"  launch: {json.dumps(d['launch'], ensure_ascii=False)}", f"  memory: {d['memory']}  t3: {d['t3']}"]))
+        return 2 if refuse or out["bedrock_errors"] else 0
+    if refuse:
+        raise SpawnError("launch check refused the birth (siso-route; nothing written):\n  " + "\n  ".join(refuse))
+    plan, launch_passed = bedrock_spawn(spec, kind, dry_run=True)
+    if not plan.get("ok"):
+        raise SpawnError("Bedrock spawn refused:\n  " + "\n  ".join(plan.get("errors", [])))
+    res, launch_passed = bedrock_spawn(spec, kind, dry_run=False)
+    if not res.get("ok"):
+        raise SpawnError("Bedrock spawn refused:\n  " + "\n  ".join(res.get("errors", [])))
+
+    receipt = {
+        "schema": "siso-spawn-receipt/2", "id": spec["id"], "kind": kind["kind"], "title": vars_of(spec).get("title"),
+        "born_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "home": str(home_dir),
+        "tool": "siso-omarchy:bin/siso-spawn", "renderer": {"cli": agent_kit_cli()[1], "templates": kind.get("templates"),
+                                                           "written": res.get("written", []), "kept": res.get("kept", [])},
+        "launch": launch, "launch_in_spec": launch_passed,
+        "thread_title": a.title or f"{vars_of(spec).get('title') or spec['id']} · {kind['kind']}",
+        "project_title": vars_of(spec).get("title") or spec["id"],
+        "memory": None, "t3": None, "pending": [], "files": {}, "timing_s": {},
+        "launch_check": chk, "lease": None,
+    }
+    if lease_plan:
+        receipt["lease"] = claim_lease(spec, kind, chk["launch"])
+    if kind.get("memory") == "owner-store":
+        rc, out, err = kit(["store", "init", "--root", str(owner_store_root()), "--owner", spec["id"]], need_spawn=False)
+        receipt["memory"] = {"kind": "owner-store", "owner": spec["id"], "root": str(owner_store_root()), "ok": rc == 0}
+        if rc != 0:
+            receipt["memory"]["error"] = (err or out).strip()[:300]
+    else:
+        receipt["memory"] = {"kind": "desk"}
+    training = home_dir / kind.get("training", "TRAINING.md")
+    message = message_override or (training.read_text(encoding="utf-8") if training.is_file()
+                                   else f"Read your AGENTS.md and start. Focus: {vars_of(spec).get('focus', '')}\n")
+    (home_dir / ".siso").mkdir(exist_ok=True)
+    (home_dir / FIRST_MESSAGE).write_text(message, encoding="utf-8")
+    receipt["first_message_sha256"] = sha256(home_dir / FIRST_MESSAGE)
+    receipt["timing_s"]["folder"] = round(time.time() - t0, 2)
+    write_receipt(home_dir, receipt)
+    rc = 1 if receipt["memory"].get("ok") is False or (receipt["lease"] or {}).get("ok") is False else 0
+    if not a.no_t3:
+        rc = max(rc, attach_t3(home_dir, receipt, kind, wait=a.wait))
+    receipt["timing_s"]["total"] = round(time.time() - t0, 2)
+    write_receipt(home_dir, receipt)
+    emit(a, receipt, receipt_text)
+    return rc
+
+
+def write_receipt(home_dir, receipt):
+    receipt["files"] = {str(p.relative_to(home_dir)): sha256(p) for p in sorted(home_dir.rglob("*"))
+                        if p.is_file() and not p.is_symlink() and ".siso" not in p.relative_to(home_dir).parts}
+    (home_dir / ".siso").mkdir(exist_ok=True)
+    tmp = home_dir / (RECEIPT + ".tmp")
+    tmp.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, home_dir / RECEIPT)
+
+
+def receipt_text(d):
+    secs = d["timing_s"].get("attach", d["timing_s"].get("total"))
+    lines = [f"{'attached' if 'attach' in d['timing_s'] else 'born'} {d['kind']} {d['id']} at {d['home']} in {secs}s",
+             f"  rendered by Bedrock spawn ({d['renderer']['cli']}): {len(d['renderer']['written'])} new"]
+    if not d.get("launch_in_spec") and d.get("launch"):
+        lines.append("  launch: kept in the receipt (the Bedrock CLI in use predates `launch`, or the spec had none)")
+    chk = d.get("launch_check") or {}
+    if chk:
+        lines.append(f"  launch check: {', '.join(chk.get('codes') or []) or 'clear'} "
+                     f"(leases {chk['snapshots'].get('leases')}, threads {chk['snapshots'].get('threads')}, "
+                     f"room {chk['snapshots'].get('room')})")
+    le = d.get("lease")
+    if le:
+        lines.append(f"  lease: {le['id'] + ' on ' + ','.join(le['paths']) if le.get('ok') else 'FAILED: ' + le.get('error', '')}")
+    m = d.get("memory") or {}
+    if m.get("kind") == "owner-store":
+        lines.append(f"  memory: owner store {m.get('owner')} {'ok' if m.get('ok') else 'FAILED: ' + m.get('error', '')}")
+    t = d.get("t3") or {}
+    if t.get("error"):
+        lines.append(f"  t3 FAILED: {t['error']}")
+        lines.append(f"  resume: siso-spawn attach {d['home']}")
+    elif t:
+        lines.append(f"  t3: project {t.get('projectId')} ({t.get('project')}), thread {t.get('threadId')}")
+        lines.append(f"  link: {t.get('link')}")
+        if "firstReply" in t:
+            first = (t["firstReply"] or "").strip().splitlines()
+            lines.append(f"  first reply: {first[0][:200] if first else '(none yet)'}")
+    for p in d.get("pending", []):
+        lines.append(f"  pending ({p['why']}): {p['mcp']} {json.dumps(p['args'], ensure_ascii=False)}")
+    lines.append(f"  receipt: {Path(d['home']) / RECEIPT}")
+    return "\n".join(lines)
+
+
+def attach_t3(home_dir, receipt, kind, wait=False):
+    """T3 project + first thread for a born home. Idempotent: reuses a project rooted there and a thread with the
+    same title, so a failed or timed-out step can be resumed with `siso-spawn attach`. -> exit code."""
+    t1 = time.time()
+    spec = read_json(home_dir / SPEC_FILE)
+    launch = receipt.get("launch") or {}
+    proj_root = project_root_for(spec, kind)
+    preflight_project_root(proj_root)
+    message = (home_dir / FIRST_MESSAGE).read_text(encoding="utf-8")
+    title = receipt["thread_title"]
+    t3 = {k: v for k, v in (receipt.get("t3") or {}).items() if k != "error"}
+    provider, model = launch.get("provider"), launch.get("model")
+    try:
+        pid, how = t3.get("projectId"), t3.get("project")
+        if not pid:
+            pid = t3_project_for(proj_root)
+            how = "existing project" if pid and pid != "unknown" else None
+            if not how:
+                track = [home_dir] if proj_root != home_dir else None
+                pid, how = t3_add_project(proj_root, receipt["project_title"], track)
+        t3.update(projectId=pid, projectRoot=str(proj_root), project=how)
+        receipt["t3"] = t3
+        write_receipt(home_dir, receipt)
+        th = find_thread(pid, title)
+        if th:
+            th = {"threadId": th["threadId"], "link": th.get("link"), "model": th.get("model"),
+                  "provider": th.get("providerInstanceId"), "reply": None}
+        else:
+            wt = kind.get("worktree_base") if kind.get("isolation") == "worktree" else None
+            th = t3_start_thread(pid, title, message, provider, model, effort_options(provider, launch.get("effort")),
+                                 worktree=wt, branch=f"spawn/{spec['id']}" if wt else None)
+    except SpawnError as e:
+        t3["error"] = str(e)
+        receipt["t3"] = t3
+        receipt["timing_s"]["t3"] = round(time.time() - t1, 2)
+        write_receipt(home_dir, receipt)
+        return 1
+    t3.update(threadId=th["threadId"], link=th["link"], threadTitle=title, threadModel=th["model"],
+              threadProvider=th["provider"])
+    if wait:
+        reply = th.get("reply") or wait_reply(th["threadId"], wait_s())
+        t3["firstReply"] = None if reply is None else str(reply)[:2000]
+    receipt["t3"] = t3
+    receipt["pending"] = []
+    if launch.get("group"):
+        receipt["pending"].append({"why": "t3 CLI has no thread-group verb", "mcp": "t3_thread_group",
+                                   "args": {"action": "group", "threadId": th["threadId"], "group": launch["group"]}})
+    if proj_root == home_dir and provider and model:
+        sel = {"instanceId": provider, "model": model}
+        if launch.get("effort"):
+            sel["options"] = effort_options(provider, launch["effort"])
+        receipt["pending"].append({"why": "t3 CLI has no project default-model verb", "mcp": "t3_project_update",
+                                   "args": {"projectId": pid, "defaultModelSelection": sel}})
+    receipt["timing_s"]["t3"] = round(time.time() - t1, 2)
+    write_receipt(home_dir, receipt)
+    return 0
+
+
+def cmd_attach(a):
+    home_dir = Path(os.path.expanduser(a.home)).resolve()
+    try:
+        receipt = json.loads((home_dir / RECEIPT).read_text())
+        kind = load_kind(receipt["kind"])
+        receipt["thread_title"]
+    except (OSError, ValueError, KeyError) as e:
+        raise SpawnError(f"{home_dir / RECEIPT}: not a siso-spawn home ({type(e).__name__})")
+    if (receipt.get("t3") or {}).get("threadId"):
+        emit(a, receipt, receipt_text)
+        return 0
+    t0 = time.time()
+    rc = attach_t3(home_dir, receipt, kind, wait=a.wait)
+    receipt["timing_s"]["attach"] = round(time.time() - t0, 2)
+    write_receipt(home_dir, receipt)
+    emit(a, receipt, receipt_text)
+    return rc
+
+
+# ---------------------------------------------------------------- skills (sync and check)
+
+def resolve_skill(sid, roots):
+    """Bedrock's rule: the first <root>/<id> or <root>/<group>/<id> holding a SKILL.md."""
+    for r in roots:
+        r = Path(os.path.expanduser(r))
+        cands = [r / sid] + ([g / sid for g in sorted(r.iterdir()) if g.is_dir()] if r.is_dir() else [])
+        for c in cands:
+            if (c / "SKILL.md").is_file():
+                return str(c)
+    return None
+
+
+def skill_entries(h):
+    sk = h / ".claude/skills"
+    return {p.name: p for p in sorted(sk.iterdir())} if sk.is_dir() else {}
+
+
+def cmd_sync(a):
+    h = Path(os.path.expanduser(a.home)).resolve()
+    spec = read_json(h / SPEC_FILE) if (h / SPEC_FILE).is_file() else None
+    if spec is None:
+        raise SpawnError(f"{h / SPEC_FILE} not found: sync re-links from agent.json skills and skillRoots")
+    want, roots = spec.get("skills") or [], spec.get("skillRoots") or []
+    src = {s: resolve_skill(s, roots) for s in want}
+    missing = [s for s, p in src.items() if p is None]
+    if missing:
+        raise SpawnError(f"unknown skill(s) {', '.join(missing)}: no <root>/[group/]<id>/SKILL.md under skillRoots")
+    have = skill_entries(h)
+    acts = []
+    for name, p in have.items():
+        if p.is_symlink() and name not in src:
+            acts.append(("unlink" if a.prune else "extra", name, os.readlink(p)))
+    for s, target in src.items():
+        p = have.get(s)
+        if p is None:
+            acts.append(("link", s, target))
+        elif p.is_symlink() and not p.exists():
+            acts.append(("relink", s, target))
+        elif p.is_symlink():
+            if os.readlink(p) != target:
+                acts.append(("keep", s, f"{os.readlink(p)} (roots resolve {target})"))
+        else:
+            acts.append(("keep-local", s, str(p)))
+    if not a.dry_run:
+        (h / ".claude/skills").mkdir(parents=True, exist_ok=True)
+        for act, name, target in acts:
+            p = h / ".claude/skills" / name
+            if act in ("unlink", "relink"):
+                p.unlink()
+            if act in ("link", "relink"):
+                p.symlink_to(target)
+    emit(a, {"home": str(h), "dry_run": a.dry_run, "actions": [list(x) for x in acts]},
+         lambda d: "\n".join([f"{x[0]:10} {x[1]} {x[2]}" for x in d["actions"]] or ["in sync"]))
+    return 0
+
+
+# ---------------------------------------------------------------- check
+
+def guess_kind(h, spec):
+    if spec and isinstance(spec.get("kind"), str):
+        return spec["kind"]
+    r = h / RECEIPT
+    if r.is_file():
+        try:
+            return json.loads(r.read_text()).get("kind")
+        except ValueError:
+            pass
+    return {"advisors": "advisor", "clients": "client-desk", "leads": "lead", "workers": "worker"}.get(h.parent.name)
+
+
+_CLI_STATE = {}
+
+
+def spawn_dry_run(spec, kind):
+    """Read-only: what `siso-agent-kit spawn --dry-run` would add to an existing home. None if no CLI."""
+    if "cli" not in _CLI_STATE:
+        try:
+            _CLI_STATE["cli"] = agent_kit_cli()[1]
+        except SpawnError:
+            _CLI_STATE["cli"] = None
+    if not _CLI_STATE["cli"]:
+        return None
+    return bedrock_spawn(spec, kind, dry_run=True)[0]
+
+
+def live_lease_ids():
+    """Ids of leases not yet expired, read without reaping (`list --include-expired` never writes rows). Cached."""
+    if "leases" not in _CLI_STATE:
+        res, _ = run_json([tool_bin("SISO_LEASE_PLANE_BIN", "siso-lease-plane"), "--json", "list", "--include-expired"])
+        _CLI_STATE["leases"] = None if res is None else {
+            l.get("id") for l in res.get("leases", []) if (l.get("expires_in_s") or 0) > 0}
+    return _CLI_STATE["leases"]
+
+
+def check_home(h):
+    """Read-only. -> {home, kind, status, findings[{code, severity, detail}]}."""
+    h = Path(h).resolve()
+    res = {"home": str(h), "kind": None, "status": "checked", "findings": []}
+
+    def f(code, detail, sev="error"):
+        res["findings"].append({"code": code, "severity": sev, "detail": detail})
+
+    if not h.is_dir():
+        res["status"] = "missing"
+        f("NO_HOME", "not a directory")
+        return res
+    if not (h / "CLAUDE.md").is_file() and not (h / SPEC_FILE).is_file():
+        res["status"] = "skipped: not an agent home (no CLAUDE.md or agent.json)"
+        return res
+    spec = None
+    if (h / SPEC_FILE).is_file():
+        try:
+            spec = read_json(h / SPEC_FILE)
+            if spec.get("schema") != SPAWN_SCHEMA:
+                f("BAD_SPEC", f"agent.json schema is not {SPAWN_SCHEMA}")
+                spec = None
+        except SpawnError as e:
+            f("BAD_SPEC", str(e))
+    else:
+        f("NO_SPEC", "no agent.json: hand-made home, skills and files unmanaged", "info")
+    kind_name = guess_kind(h, spec)
+    res["kind"] = kind_name
+    for b in BOOT_FILES:
+        p = h / b
+        if not p.is_file():
+            f("MISSING_BOOT", b)
+        elif p.stat().st_size > BOOT_CAP_BYTES:
+            f("BOOT_OVER_CAP", f"{b} {p.stat().st_size} > {BOOT_CAP_BYTES} bytes")
+    entries = skill_entries(h)
+    for name, p in entries.items():
+        if p.is_symlink() and not p.exists():
+            f("BROKEN_SKILL_LINK", f"{name} -> {os.readlink(p)}")
+        elif not (p / "SKILL.md").is_file():
+            f("SKILL_NO_MD", name)
+        elif not p.is_symlink():
+            n = sum(1 for _ in (p / "SKILL.md").open(encoding="utf-8", errors="replace"))
+            if n > SKILL_CAP_LINES:
+                f("SKILL_OVER_CAP", f"{name}/SKILL.md {n} > {SKILL_CAP_LINES} lines")
+    if spec is not None:
+        want = set(spec.get("skills") or [])
+        for s in sorted(want - set(entries)):
+            f("SKILL_NOT_LINKED", f"{s} is in agent.json skills but not in .claude/skills")
+        for s in sorted(n for n, p in entries.items() if p.is_symlink() and n not in want):
+            f("LINK_NOT_IN_SPEC", f"{s} is linked but not in agent.json skills (a respawn would not restore it)", "warn")
+        if kind_name in kinds():
+            try:
+                plan = spawn_dry_run(spec, load_kind(kind_name))
+            except SpawnError as e:
+                plan = {"ok": False, "errors": [str(e)]}
+            if plan is None:
+                f("SPAWN_CLI_UNAVAILABLE", "no Bedrock CLI with spawn: `siso-spawn cli --prepare`", "info")
+            elif not plan.get("ok"):
+                f("SPAWN_DRYRUN_REFUSED", "; ".join(plan.get("errors", []))[:400], "warn")
+            else:
+                for w in plan.get("written", []):
+                    rel = os.path.relpath(w, h)
+                    f("SPAWN_WOULD_ADD", rel, "warn")
+        else:
+            f("UNKNOWN_KIND", f"kind {kind_name!r} has no agents/kinds/<kind>.json", "warn")
+    elif kind_name in kinds():
+        for d in load_kind(kind_name).get("desk", []):
+            if d != SPEC_FILE and not (h / d).exists():
+                f("MISSING_DESK_FILE", d)
+    try:
+        lease = (json.loads((h / RECEIPT).read_text()).get("lease") or {}) if (h / RECEIPT).is_file() else {}
+    except ValueError:
+        lease = {}
+    if lease.get("ok") and lease.get("id"):
+        live = live_lease_ids()
+        if live is None:
+            f("LEASE_UNKNOWN", f"lease {lease['id']}: siso-lease-plane unreadable", "info")
+        elif lease["id"] not in live:
+            f("LEASE_EXPIRED", f"birth lease {lease['id']} ({','.join(lease.get('paths', []))}) has expired: "
+              "the next launch will not see this agent's work", "info")
+    st = h / ".claude/settings.json"
+    if not st.is_file():
+        f("NO_SETTINGS", ".claude/settings.json", "warn")
+    else:
+        try:
+            ex = json.loads(st.read_text()).get("claudeMdExcludes") or []
+        except ValueError:
+            ex = []
+            f("BAD_SETTINGS", ".claude/settings.json is not JSON")
+        if not any(str(x).endswith("/CLAUDE.md") for x in ex):
+            f("NO_ROOT_EXCLUDES", "settings.json does not exclude the workspace-root boot files", "warn")
+    return res
+
+
+def all_homes():
+    ws = workspace()
+    out = []
+    for base in (ws / "_data/advisors", ws / "_data/clients"):
+        if base.is_dir():
+            out += [p for p in sorted(base.iterdir()) if p.is_dir() and not p.name.startswith((".", "_"))]
+    return out
+
+
+def cmd_check(a):
+    homes = [Path(os.path.expanduser(h)) for h in a.homes] + (all_homes() if a.all else [])
+    if not homes:
+        raise SpawnError("check: name a HOME or pass --all")
+    results = [check_home(h) for h in homes]
+    counts = {}
+    for r in results:
+        for x in r["findings"]:
+            counts[x["code"]] = counts.get(x["code"], 0) + 1
+    errors = sum(1 for r in results for x in r["findings"] if x["severity"] == "error")
+    summary = {"homes": len(results), "checked": sum(r["status"] == "checked" for r in results),
+               "skipped": sum(r["status"].startswith("skipped") for r in results), "errors": errors, "counts": counts,
+               "cli": _CLI_STATE.get("cli")}
+
+    def text(d):
+        lines = []
+        for r in d["results"]:
+            lines.append(f"{r['home']} [{r['kind'] or '?'}] {r['status']}")
+            lines += [f"  {x['severity']:5} {x['code']}: {x['detail']}" for x in r["findings"]]
+        s = d["summary"]
+        lines.append(f"{s['homes']} homes, {s['checked']} checked, {s['skipped']} skipped, {s['errors']} errors; "
+                     + ", ".join(f"{k}={v}" for k, v in sorted(s["counts"].items())))
+        return "\n".join(lines)
+    emit(a, {"results": results, "summary": summary}, text)
+    return 1 if errors else 0
+
+
+# ---------------------------------------------------------------- kinds and cli
+
+def cmd_kinds(a):
+    rows = [load_kind(k) for k in kinds()]
+    emit(a, rows, lambda d: "\n".join(
+        f"{r['kind']:12} templates={r.get('templates')} launch={json.dumps(r.get('launch'), ensure_ascii=False)}\n"
+        f"{'':12} project={r.get('project')} isolation={r.get('isolation')} memory={r.get('memory')} root={r.get('root')}\n"
+        f"{'':12} {r.get('about')}" for r in d))
+    return 0
+
+
+def git(*args, check=True):
+    p = subprocess.run(["git", *args], capture_output=True, text=True, timeout=300)
+    if check and p.returncode != 0:
+        raise SpawnError(f"git {' '.join(args[:3])}: {(p.stderr or p.stdout).strip()[:300]}", 1)
+    return p
+
+
+def prepare_lane():
+    """Make or update the sparse, detached siso-ecosystem worktree at origin/main that holds the Bedrock CLI."""
+    repo, lane = ecosystem_repo(), workspace() / LANE
+    git("-C", str(repo), "fetch", "-q", "origin", "main")
+    if not (lane / ".git").exists():
+        lane.parent.mkdir(parents=True, exist_ok=True)
+        git("-C", str(repo), "worktree", "add", "-q", "--detach", "--no-checkout", str(lane), "origin/main")
+        git("-C", str(lane), "sparse-checkout", "set", "--no-cone", *LANE_PATHS)
+    git("-C", str(lane), "checkout", "-q", "--detach", "origin/main")
+    return lane, git("-C", str(lane), "rev-parse", "--short", "HEAD").stdout.strip()
+
+
+def cmd_cli(a):
+    info = {}
+    if a.prepare:
+        lane, sha = prepare_lane()
+        info["prepared"] = {"lane": str(lane), "head": sha}
+    try:
+        cmd, source = agent_kit_cli()
+        info.update(cli=" ".join(cmd), source=source, spawn=True)
+        with tempfile.TemporaryDirectory(prefix="siso-spawn-probe-") as t:
+            probe = {"schema": SPAWN_SCHEMA, "id": "probe", "kind": "advisor", "home": str(Path(t).resolve() / "probe"),
+                     "vars": {}, "skills": [], "skillRoots": [], "launch": {}}
+            rc, out, err = kit(["spawn", "--stdin", "--json", "--dry-run"], stdin=json.dumps(probe))
+            try:
+                errs = json.loads(out).get("errors", [])
+            except ValueError:
+                errs = [(err or out).strip()[:200]]
+            info["launch_key"] = "refused (stripped before the call)" if any('unknown key "launch"' in e for e in errs) \
+                else "accepted"
+    except SpawnError as e:
+        info.update(cli=None, source=str(e), spawn=False)
+    emit(a, info, lambda d: "\n".join(f"{k}: {v}" for k, v in d.items()))
+    return 0 if info.get("spawn") else 1
+
+
+# ---------------------------------------------------------------- main
+
+def emit(a, data, text):
+    print(json.dumps(data, indent=2, ensure_ascii=False) if getattr(a, "json", False) else text(data))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="siso-spawn", description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("new", help="birth an agent from a Bedrock agent.json")
+    n.add_argument("agent")
+    n.add_argument("--root", help="put the home at ROOT/<id> (overrides the spec's home)")
+    n.add_argument("--dry-run", action="store_true")
+    n.add_argument("--no-t3", action="store_true")
+    n.add_argument("--wait", action="store_true", help="wait for the first reply and record it in the receipt")
+    n.add_argument("--message", help="file whose text replaces the training message (smoke tests)")
+    n.add_argument("--title", help="thread title (default: '<vars.title> · <kind>')")
+    n.add_argument("--overlap-ok", action="store_true", help="birth despite OVERLAPPING_LAUNCH (never a duplicate)")
+    n.add_argument("--leases", help="lease snapshot file (default: live `siso-lease-plane --json list`)")
+    n.add_argument("--threads", help="running-thread snapshot file (default: T3 state DB, all projects)")
+    n.add_argument("--room", help="room snapshot file (default: live `siso-room agents --json`)")
+    n.add_argument("--json", action="store_true")
+    t = sub.add_parser("attach", help="create or resume the T3 project and thread for a born home")
+    t.add_argument("home")
+    t.add_argument("--wait", action="store_true")
+    t.add_argument("--json", action="store_true")
+    c = sub.add_parser("check", help="read-only lint of agent homes")
+    c.add_argument("homes", nargs="*")
+    c.add_argument("--all", action="store_true")
+    c.add_argument("--json", action="store_true")
+    s = sub.add_parser("sync", help="re-link skills from agent.json skills + skillRoots")
+    s.add_argument("home")
+    s.add_argument("--prune", action="store_true", help="also unlink symlinked skills not in agent.json")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--json", action="store_true")
+    k = sub.add_parser("kinds", help="list kinds")
+    k.add_argument("--json", action="store_true")
+    q = sub.add_parser("cli", help="show the Bedrock CLI in use; --prepare makes or updates the lane worktree")
+    q.add_argument("--prepare", action="store_true")
+    q.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    try:
+        return {"new": cmd_new, "attach": cmd_attach, "check": cmd_check, "sync": cmd_sync, "kinds": cmd_kinds,
+                "cli": cmd_cli}[a.cmd](a)
+    except SpawnError as e:
+        print(f"siso-spawn: {e}", file=sys.stderr)
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

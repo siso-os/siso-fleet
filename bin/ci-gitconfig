@@ -1,0 +1,8 @@
+# Git settings for every test ci-run starts (its GIT_CONFIG_SYSTEM). They rank lowest, so a test's own settings win.
+# A commit starts a background tidy-up that costs as much as the commit, and its lock file vanishes while a test copies the repo.
+[maintenance]
+	auto = false
+[receive]
+	autogc = false
+[include]
+	path = /etc/gitconfig

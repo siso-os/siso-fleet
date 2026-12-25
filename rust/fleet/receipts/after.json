@@ -1,0 +1,73 @@
+{
+ "label": "after",
+ "at": "2026-12-25T20:03:37Z",
+ "load": [
+  3.5,
+  3.6,
+  4.5
+ ],
+ "agent_processes": 15,
+ "resident": {
+  "gateway": {
+   "processes": 1,
+   "footprint_mib": 20.0,
+   "rss_mib": 46.95
+  }
+ },
+ "processes": [
+  {
+   "tool": "gateway",
+   "program": "siso-mcp-gateway.mjs",
+   "rss_mib": 46.95,
+   "footprint_mib": 20.0
+  }
+ ],
+ "calls": {
+  "room status": {
+   "runs": 10,
+   "p50_ms": 8.0,
+   "max_ms": 32.1,
+   "peak_rss_mib": 1.7,
+   "exit_codes": [
+    0
+   ]
+  },
+  "room agents": {
+   "runs": 10,
+   "p50_ms": 11.0,
+   "max_ms": 11.7,
+   "peak_rss_mib": 3.1,
+   "exit_codes": [
+    0
+   ]
+  },
+  "history find": {
+   "runs": 5,
+   "p50_ms": 260.5,
+   "max_ms": 1333.9,
+   "peak_rss_mib": 31.3,
+   "exit_codes": [
+    0
+   ]
+  },
+  "codegraph find": {
+   "runs": 5,
+   "p50_ms": 52.9,
+   "max_ms": 224.1,
+   "peak_rss_mib": 18.5,
+   "exit_codes": [
+    0
+   ]
+  },
+  "codegraph callers": {
+   "runs": 5,
+   "p50_ms": 56.4,
+   "max_ms": 157.4,
+   "peak_rss_mib": 14.0,
+   "exit_codes": [
+    0
+   ]
+  }
+ },
+ "took_s": 3.4
+}

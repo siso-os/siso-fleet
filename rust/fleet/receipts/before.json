@@ -1,0 +1,73 @@
+{
+ "label": "before (siso-disk native probe off, it was broken at 13:22Z)",
+ "at": "2026-12-25T13:25:36Z",
+ "load": [
+  20.1,
+  22.5,
+  22.6
+ ],
+ "agent_processes": 31,
+ "resident": {
+  "gateway": {
+   "processes": 1,
+   "footprint_mib": 20.0,
+   "rss_mib": 44.31
+  }
+ },
+ "processes": [
+  {
+   "tool": "gateway",
+   "program": "siso-mcp-gateway.mjs",
+   "rss_mib": 44.31,
+   "footprint_mib": 20.0
+  }
+ ],
+ "calls": {
+  "room status": {
+   "runs": 10,
+   "p50_ms": 138.7,
+   "max_ms": 200.5,
+   "peak_rss_mib": 29.4,
+   "exit_codes": [
+    0
+   ]
+  },
+  "room agents": {
+   "runs": 10,
+   "p50_ms": 168.4,
+   "max_ms": 196.0,
+   "peak_rss_mib": 29.3,
+   "exit_codes": [
+    0
+   ]
+  },
+  "history find": {
+   "runs": 3,
+   "p50_ms": 6096.5,
+   "max_ms": 7117.9,
+   "peak_rss_mib": 311.9,
+   "exit_codes": [
+    0
+   ]
+  },
+  "codegraph find": {
+   "runs": 5,
+   "p50_ms": 105.4,
+   "max_ms": 912.3,
+   "peak_rss_mib": 93.8,
+   "exit_codes": [
+    0
+   ]
+  },
+  "codegraph callers": {
+   "runs": 5,
+   "p50_ms": 95.4,
+   "max_ms": 108.4,
+   "peak_rss_mib": 92.4,
+   "exit_codes": [
+    0
+   ]
+  }
+ },
+ "took_s": 21.3
+}

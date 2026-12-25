@@ -1,0 +1,23 @@
+#!/bin/sh
+# siso-runtime-sync: link
+# siso-codegraph-mcp: the code graph as an MCP server over stdio (rust/siso-codegraphd serve). Verbs that only Python has
+# are passed to siso-codegraph.py, one process per call. Without a build siso-codegraph-mcp.py answers everything.
+# Back to Python for everyone here: touch ~/.siso/native/off/siso-codegraphd (the gateway's next backend follows)
+fast=siso-codegraphd
+here=$(readlink -f "$0" 2>/dev/null || echo "$0")
+here=${here%/*}
+off=${SISO_NATIVE_DISABLE:-}
+case ",${SISO_NATIVE_DISABLE_IDS:-}," in *",$fast,"*) off=1 ;; esac
+bin=${SISO_NATIVE_BIN_DIR:-$HOME/.siso/native/bin}/$fast
+[ -e "${bin%/*/*}/off/$fast" ] && off=1
+[ $# -gt 0 ] && off=1
+case $off in
+  1 | true | yes | on) ;;
+  *)
+    if [ -x "$bin" ]; then
+      SISO_CODEGRAPH_PYTHON="$here/siso-codegraph.py" exec "$bin" serve
+    fi
+    echo "siso-codegraph-mcp: no Rust build here, so Python answers. Build it: siso-native ensure --id $fast" >&2
+    ;;
+esac
+exec python3 "$here/siso-codegraph-mcp.py" "$@"

@@ -1,0 +1,89 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.verdict.crate.needs use any_failed-loop-i-init-goal, any_failed-loop-i-preserved-goal, met-loop-i-init-goal, met-loop-i-preserved-goal, verdict-returns-clause-nothing_failed_when_it_goes-goal, verdict-returns-clause-all_it_needs_when_it_goes-goal, verdict-returns-clause-queued_only_where_github_holds-goal
+from Rattle.verdict.specs use any_failed, or_failed, met, or_met, all_met, both, none_failed, each_met
+from native.List use get_or, get_elem?, get_elem?-eq-get_or, drop
+from RattleGenerated.Prelude use List, Some, [], length, ℕ, Bool, inl, inr, refl, true, false, ◌<◌, ◌≤◌, ◌+◌, ◌≡◌, ◌≢◌, ◌∷◌
+from Prim.Native.Nat use zero, suc
+from native.Decide use dec_lt
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub reads : (l : List ℕ) (i v : ℕ) → i < length l → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+reads l i v inside is = grind (get_elem?-eq-get_or l 0 inside)
+
+pub opened : (l : List ℕ) (i : ℕ) → i < length l → drop i l ≡ get_or l i 0 ∷ drop (suc i) l
+opened [] i inside = grind (inside)
+opened (x ∷ l) zero inside = refl
+opened (x ∷ l) (suc i) inside = opened l i (omega inside)
+
+pub used_up : (l : List ℕ) → drop (length l) l ≡ []
+used_up [] = refl
+used_up (x ∷ l) = used_up l
+
+pub any_failed-loop-i-init {𝓁} : any_failed-loop-i-init-goal {𝓁}
+any_failed-loop-i-init known =
+  let l : List ℕ = known.args.marks.now in
+  let size : known.len-i.result ≡ length l = known.len-i.ensures.value in
+  ( omega size, rw (size, used_up l) refl )
+
+pub any_failed-loop-i-preserved {𝓁} : any_failed-loop-i-preserved-goal {𝓁}
+any_failed-loop-i-preserved known =
+  let l : List ℕ = known.args.marks.now in
+  let i : ℕ = known.i.result in
+  let inv = known.loop-i.invariant in
+  let from : known.loop-i.i ≡ suc i = omega (known.i.is, known.loop-i-test.is) in
+  let here : i < length l = omega (from, inv.0) in
+  let v : get_or l i 0 ≡ known.element-marks.value = reads l i _ here known.element-marks.is in
+  let seen : known.loop-i.seen ≡ any_failed (drop (suc i) l) = subst (λ n. known.loop-i.seen ≡ any_failed (drop n l)) from inv.1 in
+  ( omega here, known.or_failed-now.ensures.exact ∙ rw (sym v, seen, opened l i here) refl )
+
+pub met-loop-i-init {𝓁} : met-loop-i-init-goal {𝓁}
+met-loop-i-init known =
+  let ans : List ℕ = known.args.answers.now in
+  let ms : List ℕ = known.args.marks.now in
+  let size : known.len-i.result ≡ length ms = known.len-i.ensures.value in
+  let level : length ans ≡ length ms = known.requires in
+  let same : length ms ≡ length ans = sym level in
+  ( omega size, rw (size, used_up ms, same, used_up ans) refl )
+
+pub met-loop-i-preserved {𝓁} : met-loop-i-preserved-goal {𝓁}
+met-loop-i-preserved known =
+  let ans : List ℕ = known.args.answers.now in
+  let ms : List ℕ = known.args.marks.now in
+  let i : ℕ = known.i.result in
+  let inv = known.loop-i.invariant in
+  let from : known.loop-i.i ≡ suc i = omega (known.i.is, known.loop-i-test.is) in
+  let here : i < length ms = omega (from, inv.0) in
+  let level : length ans ≡ length ms = known.requires in
+  let there : i < length ans = omega (here, level) in
+  let va : get_or ans i 0 ≡ known.element-answers.value = reads ans i _ there known.element-answers.is in
+  let vm : get_or ms i 0 ≡ known.element-marks.value = reads ms i _ here known.element-marks.is in
+  let seen : known.loop-i.seen ≡ met (drop (suc i) ans) (drop (suc i) ms) known.args.need known.args.named
+      = subst (λ n. known.loop-i.seen ≡ met (drop n ans) (drop n ms) known.args.need known.args.named) from inv.1 in
+  ( omega here, known.or_met-now.ensures.exact ∙ rw (sym va, sym vm, seen, opened ans i there, opened ms i here) refl )
+
+pub none_there : (l : List ℕ) → any_failed l ≡ false → none_failed l
+none_there [] clean k inside = grind (inside)
+none_there (m ∷ l) clean zero inside = grind (clean)
+none_there (m ∷ l) clean (suc k) inside = none_there l (grind (clean)) k (omega inside)
+
+pub each_there : (ans ms : List ℕ) (many : ℕ) (named : Bool) → all_met ans ms many named ≡ true → each_met ans ms many named
+each_there ans ms zero named holds g small = grind (small)
+each_there ans ms (suc n) named holds g small = elim (dec_lt g n) [
+    | yes less ↦ each_there ans ms n named (grind (holds)) g less
+    | no last ↦ let at : n ≡ g = omega (small, last) in subst (λ x. met ans ms x named ≡ true) at (grind (holds))
+  ]
+
+pub verdict-returns-clause-nothing_failed_when_it_goes {𝓁} : verdict-returns-clause-nothing_failed_when_it_goes-goal {𝓁}
+verdict-returns-clause-nothing_failed_when_it_goes known =
+  λ went. none_there known.args.all.now (sym known.any_failed-failed.ensures.exact ∙ (known.word.ensures.go went).0)
+
+pub verdict-returns-clause-all_it_needs_when_it_goes {𝓁} : verdict-returns-clause-all_it_needs_when_it_goes-goal {𝓁}
+verdict-returns-clause-all_it_needs_when_it_goes known =
+  λ went. each_there known.args.answers.now known.args.marks.now known.args.many known.args.named (sym known.all_met-good.ensures.exact ∙ (known.word.ensures.go went).1)
+
+pub verdict-returns-clause-queued_only_where_github_holds {𝓁} : verdict-returns-clause-queued_only_where_github_holds-goal {𝓁}
+verdict-returns-clause-queued_only_where_github_holds known =
+  λ queued. ((known.word.ensures.queue queued).1, none_there known.args.all.now (sym known.any_failed-failed.ensures.exact ∙ (known.word.ensures.queue queued).0))

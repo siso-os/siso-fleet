@@ -1,0 +1,539 @@
+#!/usr/bin/env bash
+# siso-cert-remote: run heavy SISO suites and release certifications OFF the laptop (0% laptop CPU).
+#
+#   siso-cert-remote certify --repo DIR --version X.Y.Z [--ref REF] [--target gcp-spot|mini] [--size 64g|32g|16g|8g]
+#                            [--lane SLUG] [--project ID] [--zone ZONE] [--dry-run]
+#   siso-cert-remote test    --repo DIR [--target gcp-spot|mini] [--ref REF] [--size ..] [--lane SLUG] [--dry-run] [-- CMD...]
+#   siso-cert-remote status  [--project ID] [--dry-run]
+#   siso-cert-remote destroy --lane SLUG [--project ID] [--zone ZONE] [--dry-run]
+#   siso-cert-remote doctor
+#   siso-cert-remote job-script        print the script the remote machine runs (for review and shellcheck)
+#
+# gcp-spot: one Spot VM per run (c4d/t2d, Spot, no service account, no scopes, 1 h hardware cap with DELETE, labels
+# workload=siso-cert). An unconditional `trap cleanup EXIT INT TERM` deletes it however this script ends, so the
+# project always returns to $0.00/day. Only a committed `git bundle` goes up (never the working tree); only
+# docs/flywheel/RUN-<version>.json and .siso/cert-summary-<version>.json come back.
+# mini: the Mac Mini runs fast non-Linux checks in a throwaway clone. `certify` refuses mini: bwrap, systemd and
+# ftrace parity need Linux.
+# Exit: 0 pass, 1 the remote run failed (its exit code is printed), 2 usage or a fence refused, 3 safety drift,
+# 4 a local tool is missing. Holds no secrets: gcloud and ssh use the caller's own logged-in credentials.
+set -Eeuo pipefail
+export GIT_PAGER=cat PAGER=cat LESS=-FRX
+PROG=siso-cert-remote
+# The GCP project and the Mini's ssh target come from the private overlay: bin-siso-cert-remote.json in SISO_OVERLAY (a
+# folder or a checkout; 0, none or off: no overlay), or in this checkout's factory/overlay. A file that is not valid JSON
+# stops the run. SISO_CERT_MINI_HOST wins over the overlay; without either, the Mini is you@localhost.
+overlay_values() {  # prints PROJECT|MINI_HOST
+  local place=${SISO_OVERLAY-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)} f
+  case "$(printf %s "$place" | tr '[:upper:]' '[:lower:]')" in ''|0|none|off|false|/dev/null) return 0 ;; esac
+  for f in "$place/bin-siso-cert-remote.json" "$place/factory/overlay/bin-siso-cert-remote.json"; do
+    [ -f "$f" ] || continue
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("project","")+"|"+d.get("mini_host",""))' "$f" 2>/dev/null && return 0
+    echo "siso-cert-remote: $f is not valid JSON" >&2; return 1
+  done
+}
+OVERLAY=$(overlay_values) || exit 2
+IFS='|' read -r DEFAULT_PROJECT OVERLAY_MINI_HOST <<<"$OVERLAY"
+DEFAULT_PROJECT=${DEFAULT_PROJECT:-siso-dev-sandbox}
+DEFAULT_ZONE=europe-west4-a
+IMAGE_FAMILY=siso-cert
+DISK_TYPE=hyperdisk-balanced
+MAX_RUN=3600s
+REMOTE_TIMEOUT=3300            # the job stops itself before the 1 h hardware cap deletes the VM under it
+MINI_HOST=${SISO_CERT_MINI_HOST:-${OVERLAY_MINI_HOST:-${USER:-$(id -un)}@localhost}}
+MINI_BASE='SISO_Workspace/_data/scratch/siso-cert-remote/runs'   # relative to the Mini's home
+
+die() { echo "$PROG: $2" >&2; exit "$1"; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+say() { echo "$PROG: $*" >&2; }
+
+DRY=0
+q() {  # shell-quote one word, readably: bare when safe, else single quotes
+  case "$1" in
+    ''|*[!A-Za-z0-9_./:=@%+,^~-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+run() {
+  if [ "$DRY" = 1 ]; then
+    local a; printf '[dry-run]'; for a in "$@"; do printf ' '; q "$a"; done; printf '\n'; return 0
+  fi
+  "$@"
+}
+
+# ---------------------------------------------------------------- validation (every fence exits 2)
+words() { local a sep=''; for a in "$@"; do printf '%s' "$sep"; q "$a"; sep=' '; done; }
+valid_lane()    { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,29}$ ]] && [[ "$1" != *- ]]; }
+valid_version() { [[ "$1" =~ ^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$ ]]; }
+valid_zone()    { [[ "$1" =~ ^[a-z]+-[a-z]+[0-9]+-[a-z]$ ]]; }
+valid_project() { [[ "$1" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; }
+valid_ref()     { [[ "$1" =~ ^[A-Za-z0-9._/@^~-]{1,200}$ ]] && [[ "$1" != -* ]]; }
+
+check_project() {
+  valid_project "$1" || die 2 "--project '$1' is not a GCP project id"
+  local lower; lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$lower" in
+    *prod*|*live*) die 2 "--project '$1' looks like production (prod/live): certification runs only in a sandbox (default $DEFAULT_PROJECT)" ;;
+  esac
+}
+
+# size -> machine type, vCPU (test/mutant parallelism) and rough Spot $/h (europe-west4 c4d / t2d, Dec 2026).
+size_spec() {
+  case "$1" in
+    64g) echo "c4d-standard-16 16 0.24" ;;
+    32g) echo "c4d-standard-8 8 0.12" ;;
+    16g) echo "c4d-standard-4 4 0.06" ;;
+    8g)  echo "t2d-standard-2 2 0.035" ;;
+    *)   return 1 ;;
+  esac
+}
+
+secret_paths() {  # repo commit -> prints offending paths
+  git -C "$1" ls-tree -r --name-only "$2" | awk '
+    { n = split($0, part, "/"); base = part[n] }
+    base == ".env" { print; next }
+    base ~ /^\.env\./ && base !~ /^\.env\.(example|sample|template)$/ { print; next }
+    ("/" $0) ~ /\/\.credentials\// { print; next }
+    base ~ /\.(pem|key|p12|pfx)$/ { print; next }'
+}
+
+resolve_commit() {
+  local repo=$1 ref=$2 commit bad
+  git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1 || die 2 "--repo '$repo' is not a git checkout"
+  if [ -z "$ref" ]; then
+    if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]; then
+      die 2 "the working tree in '$repo' has uncommitted changes; commit them or pass --ref <committed sha> (only commits are shipped)"
+    fi
+    ref=HEAD
+  fi
+  valid_ref "$ref" || die 2 "--ref '$ref' is not a valid git ref"
+  commit=$(git -C "$repo" rev-parse --verify --quiet "$ref^{commit}") || die 2 "--ref '$ref' is not a commit in '$repo'"
+  bad=$(secret_paths "$repo" "$commit")
+  if [ -n "$bad" ]; then
+    die 2 "commit ${commit:0:12} tracks secret-shaped files; refusing to ship it:
+$(printf '%s\n' "$bad" | sed 's/^/  /' | head -n 20)"
+  fi
+  printf '%s\n' "$commit"
+}
+
+# ---------------------------------------------------------------- argument parsing
+CMD=${1:-}; [ $# -gt 0 ] && shift
+REPO='' VERSION='' REF='' TARGET='' SIZE=64g LANE='' PROJECT=$DEFAULT_PROJECT ZONE=$DEFAULT_ZONE
+USER_CMD=()
+need_val() { [ "$2" -ge 2 ] || die 2 "$1 needs a value"; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo)    need_val "$1" $#; REPO=$2; shift 2 ;;
+    --version) need_val "$1" $#; VERSION=$2; shift 2 ;;
+    --ref)     need_val "$1" $#; REF=$2; shift 2 ;;
+    --target)  need_val "$1" $#; TARGET=$2; shift 2 ;;
+    --size)    need_val "$1" $#; SIZE=$2; shift 2 ;;
+    --lane)    need_val "$1" $#; LANE=$2; shift 2 ;;
+    --project) need_val "$1" $#; PROJECT=$2; shift 2 ;;
+    --zone)    need_val "$1" $#; ZONE=$2; shift 2 ;;
+    --dry-run) DRY=1; shift ;;
+    -h|--help) usage ;;
+    --)        shift; USER_CMD=("$@"); break ;;
+    *)         die 2 "unknown argument '$1' (see --help)" ;;
+  esac
+done
+
+check_project "$PROJECT"
+valid_zone "$ZONE" || die 2 "--zone '$ZONE' is not a GCP zone (like $DEFAULT_ZONE)"
+size_spec "$SIZE" >/dev/null || die 2 "--size '$SIZE' must be 64g, 32g, 16g or 8g"
+[ -z "$LANE" ] || valid_lane "$LANE" || die 2 "--lane '$LANE' must be 1-30 of a-z 0-9 - (no leading/trailing -)"
+case "${TARGET:-gcp-spot}" in gcp-spot|mini) ;; *) die 2 "--target '$TARGET' must be gcp-spot or mini" ;; esac
+read -r MACHINE VCPU PRICE <<<"$(size_spec "$SIZE")"
+[ "${MACHINE%%-*}" = t2d ] && DISK_TYPE=pd-balanced
+
+# ---------------------------------------------------------------- the remote job (runs on the VM or the Mini)
+job_script() {
+  cat <<'JOB'
+#!/usr/bin/env bash
+# siso-cert-remote job: runs on the remote machine from a throwaway clone of a git bundle. Never on the laptop.
+#   job.sh certify <bundle> <commit> <tree> <version> <jobs> <platform>
+#   job.sh test    <bundle> <commit> <tree> -     <jobs> <platform> [CMD...]
+set -Eeuo pipefail
+mode=$1 bundle=$2 commit=$3 tree=$4 version=$5 jobs=$6 platform=$7
+shift 7
+export TZ=UTC CI=true
+home=$(cd "$(dirname "$bundle")" && pwd)
+# The launchers supply a relative bundle. Resolve it before the job enters the work directory.
+bundle="$home/${bundle##*/}"
+own_tmp=''
+if [ "$platform" = linux ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  work="/dev/shm/siso-cert-work-$$"
+  own_tmp="/dev/shm/siso-cert-tmp-$$"
+  export TMPDIR="$own_tmp"
+  export SISO_PG_TMP="/dev/shm"
+  export NODE_COMPILE_CACHE="/dev/shm/siso-node-compile-cache"
+  mkdir -p "$own_tmp" "$NODE_COMPILE_CACHE"
+else
+  work="$home/work"
+  export NODE_COMPILE_CACHE="${TMPDIR:-/tmp}/siso-node-compile-cache"
+fi
+rm -rf "$work"
+trap 'rm -rf "$work" ${own_tmp:+"$own_tmp"}' EXIT
+steps="$home/steps.tsv"; : > "$steps"
+step() {  # name cmd...: run, time, record; the run continues so the summary is complete, the exit code is the worst
+  local name=$1 t0 rc; shift; t0=$(date +%s)
+  echo "=== $name: $*"
+  set +e; "$@"; rc=$?; set -e
+  printf '%s\t%s\t%s\n' "$name" "$rc" "$(( $(date +%s) - t0 ))" >> "$steps"
+  echo "=== $name: exit $rc in $(( $(date +%s) - t0 ))s"
+  return 0
+}
+failed() { awk -F'\t' '$2 != 0 { bad = 1 } END { exit !bad }' "$steps"; }
+
+bootstrap_linux() {  # only what the baked image lacks; every download is sha256-checked against verify.yml's pins
+  local apt=() p bin="$home/bin" gold="$home/gold"
+  for p in acl:setfacl bubblewrap:bwrap restic:restic gcc:gcc shellcheck:shellcheck sqlite3:sqlite3 postgresql-16:/usr/lib/postgresql/16/bin/postgres python3-venv:/usr/lib/python3.*/ensurepip golang-go:go; do
+    command -v "${p#*:}" >/dev/null 2>&1 || [ -x "${p#*:}" ] || compgen -G "${p#*:}" >/dev/null 2>&1 || apt+=("${p%%:*}")
+  done
+  python3 -c 'import yaml' 2>/dev/null || apt+=(python3-yaml)
+  if [ ${#apt[@]} -gt 0 ]; then sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${apt[@]}"; fi
+  sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+  local uid; uid=$(id -u)
+  # The ephemeral certification guest only needs the current runner to reach its daemon.
+  if [ -S /var/run/docker.sock ] && [ ! -w /var/run/docker.sock ]; then
+    sudo setfacl -m "u:$uid:rw" /var/run/docker.sock
+  fi
+  sudo loginctl enable-linger "$USER" 2>/dev/null || true
+  sudo systemctl start "user@${uid}.service" 2>/dev/null || true
+  XDG_RUNTIME_DIR="/run/user/${uid}"; DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus"
+  export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+  mkdir -p "$bin" "$gold"
+  local n24
+  n24=$(compgen -G '/opt/hostedtoolcache/node/24.*/x64/bin' /home/*/r1/_tool/node/24.*/x64/bin /usr/local/lib/siso-node/current/bin 2>/dev/null | head -n1 || true)
+  local baked
+  baked=$(compgen -G '/usr/local/lib/*-node/current/bin' 2>/dev/null | paste -sd: - || true)  # the image's own node
+  export PATH="$bin:$gold/bin:${n24:+$n24:}${baked:+$baked:}$PATH"
+  # Fetch any missing pinned tools in parallel (0s on baked siso-cert-v2 image; ~8s cold fallback).
+  local pids=()
+  dl_tgz() { local f=$1 url=$2 sum=$3 alg=$4 dest=$5 file=$6; curl -fsSLo "$home/$f" "$url" && echo "$sum  $home/$f" | "${alg}sum" -c - && tar -xzf "$home/$f" -C "$dest" "$file"; }
+  dl_bin() { local f=$1 url=$2 sum=$3 dest=$4; curl -fsSLo "$home/$f" "$url" && echo "$sum  $home/$f" | sha256sum -c - && install -m 0755 "$home/$f" "$dest"; }
+  grep -q '8.30.1' <<<"$(gitleaks version 2>/dev/null)" || { dl_tgz gitleaks.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb sha256 "$bin" gitleaks & pids+=($!); }
+  grep -q '1.7.12' <<<"$(actionlint -version 2>/dev/null)" || { dl_tgz actionlint.tgz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 sha256 "$bin" actionlint & pids+=($!); }
+  grep -q '2.11.8' <<<"$(caddy version 2>/dev/null)" || { dl_tgz caddy.tgz https://github.com/caddyserver/caddy/releases/download/v2.11.8/caddy_2.11.8_linux_amd64.tar.gz c863699eee84c6b410573de2ec67af81d07eb054f9020bb98f3c6cb256fea4be2fd1acfbd39110c649c3338282593bba3d3ed6424d91b7f5675e8b877a8999e9 sha512 "$bin" caddy & pids+=($!); }
+  grep -q '1.33.1' <<<"$(zizmor --version 2>/dev/null)" || { dl_tgz zizmor.tgz https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43 sha256 "$bin" zizmor & pids+=($!); }
+  grep -q '4.0.0' <<<"$(dotenv-linter --version 2>/dev/null)" || { dl_tgz dotenv-linter.tgz https://github.com/dotenv-linter/dotenv-linter/releases/download/v4.0.0/dotenv-linter-linux-x86_64.tar.gz 9e2f1f6eb88a71ac15ef209f78f5a68644db82f132d2677112b4f80ec2bd2127 sha256 "$bin" dotenv-linter & pids+=($!); }
+  grep -q '1.42.0' <<<"$(oasdiff --version 2>/dev/null)" || { dl_tgz oasdiff.tgz https://github.com/oasdiff/oasdiff/releases/download/v1.42.0/oasdiff_1.42.0_linux_amd64.tar.gz 38e86350eac8a1cb6e0dfe2e87b0fee04ebb44f552e2db693ce7284cbaed9462 sha256 "$bin" oasdiff & pids+=($!); }
+  grep -q '1.10.1' <<<"$(betterleaks version 2>/dev/null)" || { dl_tgz betterleaks.tgz https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/betterleaks_1.10.1_linux_x64.tar.gz c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e sha256 "$bin" betterleaks & pids+=($!); }
+  grep -q '2.7.1' <<<"$(osv-scanner --version 2>/dev/null)" || { dl_bin osv-scanner https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8 "$bin/osv-scanner" & pids+=($!); }
+  command -v bombadil >/dev/null 2>&1 || { dl_bin bombadil https://github.com/antithesishq/bombadil/releases/download/v0.8.1/bombadil-x86_64-linux 5a776ff47bf7408dda3878abd13b8e7757bdf05ec3a7249fcb95b9764181023f "$bin/bombadil" & pids+=($!); }
+  if ! command -v schemathesis >/dev/null 2>&1; then
+    ( curl -fsSLo "$home/uv.tgz" https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz \
+      && echo "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9  $home/uv.tgz" | sha256sum -c - \
+      && tar -xzf "$home/uv.tgz" -C "$home" --strip-components=1 uv-x86_64-unknown-linux-gnu/uv \
+      && UV_PYTHON_DOWNLOADS=never "$home/uv" venv -q -p python3 "$home/st" \
+      && "$home/uv" pip install -q --python "$home/st/bin/python" schemathesis==4.35.3 \
+      && ln -sf "$home/st/bin/schemathesis" "$bin/schemathesis" ) & pids+=($!)
+  fi
+  command -v kamal-proxy >/dev/null 2>&1 || { GOTOOLCHAIN=auto GOFLAGS=-mod=readonly GOBIN="$bin" go install github.com/basecamp/kamal-proxy/cmd/kamal-proxy@v0.10.4 & pids+=($!); }
+  local npm_gold=()
+  command -v pgfence >/dev/null 2>&1 || npm_gold+=(@flvmnt/pgfence@0.9.0)
+  command -v squawk >/dev/null 2>&1 || npm_gold+=(squawk-cli@2.75.0)
+  command -v odiff >/dev/null 2>&1 || npm_gold+=(odiff-bin@4.5.1)
+  grep -q '4.158.0' <<<"$(wrangler --version 2>/dev/null)" || npm_gold+=(wrangler@4.158.0)
+  if [ ${#npm_gold[@]} -gt 0 ]; then
+    NPM_CONFIG_PREFIX="$gold" npm install -g --no-audit --no-fund "${npm_gold[@]}" & pids+=($!)
+  fi
+  local pg=postgres@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+  if sudo docker image inspect "$pg" >/dev/null 2>&1; then
+    sudo docker tag "$pg" postgres:18-bookworm >/dev/null 2>&1 || true
+  else
+    (sudo docker pull "$pg" && sudo docker tag "$pg" postgres:18-bookworm) & pids+=($!)
+  fi
+  for p in "${pids[@]}"; do wait "$p"; done
+  export PG_BIN=/usr/lib/postgresql/16/bin
+}
+
+git init -q "$work"
+cd "$work"
+git fetch -q "$bundle" '+refs/*:refs/bundle/*'
+git -c advice.detachedHead=false checkout -q "$commit"
+[ "$(git rev-parse 'HEAD^{tree}')" = "$tree" ] || { echo "tree drift: expected $tree, got $(git rev-parse 'HEAD^{tree}')"; exit 3; }
+echo "=== $platform, commit $commit, tree $tree, $(nproc 2>/dev/null || sysctl -n hw.ncpu) cpus"
+[ "$platform" = linux ] && bootstrap_linux
+if [ -f package-lock.json ]; then
+  lock_sha=$(sha256sum package-lock.json | awk '{print $1}')
+  if [ -d /var/cache/siso-nm/node_modules ] && [ "$(cat /var/cache/siso-nm/.lock-sha256 2>/dev/null || true)" = "$lock_sha" ]; then
+    ln -s /var/cache/siso-nm/node_modules node_modules
+  else
+    npm ci --ignore-scripts --no-audit --no-fund
+    [ -d node_modules/@ast-grep/cli ] && npm rebuild @ast-grep/cli
+  fi
+fi
+
+case "$mode" in
+test)
+  if [ $# -gt 0 ]; then
+    if command -v timeout >/dev/null 2>&1; then step test timeout "${SISO_CERT_TIMEOUT:-3300}" bash -c "$*"
+    else step test bash -c "$*"; fi
+  else  # the Mini's fast non-Linux set
+    for s in typecheck lint typeaware sg gates locks; do step "$s" npm run "$s"; done
+    step siso-grade node bin/siso-grade.ts --repo . --json
+    if node -e 'process.exit(require("./package.json").scripts?.["test:fast"] ? 0 : 1)'; then
+      step test:fast npm run test:fast
+    else
+      echo "=== test:fast: NOT RUN (package.json defines no test:fast script)"
+    fi
+  fi
+  ;;
+certify)
+  r=.siso/receipts; mkdir -p "$r" docs/flywheel
+  # Run all six read-only flywheel producers in parallel on the immutable tree (split CPU budget cleanly across $jobs cores).
+  half=$(( jobs > 4 ? jobs / 2 : jobs ))
+  pk_conc=$(( jobs >= 12 ? jobs / 3 : half ))
+  bg_pids=(); bg_names=()
+  step_bg() { ( step "$@" ) >"$home/step-$1.log" 2>&1 & bg_pids+=($!); bg_names+=("$1"); }
+  step_bg audit node packages/gates/bin/siso-gates.ts --repo . --fail-below T3 --tree "$tree" --out "$r/audit.json"
+  step_bg every-test-runs node packages/truth/bin/siso-every-test-runs.ts --repo . --tree "$tree" --out "$r/every-test-runs.json"
+  step_bg seeds node packages/dst/bin/siso-dst-explore.ts --runs 2000 --tree "$tree" --out "$r/seeds.json"
+  step_bg pass-k env SISO_TIME_SCALE=2 node packages/truth/bin/siso-pass-k.ts --repo . --k 3 --parallel --tree "$tree" \
+    --cmd "TZ=UTC node bin/siso-test.ts --mode=cold --trace=off --concurrency=$pk_conc" --out "$r/pass-k.json"
+  step_bg check node bin/siso-check.ts --push --no-cache --runs 3 --tree "$tree" --out "$r/check.json"
+  step_bg mutants node packages/truth/bin/siso-ach-mutate.ts --repo . --invariants INVARIANTS.json --mutants mutants.json --jobs "$half" --tree "$tree" --out "$r/mutants-ledger.json"
+  for i in "${!bg_pids[@]}"; do wait "${bg_pids[$i]}" || true; cat "$home/step-${bg_names[$i]}.log"; done
+  run_file="docs/flywheel/RUN-$version.json"
+  step router sh -c "node packages/flywheel/bin/siso-next-work.ts --repo . --tree '$tree' --json > '$home/next.json'"
+  # RUN-<version>.json: router verdict + input sha256s + refreshed summary (required by siso-flywheel-fresh) + planeSha256.
+  # shellcheck disable=SC2016 # JavaScript template literal, not shell
+  step run-receipt env "RUN_OUT=$run_file" "RUN_NEXT=$home/next.json" "RUN_VERSION=$version" "RUN_TREE=$tree" "RUN_RDIR=$r" node --input-type=module -e '
+    import fs from "node:fs"; import crypto from "node:crypto";
+    const fw = await import(process.cwd() + "/bin/siso-flywheel-fresh.ts");
+    const out = process.env.RUN_OUT, next = process.env.RUN_NEXT, version = process.env.RUN_VERSION, tree = process.env.RUN_TREE, r = process.env.RUN_RDIR;
+    const nx = JSON.parse(fs.readFileSync(next, "utf8"));
+    const readJ = (n) => JSON.parse(fs.readFileSync(`${r}/${n}`, "utf8"));
+    const names = ["check.json", "pass-k.json", "audit.json", "every-test-runs.json", "mutants-ledger.json", "seeds.json"];
+    const inputs = names.map((name) => ({ name, sha256: crypto.createHash("sha256").update(fs.readFileSync(`${r}/${name}`)).digest("hex"), state: "fresh" }));
+    const chk = readJ("check.json"), pk = readJ("pass-k.json"), aud = readJ("audit.json"), led = readJ("mutants-ledger.json"), sds = readJ("seeds.json");
+    const refreshed = {
+      "audit.json": { tier: aud.tier },
+      "pass-k.json": { ok: pk.ok, k: pk.k, runs: Array.isArray(pk.runs) ? pk.runs.length : 0, cmd: pk.cmd },
+      "check.json": { ok: chk.ok, runs: Array.isArray(chk.runs) ? chk.runs.length : 0, steps: "verify:push uncached 3x via siso-cert-remote" },
+      "mutants-ledger.json": { K: Array.isArray(led.K) ? led.K.length : 0, survived: Array.isArray(led.survived) ? led.survived.length : 0, error: Array.isArray(led.error) ? led.error.length : 0 },
+      "seeds.json": { freshRuns: sds.freshRuns, failures: Array.isArray(sds.failing) ? sds.failing.length : (sds.failures ?? 0), ops: sds.ops ?? 0 },
+    };
+    const planeSha256 = typeof fw.computePlaneSha256 === "function" ? fw.computePlaneSha256(process.cwd()) : undefined;
+    const run = { schema: "siso.flywheel-run/1", version, tree, ...(planeSha256 ? { planeSha256 } : {}),
+      now: new Date().toISOString().replace(/\.\d+Z$/, "Z"), router: "packages/flywheel/bin/siso-next-work.ts",
+      state: nx.state, counts: nx.counts, inputs, refreshed, held: nx.held };
+    fs.writeFileSync(out, JSON.stringify(run, null, 2) + "\n");'
+  if [ -f "$run_file" ]; then
+    git add "$run_file"
+    git -c user.name=siso-cert -c user.email=siso-cert@invalid commit -q -m "chore(v$version): flywheel run receipt" || true
+  fi
+  step flywheel-fresh node bin/siso-flywheel-fresh.ts --repo .
+  step bench node bin/siso-check.ts --only bench --no-cache
+  step vault node bin/siso-vault.ts check --repo .
+  step siso-grade sh -c "node bin/siso-grade.ts --repo . --json > '$home/grade.json'"
+  cp "$run_file" "$home/RUN-$version.json" 2>/dev/null || true
+  ;;
+*) echo "unknown mode $mode"; exit 2 ;;
+esac
+
+node -e '
+  const fs = require("fs");
+  const [file, mode, version, commit, tree, platform, steps, grade] = process.argv.slice(1);
+  const rows = fs.readFileSync(steps, "utf8").trim().split("\n").filter(Boolean).map((l) => { const [name, rc, s] = l.split("\t"); return { name, exit: +rc, seconds: +s }; });
+  let g = null; try { g = JSON.parse(fs.readFileSync(grade, "utf8")); } catch {}
+  const head2 = require("child_process").execSync("git rev-parse HEAD^{tree}").toString().trim();
+  fs.writeFileSync(file, JSON.stringify({ schema: "siso.cert-summary/1", mode, version, commit, tree, platform,
+    commit2Tree: mode === "certify" ? head2 : null, ok: rows.every((r) => r.exit === 0), steps: rows,
+    grade: g && (g.score ?? g.total ?? null), finished: new Date().toISOString() }, null, 2) + "\n");' \
+  "$home/cert-summary-$version.json" "$mode" "$version" "$commit" "$tree" "$platform" "$steps" "$home/grade.json"
+echo "=== steps"; column -t -s"$(printf '\t')" "$steps" 2>/dev/null || cat "$steps"
+if failed; then exit 1; fi
+JOB
+}
+
+# ---------------------------------------------------------------- gcp-spot
+NAME='' TMP='' TMPREF='' REPO_ABS='' VM_TOUCHED=0 FINISHED=0
+gc() { run gcloud "$@" --project="$PROJECT" --zone="$ZONE"; }
+
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  [ "$rc" != 0 ] || [ "$FINISHED" = 1 ] || rc=130
+  if [ "$VM_TOUCHED" = 1 ] && [ -n "$NAME" ]; then
+    say "cleanup: deleting $NAME so $PROJECT returns to \$0.00/day"
+    run gcloud compute instances delete "$NAME" --project="$PROJECT" --zone="$ZONE" --delete-disks=all --quiet \
+      || say "cleanup: delete of $NAME failed; run: $PROG destroy --lane $LANE --project $PROJECT"
+  fi
+  [ -z "$TMPREF" ] || git -C "$REPO_ABS" update-ref -d "$TMPREF" 2>/dev/null || true
+  [ -z "$TMP" ] || rm -rf "$TMP"
+  exit "$rc"
+}
+
+verify_vm() {
+  [ "$DRY" = 1 ] && { run gcloud compute instances describe "$NAME" --project="$PROJECT" --zone="$ZONE" \
+    --format='value(scheduling.provisioningModel,labels.workload,serviceAccounts[].email)'; return 0; }
+  local model wl sa
+  IFS=$'\t' read -r model wl sa <<<"$(gcloud compute instances describe "$NAME" --project="$PROJECT" --zone="$ZONE" \
+    --format='value[separator="\t"](scheduling.provisioningModel,labels.workload,serviceAccounts[].email)')"
+  [ "$model" = SPOT ] || die 3 "drift: $NAME is '$model', not SPOT; deleting it"
+  [ "$wl" = siso-cert ] || die 3 "drift: $NAME has labels.workload='$wl', not siso-cert; deleting it"
+  [ -z "$sa" ] || die 3 "drift: $NAME carries a service account; deleting it"
+}
+
+wait_ssh() {
+  [ "$DRY" = 1 ] && { gc compute ssh "$NAME" --quiet --command=true; return 0; }
+  local i
+  for i in $(seq 1 60); do
+    gcloud compute ssh "$NAME" --project="$PROJECT" --zone="$ZONE" --quiet --ssh-flag="-o ConnectTimeout=3" --command=true >/dev/null 2>&1 && return 0
+    say "waiting for ssh on $NAME ($i/60)"; sleep 2
+  done
+  die 1 "ssh to $NAME never came up"
+}
+
+make_bundle() {
+  TMP=$(mktemp -d "${TMPDIR:-/tmp}/siso-cert.XXXXXX")
+  TMPREF="refs/siso-cert/tmp-$$"
+  run git -C "$REPO_ABS" update-ref "$TMPREF" "$1"
+  run git -C "$REPO_ABS" bundle create "$TMP/repo.bundle" "$TMPREF"
+  job_script > "$TMP/job.sh"; chmod +x "$TMP/job.sh"
+}
+
+gcp_run() {  # mode commit tree version [cmd...]
+  local mode=$1 commit=$2 tree=$3 version=$4 rc=0; shift 4
+  command -v gcloud >/dev/null 2>&1 || [ "$DRY" = 1 ] || die 4 "gcloud is not installed"
+  NAME="siso-cert-$LANE-${commit:0:8}"
+  trap cleanup EXIT INT TERM
+  make_bundle "$commit"
+  say "target gcp-spot: $NAME ($MACHINE, ${VCPU} vCPU, Spot ~\$$PRICE/h, hard cap $MAX_RUN) in $PROJECT/$ZONE"
+  VM_TOUCHED=1
+  run gcloud compute instances create "$NAME" --project="$PROJECT" --zone="$ZONE" \
+    --machine-type="$MACHINE" --provisioning-model=SPOT --instance-termination-action=DELETE \
+    --max-run-duration="$MAX_RUN" --no-service-account --no-scopes \
+    --image-family="$IMAGE_FAMILY" --image-project="$PROJECT" --boot-disk-size=50GB --boot-disk-type="$DISK_TYPE" \
+    --labels="purpose=$DEFAULT_PROJECT,workload=siso-cert,lane=$LANE"
+  verify_vm
+  wait_ssh
+  if [ "$DRY" = 1 ]; then
+    run gcloud compute ssh "$NAME" --project="$PROJECT" --zone="$ZONE" --quiet --command='mkdir -p ~/siso-cert && tar -C ~/siso-cert -xf -'
+  else
+    tar -C "$TMP" -cf - repo.bundle job.sh | gcloud compute ssh "$NAME" --project="$PROJECT" --zone="$ZONE" --quiet --command='mkdir -p ~/siso-cert && tar -C ~/siso-cert -xf -'
+  fi
+  local remote
+  remote="SISO_CERT_TIMEOUT=$REMOTE_TIMEOUT timeout $REMOTE_TIMEOUT $(words bash siso-cert/job.sh "$mode" \
+    siso-cert/repo.bundle "$commit" "$tree" "$version" "$VCPU" linux "$@")"
+  SECONDS=0
+  gc compute ssh "$NAME" --quiet --command="$remote" || rc=$?
+  say "remote run finished in ${SECONDS}s with exit $rc"
+  if [ "$mode" = certify ]; then
+    run mkdir -p "$REPO_ABS/docs/flywheel" "$REPO_ABS/.siso"
+    gc compute scp "$NAME:siso-cert/RUN-$version.json" "$REPO_ABS/docs/flywheel/RUN-$version.json" \
+      || say "no RUN-$version.json came back"
+    gc compute scp "$NAME:siso-cert/cert-summary-$version.json" "$REPO_ABS/.siso/cert-summary-$version.json" \
+      || say "no cert summary came back"
+  fi
+  FINISHED=1
+  return "$rc"
+}
+
+# ---------------------------------------------------------------- mini
+mini_run() {  # commit tree [cmd...]
+  local commit=$1 tree=$2 rc=0 dir; shift 2
+  dir="$MINI_BASE/${LANE}-${commit:0:8}-$$"
+  trap 'rc=$?; [ -z "$TMPREF" ] || git -C "$REPO_ABS" update-ref -d "$TMPREF" 2>/dev/null; [ -z "$TMP" ] || rm -rf "$TMP"; exit $rc' EXIT
+  make_bundle "$commit"
+  say "target mini: $MINI_HOST:~/$dir (isolated clone, removed after the run)"
+  run ssh -T -n -o BatchMode=yes "$MINI_HOST" "export GIT_PAGER=cat PAGER=cat LESS=-FRX; mkdir -p $(q "$dir")"
+  run scp -q "$TMP/repo.bundle" "$TMP/job.sh" "$MINI_HOST:$dir/"
+  local remote
+  remote="export GIT_PAGER=cat PAGER=cat LESS=-FRX; cd ~ && trap $(q "rm -rf ./$dir") EXIT && $(words bash "$dir/job.sh" test "$dir/repo.bundle" "$commit" "$tree" - 8 mac "$@")"
+  SECONDS=0
+  run ssh -T -n -o BatchMode=yes "$MINI_HOST" "$remote" || rc=$?
+  say "mini run finished in ${SECONDS}s with exit $rc"
+  return "$rc"
+}
+
+# ---------------------------------------------------------------- subcommands
+need_repo() {
+  [ -n "$REPO" ] || die 2 "--repo DIR is required"
+  [ -d "$REPO" ] || die 2 "--repo '$REPO' is not a directory"
+  REPO_ABS=$(cd "$REPO" && pwd)
+}
+
+case "$CMD" in
+certify)
+  need_repo
+  [ -n "$VERSION" ] || die 2 "certify needs --version X.Y.Z"
+  valid_version "$VERSION" || die 2 "--version '$VERSION' is not X.Y.Z"
+  [ ${#USER_CMD[@]} -eq 0 ] || die 2 "certify takes no -- command (use: $PROG test)"
+  if [ "${TARGET:-gcp-spot}" = mini ]; then
+    die 2 "certify refuses --target mini: release certification needs Linux parity (bwrap sandboxes, systemd units, ftrace/kernel probes) that macOS cannot give; use --target gcp-spot. For fast pre-checks on the Mini: $PROG test --target mini --repo DIR"
+  fi
+  : "${LANE:=cert-${VERSION//./-}}"
+  commit=$(resolve_commit "$REPO_ABS" "$REF")
+  tree=$(git -C "$REPO_ABS" rev-parse "$commit^{tree}")
+  say "certify v$VERSION: commit $commit tree $tree"
+  rc=0; gcp_run certify "$commit" "$tree" "$VERSION" || rc=$?
+  if [ "$rc" = 0 ]; then say "PASS v$VERSION on tree $tree; commit docs/flywheel/RUN-$VERSION.json alone as commit 2"
+  else say "FAIL v$VERSION (exit $rc); see .siso/cert-summary-$VERSION.json"; fi
+  exit "$rc"
+  ;;
+test)
+  need_repo
+  : "${LANE:=test}"
+  commit=$(resolve_commit "$REPO_ABS" "$REF")
+  tree=$(git -C "$REPO_ABS" rev-parse "$commit^{tree}")
+  rc=0
+  if [ "${TARGET:-gcp-spot}" = mini ]; then
+    mini_run "$commit" "$tree" "${USER_CMD[@]}" || rc=$?
+  else
+    [ ${#USER_CMD[@]} -gt 0 ] || die 2 "test --target gcp-spot needs a command after --"
+    gcp_run test "$commit" "$tree" - "${USER_CMD[@]}" || rc=$?
+  fi
+  exit "$rc"
+  ;;
+status)
+  command -v gcloud >/dev/null 2>&1 || [ "$DRY" = 1 ] || die 4 "gcloud is not installed"
+  run gcloud compute instances list --project="$PROJECT" --filter='labels.workload=siso-cert' \
+    --format='table(name,zone.basename(),machineType.basename(),scheduling.provisioningModel,status,labels.lane,creationTimestamp)'
+  if [ "$DRY" = 0 ]; then
+    gcloud compute instances list --project="$PROJECT" --filter='labels.workload=siso-cert AND status=RUNNING' \
+      --format='value(machineType.basename())' | awk '
+        /c4d-standard-16/ { c += 0.24 } /c4d-standard-8/ { c += 0.12 } /c4d-standard-4/ { c += 0.06 }
+        /t2d-standard-8/ { c += 0.14 } /t2d-standard-4/ { c += 0.07 } /t2d-standard-2/ { c += 0.035 } { n++ }
+        END { printf "%d running siso-cert VM(s), Spot ~$%.3f/h (~$%.2f/day if left up)\n", n, c, c * 24 }'
+  fi
+  ;;
+destroy)
+  [ -n "$LANE" ] || die 2 "destroy needs --lane SLUG"
+  command -v gcloud >/dev/null 2>&1 || [ "$DRY" = 1 ] || die 4 "gcloud is not installed"
+  filter="labels.workload=siso-cert AND labels.lane=$LANE"
+  if [ "$DRY" = 1 ]; then
+    run gcloud compute instances list --project="$PROJECT" --filter="$filter" --format='value(name,zone.basename())'
+    run gcloud compute instances delete "siso-cert-$LANE-<sha>" --project="$PROJECT" --zone="$ZONE" --delete-disks=all --quiet
+    exit 0
+  fi
+  found=0
+  while read -r vm vzone; do
+    [ -n "$vm" ] || continue
+    wl=$(gcloud compute instances describe "$vm" --project="$PROJECT" --zone="$vzone" --format='value(labels.workload)')
+    if [ "$wl" != siso-cert ]; then die 3 "refusing to delete $vm: labels.workload='$wl', not siso-cert"; fi
+    gcloud compute instances delete "$vm" --project="$PROJECT" --zone="$vzone" --delete-disks=all --quiet
+    found=$((found + 1))
+  done < <(gcloud compute instances list --project="$PROJECT" --filter="$filter" --format='value(name,zone.basename())')
+  say "deleted $found siso-cert VM(s) for lane $LANE"
+  ;;
+doctor)
+  bad=0
+  ok() { printf '  ok    %s\n' "$1"; }
+  no() { printf '  MISS  %s\n' "$1"; bad=1; }
+  if command -v git >/dev/null 2>&1; then ok "git $(git --version | awk '{print $3}')"; else no "git"; fi
+  if command -v gcloud >/dev/null 2>&1; then
+    acct=$(gcloud config get-value account 2>/dev/null || true)
+    if [ -n "$acct" ]; then ok "gcloud (logged in)"; else no "gcloud installed but not logged in: gcloud auth login"; fi
+  else no "gcloud: install the Google Cloud CLI"; fi
+  if ssh -T -n -o BatchMode=yes -o ConnectTimeout=5 "$MINI_HOST" 'export GIT_PAGER=cat PAGER=cat LESS=-FRX; true' </dev/null 2>/dev/null; then ok "ssh $MINI_HOST"; else no "ssh $MINI_HOST (BatchMode)"; fi
+  if [ "${SISO_LAPTOP_GUARD:-}" = 1 ]; then ok "SISO_LAPTOP_GUARD=1 (heavy suites blocked locally; max concurrency ${SISO_TEST_MAX_CONCURRENCY:-unset})"
+  else printf '  info  SISO_LAPTOP_GUARD is not set (expected only on the Omarchy laptop)\n'; fi
+  exit "$bad"
+  ;;
+job-script) job_script ;;
+''|-h|--help|help) usage ;;
+*) die 2 "unknown command '$CMD' (certify | test | status | destroy | doctor | job-script)" ;;
+esac

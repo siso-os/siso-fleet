@@ -1,0 +1,80 @@
+{
+ "schema": "siso-route-launch-dedupe/1",
+ "_note": "13 Dec 2026: the same spawn command was built twice. A: siso-ecosystem d64f97c (committed 06:52Z) by the Bedrock threads. B: siso-omarchy PR #187 (opened 07:24Z) by a thread started 06:50Z, while A's threads ran. No lease named either build (12 lease rows that day, none for spawn or the kit), so 'before' is what B's launch could have seen and is not flagged: the titles share no distinctive word. 'after' is A's work declared as a lease (its real paths and commit subject): B's launch is flagged and pointed at A's owner. Paths and goals are the public commit and PR; thread ids and owners are sanitized labels. Replay of all 140 MCP launches of the day against the threads running at each launch: 4 flagged (two speed builds repeating a running lane's goal, mutation gate and quiet wait; a sibling fix lane; a second Library free-text search lane), 42 before calibration.",
+ "launch": {
+  "repo": "sisodias/siso-omarchy",
+  "paths": [
+   "bin/siso-spawn",
+   "agents/skills/siso-spawn/",
+   "agents/templates/",
+   "bin/tests/test_siso_spawn.py"
+  ],
+  "goal": "siso-spawn, one command to birth an agent (folder, boot, skills, memory, T3)",
+  "owner": "t-j3-spawn"
+ },
+ "b_goals": [
+  "siso-spawn, one command to birth an agent (folder, boot, skills, memory, T3)",
+  "Agent Kit · J3 · siso-spawn: one command births an agent"
+ ],
+ "threads_at_launch": {
+  "threads": [
+   {
+    "threadId": "t-bedrock-advisor",
+    "title": "Bedrock · advisor",
+    "status": "running",
+    "settled": false
+   },
+   {
+    "threadId": "t-bedrock-adoption",
+    "title": "SISO · Bedrock and cross-repo adoption",
+    "status": "running",
+    "settled": false
+   }
+  ]
+ },
+ "leases_before": {
+  "status": "ok",
+  "count": 0,
+  "leases": []
+ },
+ "lease_declared": {
+  "id": "ls-bedrock-spawn",
+  "owner": "t-bedrock-adoption",
+  "machine": "mini",
+  "repo": "sisodias/siso-ecosystem",
+  "paths": [
+   "bin/siso-agent-kit.ts",
+   "packages/agent-kit/"
+  ],
+  "goal": "spawn births an agent home from one spec; the kit says it is built to be improved",
+  "kind": "claimed",
+  "branch": null,
+  "pr": null,
+  "expires_in_s": 5400
+ },
+ "a_files": [
+  "bin/siso-agent-kit.ts",
+  "packages/agent-kit/index.ts",
+  "packages/agent-kit/spawn.test.ts",
+  "packages/agent-kit/spawn.ts",
+  "packages/agent-kit/templates/advisor/.claude/settings.json.tmpl",
+  "packages/agent-kit/templates/advisor/AGENTS.md.tmpl",
+  "packages/agent-kit/templates/advisor/CLAUDE.md.tmpl",
+  "packages/agent-kit/templates/advisor/IDEAS.md",
+  "packages/agent-kit/templates/advisor/LOG.md",
+  "packages/agent-kit/templates/advisor/MAP.md",
+  "packages/agent-kit/templates/advisor/TRAINING.md",
+  "packages/agent-kit/templates/advisor/_parent/CLAUDE.md.tmpl"
+ ],
+ "want": {
+  "before": [],
+  "after": [
+   "OVERLAPPING_LAUNCH"
+  ],
+  "after_owner": "t-bedrock-adoption",
+  "after_shared": [
+   "birth",
+   "spawn"
+  ]
+ }
+}

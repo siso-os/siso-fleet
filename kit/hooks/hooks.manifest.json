@@ -1,0 +1,254 @@
+{
+  "schema_version": 1,
+  "name": "siso-agent-hooks",
+  "version": "0.1.0",
+  "runtime": {
+    "command": "node",
+    "minimum_version": 20
+  },
+  "hooks": [
+    {
+      "id": "lead-memory",
+      "file": "hooks/lead-memory.mjs",
+      "description": "For standing leads and team members matching fleet.json only, inject workspace OBJECTIVES.md (skipped when the lead sets skipObjectives), an optional live wake header (lead.wakeHeaderCmd, 2 s, 3 KiB), owner.md pointer, memory, and open task rows on start/resume/compact (0 bytes on ad-hoc chats). Antigravity (--agy): SessionStart and PreInvocation emit only injectSteps; full bundle on a new, reset or compacted conversation, the wake header alone on other turns, nothing mid-turn."
+    },
+    {
+      "id": "diet-router",
+      "file": "hooks/diet-router.mjs",
+      "description": "PreToolUse across Claude (Bash|Read|Grep), Codex (Bash with --no-spill) and Antigravity (run_command|read_file|view_file with --agy) plus Antigravity PreInvocation (--agy-drain): runs siso-diet-hook (siso-os bin/), passes on only a checked command rewrite or advisory context in each host's wire format, and delivers Antigravity advisory hints via PreInvocation injectSteps. Fails open: a missing, crashing, slow or misbehaving diet hook leaves the call unchanged and exits 0. Never denies, asks, blocks or stops."
+    },
+    {
+      "id": "merge-guard",
+      "file": "hooks/merge-guard.mjs",
+      "description": "Claude PreToolUse on Bash and T3 pull_request_merge: a merge (gh pr merge, gh api .../pulls/N/merge, pull_request_merge) is denied unless the head's required checks passed: a per-repo table (sisodias/siso-omarchy: test; sisodias/siso: preflight, guard, gitleaks; the private overlay adds partners' repos, and may name a repo's own merge guard to ask instead), and for any other repo every check on the head. Where a GitHub ruleset holds the branch until its required checks pass (siso-os/siso-ecosystem), gh pr merge without --admin and pull_request_merge with auto may queue a change whose checks still run: GitHub lands it, and the agent need not wait. Fails closed (H29): GitHub unread, an unpinned merge or a crash denies. Touches nothing that is not a merge. Codex seats run no Claude hook: not covered. Every Bash command also meets the safety walls of lib/safety.mjs here, on every seat: forced pushes, reset --hard, wiping a folder of uncommitted work, the shared stash, blanket staging outside a worktree of its own, pkill -f, deleting the home folder, moving a repo with work in it, cloning a backup repo, committing a secret or a login, another house's logins. The command is read as the shell reads it, so quoting, sh -c, ssh or eval hide nothing, and the same words in a message stop nothing. That part fails open: a crash in it stops no command and loosens no merge."
+    },
+    {
+      "id": "model-guard",
+      "file": "hooks/model-guard.mjs",
+      "description": "Claude PreToolUse on Agent, Task and T3 launches (delegate_task, create_threads, t3_thread_launch/configure, t3_project_create/update): every model name the launch asks for goes to the one official model rule, siso-os control_plane.route.launch_refusal, the rule siso-route check applies; nothing is copied here. A name the rule does not know is refused like an old one; a native helper may still use Claude's own aliases. No model named and an unreadable rule never deny; a provider launch gets a one-line note instead."
+    },
+    {
+      "id": "subagent-no-ask",
+      "file": "hooks/subagent-no-ask.mjs",
+      "description": "Deny interactive question, permission and password/secret popups for all agents (Claude, Codex incl. request_user_input_async, Antigravity), including deferred tool_call/call_mcp_tool wrappers. Codex 0.17x skips untrusted hooks, so install records Codex hook trust for every managed hook and doctor fails on an untrusted one."
+    },
+    {
+      "id": "watch-guard",
+      "file": "hooks/watch-guard.mjs",
+      "description": "PreToolUse across Claude, Codex and Antigravity (--agy): hard-deny watch_pull_request (direct, deferred tool_call/call_mcp_tool, or Bash gh watch / acp-mcp-call) on auto-landed repos (siso-omarchy, siso, siso-ecosystem, and those the private overlay names), pointing callers to each repo's safe landing path (omarchy-land / gh pr merge --auto --squash where GitHub enforces required checks; bin/land where it does not). Fails open on malformed input or external repos."
+    },
+    {
+      "id": "session-guard",
+      "file": "hooks/session-guard.mjs",
+      "description": "Claude PreToolUse on Bash: the first time a chat passes each of siso-session-guard's two context lines (100k and 120k tokens), one line of advice from `siso-session-guard decide`: hand over to a fresh session at the next seam with siso-chain relay-pack. Says nothing otherwise and in helpers; a compacted chat starts over. Never denies; anything missing, slow or broken is silence. SISO_SESSION_GUARD=0 turns it off."
+    },
+    {
+      "id": "ask-check",
+      "file": "hooks/ask-check.mjs",
+      "description": "End of a Claude or Antigravity (--agy) turn: a closing reply that asks the owner for a yes to reversible work is sent back once, with the short list of what is the owner's alone. An ask that names money, their sign-in or hands, words sent as them, deleting or anything LIVE passes. Fails open. Every send-back and what the next close did is one line in ~/.siso/ask-check.jsonl; node ask-check.mjs --score reads it."
+    },
+    {
+      "id": "end-check",
+      "file": "hooks/end-check.mjs",
+      "description": "End of a Codex or Antigravity (--agy) turn, in a repo of ours that carries the engine's kit: runs the repo's own .agents/hooks/stop-verify.sh when code changed and hands a failure back once, as Claude's Stop hook does. Silent on a pass. Codex runs it only after a person approves it in /hooks."
+    }
+  ],
+  "profiles": {
+    "claude": {
+      "target": ".claude/settings.json",
+      "mods": ["mods/siso-warm"],
+      "events": {
+        "SessionStart": [
+          {
+            "hook": "lead-memory",
+            "matcher": "^(startup|resume|clear|compact)$",
+            "timeout": 10
+          }
+        ],
+        "PreToolUse": [
+          {
+            "hook": "diet-router",
+            "matcher": "^(Bash|Read|Grep)$",
+            "timeout": 5
+          },
+          {
+            "hook": "merge-guard",
+            "matcher": "^(Bash|mcp__t3-code__pull_request_merge)$",
+            "timeout": 60
+          },
+          {
+            "hook": "model-guard",
+            "matcher": "^(Agent|Task|mcp__t3[-_]code__(delegate_task|create_threads|t3_thread_launch|t3_thread_configure|t3_project_create|t3_project_update|tool_call)|call_mcp_tool)$",
+            "timeout": 10
+          },
+          {
+            "hook": "model-guard",
+            "matcher": "^Bash$",
+            "if": "Bash(*acp-mcp-call*)",
+            "timeout": 10
+          },
+          {
+            "hook": "subagent-no-ask",
+            "matcher": "^(mcp__.+__)?(AskUserQuestion|ask_question|ask_user_question|request_user_input(_async)?|request_permissions|request_secret|tool_call|call_mcp_tool)$",
+            "timeout": 5
+          },
+          {
+            "hook": "watch-guard",
+            "matcher": "^(mcp__.+__)?(watch_pull_request|tool_call|call_mcp_tool)$",
+            "timeout": 5
+          },
+          {
+            "hook": "watch-guard",
+            "matcher": "^Bash$",
+            "if": "Bash(*watch*)",
+            "timeout": 5
+          },
+          {
+            "hook": "session-guard",
+            "matcher": "^Bash$",
+            "timeout": 5
+          }
+        ],
+        "Stop": [
+          {
+            "hook": "ask-check",
+            "timeout": 10
+          }
+        ]
+      }
+    },
+    "codex": {
+      "target": ".codex/hooks.json",
+      "events": {
+        "SessionStart": [
+          {
+            "hook": "lead-memory",
+            "timeout": 10
+          }
+        ],
+        "PreToolUse": [
+          {
+            "hook": "diet-router",
+            "matcher": "^(Bash|exec_command)$",
+            "args": [
+              "--no-spill"
+            ],
+            "timeout": 5
+          },
+          {
+            "hook": "subagent-no-ask",
+            "matcher": "^(mcp__.+__)?(AskUserQuestion|ask_question|ask_user_question|request_user_input(_async)?|request_permissions|request_secret|tool_call|call_mcp_tool)$",
+            "timeout": 5
+          },
+          {
+            "hook": "watch-guard",
+            "matcher": "^(Bash|exec_command|(mcp__.+__)?(watch_pull_request|tool_call|call_mcp_tool))$",
+            "timeout": 5
+          }
+        ],
+        "Stop": [
+          {
+            "hook": "end-check",
+            "timeout": 300
+          }
+        ]
+      }
+    },
+    "antigravity": {
+      "target": ".gemini/config/hooks.json",
+      "format": "antigravity",
+      "section": "siso-agent-hooks",
+      "optional_dir": ".gemini",
+      "events": {
+        "SessionStart": [
+          {
+            "hook": "lead-memory",
+            "args": [
+              "--agy"
+            ],
+            "timeout": 5
+          }
+        ],
+        "PreInvocation": [
+          {
+            "hook": "lead-memory",
+            "args": [
+              "--agy"
+            ],
+            "timeout": 5
+          },
+          {
+            "hook": "diet-router",
+            "args": [
+              "--agy-drain"
+            ],
+            "timeout": 5
+          }
+        ],
+        "PreToolUse": [
+          {
+            "hook": "diet-router",
+            "matcher": "run_command|read_file|view_file",
+            "args": [
+              "--agy"
+            ],
+            "timeout": 5
+          },
+          {
+            "hook": "subagent-no-ask",
+            "matcher": "ask_question|ask_user_question|request_secret|request_user_input(_async)?|request_permissions|AskUserQuestion|tool_call|call_mcp_tool|mcp_tool",
+            "args": [
+              "--agy"
+            ],
+            "timeout": 5
+          },
+          {
+            "hook": "model-guard",
+            "matcher": "delegate_task|create_threads|t3_thread_launch|t3_thread_configure|t3_project_create|t3_project_update|tool_call|call_mcp_tool|mcp_tool|run_command",
+            "args": [
+              "--agy"
+            ],
+            "timeout": 10
+          },
+          {
+            "hook": "watch-guard",
+            "matcher": "watch_pull_request|run_command|tool_call|call_mcp_tool|mcp_tool",
+            "args": [
+              "--agy"
+            ],
+            "timeout": 5
+          }
+        ],
+        "Stop": [
+          {
+            "hook": "ask-check",
+            "args": [
+              "--agy"
+            ],
+            "timeout": 10
+          },
+          {
+            "hook": "end-check",
+            "args": [
+              "--agy"
+            ],
+            "timeout": 300
+          }
+        ]
+      }
+    }
+  },
+  "excluded_state": [
+    "credentials and provider keys",
+    "prompt and response bodies",
+    "raw transcripts",
+    "personal memory and lessons",
+    "Herdr socket addresses and private topology",
+    "project-specific hooks",
+    "generated telemetry databases"
+  ],
+  "opt_in": {
+    "note": "No opt-in or retired hooks ship in kit/hooks.",
+    "ids": []
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "houses": {
+    "ACME": [
+      "example-org/app"
+    ]
+  },
+  "folders": {
+    "ACME_Workspace": "ACME",
+    "OrnB_Workspace": "Ørn B"
+  },
+  "titles": [
+    {
+      "house": "Ørn B",
+      "starts": [
+        "SAM"
+      ],
+      "contains": [
+        "Ørn B"
+      ]
+    },
+    {
+      "house": "ACME",
+      "starts": [
+        "ACME"
+      ]
+    }
+  ]
+}

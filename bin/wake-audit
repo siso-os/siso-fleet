@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""wake-audit: $0, read-only audit of launchd jobs (poteto doctrine §10, lane 02 §6-D.6). Stdlib only.
+
+  wake-audit                                   this Mac: ~/Library/LaunchAgents + `launchctl list`
+  wake-audit --mini [--host SSH_HOST]   the Mini over SSH, read-only (launchctl list + tar of the plists/scripts)
+  wake-audit --launchd-dir DIR --launchctl-file FILE    offline fixtures (tests)
+  Options: --json   --all (also audit rows with no plist in the dir, e.g. com.apple.*)
+
+Findings (FAIL makes exit 1; WARN never does):
+  FAIL exit         a job whose last exit is non-zero (78 EX_CONFIG/TCC, -9 SIGKILL and 1 are highlighted)
+  FAIL volume-log   StandardOutPath/StandardErrorPath on /Volumes/ (the external-volume TCC exit-78 trap)
+  FAIL model-wake   a scheduled script that runs claude/codex/gemini with no edge/state-diff guard
+  WARN model-fast   a guarded model-invoking script scheduled more often than hourly (StartInterval < 3600)
+Model call = a claude/codex/gemini token plus -p/--print/--prompt/--model (or `codex exec`) in the script.
+Edge guard = `wake-audit: edge-guard`, `cmp -s`, `diff -q`, `git diff --quiet`, or a prev/last/newly/was
+state|hash|status transition. Exit: 0 clean, 1 finding, 2 bad input. Never writes, never signals,
+never prints environment values (only a /Volumes/ path, which is a path, not a secret).
+"""
+import argparse, io, json, os, plistlib, re, shlex, subprocess, sys, tarfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import fleet_overlay  # noqa: E402
+
+HOST = fleet_overlay.load("wake-audit").get("host", "mac-mini")
+HOURLY = 3600
+MAX_SCRIPT = 512 * 1024
+EXIT_HINT = {
+    78: "EX_CONFIG: launchd could not set the job up; on macOS usually TCC denying a /Volumes/ path",
+    -9: "SIGKILL: killed (jetsam/memory pressure or an external kill)",
+    -15: "SIGTERM: stopped by a signal",
+    1: "generic failure: read the job's StandardErrorPath",
+    126: "not executable",
+    127: "command not found",
+}
+HIGHLIGHT = {78, -9, 1}
+INTERPRETERS = re.compile(r"^(nice|env|bash|sh|zsh|dash|caffeinate|timeout|osascript|node|bun|deno|ruby|perl|python[0-9.]*)$")
+MODEL = re.compile(r"(?:^|[\s\"'`(;|&/=\[,])(claude|codex|gemini)(?=$|[\s\"'`);|&\],])(?!\S*\s*:)")
+# A model *call*, not a mention: the CLI's prompt/model flags, or `codex exec`.
+INVOKE = re.compile(r"(?:^|[\s'\"\[,(])(?:-p|--print|--prompt|--model)(?=$|[\s'\",\])=])|\bcodex\s+exec\b")
+NOT_A_WAKE = re.compile(r"\b(claude|codex|gemini)\s+(update|--version|-v|doctor|install|mcp)\b")
+GUARD = re.compile(r"wake-audit:\s*edge-guard|\bcmp\s+-s\b|\bdiff\s+-q\b|git\s+diff\s+--quiet|"
+                   r"\b(prev|previous|last)[_-]?(hash|state|digest|sig|status)\b|\bstate[_-]?diff\b|"
+                   r"\bnewly[_-]?(down|up|changed|new)|\bwas[_-]?(down|up|changed)\b|\bprev(ious)?\??\.(state|hash|status)\b", re.I)
+
+
+def parse_launchctl(text):
+    rows = {}
+    for line in text.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) != 3 or parts[0] == "PID":
+            continue
+        pid, status, label = parts
+        try:
+            rows[label] = {"pid": None if pid == "-" else pid, "status": int(status)}
+        except ValueError:
+            continue
+    return rows
+
+
+def load_plists(named_bytes):
+    jobs = {}
+    for name, raw in named_bytes:
+        try:
+            p = plistlib.loads(raw)
+        except Exception:
+            continue
+        if isinstance(p, dict) and isinstance(p.get("Label"), str):
+            jobs[p["Label"]] = {"file": name, "plist": p}
+    return jobs
+
+
+SYSTEM = ("/usr/", "/bin/", "/sbin/", "/System/", "/opt/homebrew/")  # installed tools, not user scripts
+SCRIPT_EXT = (".sh", ".bash", ".zsh", ".py", ".mjs", ".cjs", ".js", ".ts", ".rb", ".pl")
+# Never read anything that could hold a secret, even by accident: keys, tokens, env files, credential stores.
+SECRETISH = re.compile(r"(^|/)\.(ssh|gnupg|credentials|aws|netrc)(/|$)|credential|secret|token|passw|\.env$|\.pem$|\.key$|id_[a-z0-9]+$", re.I)
+
+
+def _tokens(arg):
+    if not any(c in arg for c in " '\""):
+        return [arg]
+    try:
+        return shlex.split(arg)
+    except ValueError:
+        return arg.split()
+
+
+def script_paths(plist):
+    """Absolute paths in the job's command that look like scripts (allowlist), never configs, binaries or secrets."""
+    args = plist.get("ProgramArguments") or ([plist["Program"]] if isinstance(plist.get("Program"), str) else [])
+    out = []
+    for a in args:
+        for t in _tokens(a) if isinstance(a, str) else []:
+            base = os.path.basename(t)
+            if not t.startswith("/") or t.startswith(SYSTEM) or INTERPRETERS.match(base) or SECRETISH.search(t):
+                continue
+            if base.endswith(SCRIPT_EXT) or os.path.basename(os.path.dirname(t)) == "bin":
+                out.append(t)
+    return sorted(set(out))
+
+
+def as_text(raw):
+    """Script text, or None for anything binary (a compiled tool in a bin/ dir is not a script)."""
+    return None if b"\0" in raw[:8192] else raw[:MAX_SCRIPT].decode("utf-8", "replace")
+
+
+def model_lines(text):
+    """Lines naming a model CLI, but only when the script also passes model-call flags (else it is a mention)."""
+    hits, invokes = [], False
+    for i, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if s.startswith(("#", "//", "*")) or NOT_A_WAKE.search(s):
+            continue
+        invokes = invokes or bool(INVOKE.search(s))
+        if MODEL.search(s):
+            hits.append(i)
+    return hits if invokes else []
+
+
+def volume_paths(plist):
+    vals = list((plist.get("EnvironmentVariables") or {}).values()) + list(plist.get("ProgramArguments") or [])
+    return sorted({v for v in vals if isinstance(v, str) and v.startswith("/Volumes/")})
+
+
+def audit(rows, jobs, scripts, include_all=False):
+    out = []
+    labels = sorted(set(rows) if include_all else set(rows) & set(jobs))
+    for label in labels:
+        st = rows[label]["status"]
+        if st != 0:
+            hint = EXIT_HINT.get(st, "fatal signal or invalid exit" if st >= 128 else "non-zero exit")
+            vols = volume_paths(jobs[label]["plist"]) if label in jobs else []
+            if vols:
+                hint += "; writes to " + ", ".join(vols) + " (external-volume TCC trap)"
+            out.append({"severity": "FAIL", "kind": "exit", "label": label, "exit": st,
+                        "highlight": st in HIGHLIGHT, "running": rows[label]["pid"] is not None, "detail": hint})
+    for label in sorted(jobs):
+        p = jobs[label]["plist"]
+        for key in ("StandardOutPath", "StandardErrorPath"):
+            v = p.get(key)
+            if isinstance(v, str) and v.startswith("/Volumes/"):
+                out.append({"severity": "FAIL", "kind": "volume-log", "label": label,
+                            "detail": f"{key} {v} is on an external volume (TCC exit-78 trap); log under ~/Library/Logs"})
+        interval = p.get("StartInterval")
+        scheduled = isinstance(interval, int) or "StartCalendarInterval" in p
+        if not scheduled:
+            continue
+        arg_text = " ".join(a for a in p.get("ProgramArguments") or [] if isinstance(a, str))
+        texts = [("ProgramArguments", arg_text)] + [(s, scripts.get(s)) for s in script_paths(p)]
+        for src, text in texts:
+            if text is None:
+                continue
+            lines = model_lines(text)
+            if not lines:
+                continue
+            every = f"StartInterval {interval}s" if isinstance(interval, int) else "StartCalendarInterval"
+            where = f"{src}:{','.join(map(str, lines[:5]))}"
+            if not GUARD.search(text):
+                out.append({"severity": "FAIL", "kind": "model-wake", "label": label,
+                            "detail": f"{where} runs a model with no edge/state-diff guard ({every})"})
+            elif isinstance(interval, int) and interval < HOURLY:
+                out.append({"severity": "WARN", "kind": "model-fast", "label": label,
+                            "detail": f"{where} runs a guarded model probe every {interval}s (< {HOURLY}s)"})
+    return out
+
+
+# ---------- sources ----------
+def local_source(launchd_dir, launchctl_file):
+    if launchctl_file:
+        text = open(launchctl_file, encoding="utf-8").read()
+    else:
+        try:
+            text = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=30, check=True).stdout
+        except (OSError, subprocess.SubprocessError) as e:
+            raise SystemExit(f"wake-audit: cannot run launchctl ({e}); use --mini or --launchd-dir/--launchctl-file")
+    if not os.path.isdir(launchd_dir):
+        raise SystemExit(f"wake-audit: no launchd dir {launchd_dir}")
+    named = []
+    for f in sorted(os.listdir(launchd_dir)):
+        if f.endswith(".plist"):
+            with open(os.path.join(launchd_dir, f), "rb") as fh:
+                named.append((f, fh.read()))
+    jobs = load_plists(named)
+    scripts = {}
+    for j in jobs.values():
+        for s in script_paths(j["plist"]):
+            try:
+                if os.path.isfile(s) and os.path.getsize(s) <= MAX_SCRIPT:
+                    with open(s, "rb") as fh:
+                        body = as_text(fh.read())
+                    if body is not None:
+                        scripts[s] = body
+            except OSError:
+                pass
+    return parse_launchctl(text), jobs, scripts
+
+
+def ssh(host, cmd):
+    env = dict(os.environ, GIT_PAGER="cat", PAGER="cat", LESS="-FRX")
+    r = subprocess.run(
+        ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
+         f"export GIT_PAGER=cat PAGER=cat LESS=-FRX; {{ {cmd}; }}"],
+        capture_output=True, timeout=120, stdin=subprocess.DEVNULL, env=env)
+    return r.returncode, r.stdout
+
+
+def untar(raw):
+    out = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as t:
+        for m in t.getmembers():
+            if m.isfile() and m.size <= MAX_SCRIPT * 4:
+                out[m.name] = t.extractfile(m).read()
+    return out
+
+
+def mini_source(host):
+    code, lst = ssh(host, "launchctl list")
+    if code != 0:
+        raise SystemExit(f"wake-audit: ssh {host} launchctl list failed (exit {code})")
+    code, raw = ssh(host, "tar -h -C \"$HOME/Library\" -cf - LaunchAgents")
+    if code != 0 or not raw:
+        raise SystemExit(f"wake-audit: ssh {host} could not read ~/Library/LaunchAgents (exit {code})")
+    files = untar(raw)
+    jobs = load_plists((os.path.basename(n), b) for n, b in sorted(files.items()) if n.endswith(".plist"))
+    paths = sorted({s for j in jobs.values() for s in script_paths(j["plist"])})
+    scripts = {}
+    if paths:
+        # Regular files under the size cap only; directories and big binaries never leave the Mini.
+        pick = ("for p in " + " ".join(shlex.quote(p) for p in paths) +
+                f"; do [ -f \"$p\" ] && [ \"$(stat -L -f %z \"$p\" 2>/dev/null)\" -le {MAX_SCRIPT} ] 2>/dev/null"
+                " && printf '%s\\0' \"$p\"; done | xargs -0 tar -h -cf - -- 2>/dev/null")
+        _, raw = ssh(host, pick)
+        got = untar(raw) if raw else {}
+        for p in paths:
+            b = got.get(p.lstrip("/"))
+            text = as_text(b) if b is not None else None
+            if text is not None:
+                scripts[p] = text
+    return parse_launchctl(lst.decode("utf-8", "replace")), jobs, scripts
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="wake-audit", description=__doc__.split("\n")[0])
+    ap.add_argument("--mini", action="store_true", help="audit the Mac Mini over SSH (read-only)")
+    ap.add_argument("--host", default=HOST)
+    ap.add_argument("--launchd-dir", default=os.path.expanduser("~/Library/LaunchAgents"))
+    ap.add_argument("--launchctl-file")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--all", action="store_true", help="also audit launchctl rows with no plist in the dir")
+    a = ap.parse_args(argv)
+    try:
+        rows, jobs, scripts = mini_source(a.host) if a.mini else local_source(a.launchd_dir, a.launchctl_file)
+    except SystemExit as e:
+        print(e, file=sys.stderr)
+        return 2
+    except (OSError, subprocess.SubprocessError, tarfile.TarError) as e:
+        print(f"wake-audit: {e}", file=sys.stderr)
+        return 2
+    findings = audit(rows, jobs, scripts, a.all)
+    fails = [f for f in findings if f["severity"] == "FAIL"]
+    where = a.host if a.mini else a.launchd_dir
+    if a.json:
+        print(json.dumps({"where": where, "jobs": len(jobs), "fail": len(fails), "findings": findings}, indent=1))
+    else:
+        for f in findings:
+            code = f" exit {f['exit']}{'!' if f['highlight'] else ''}{' (running)' if f['running'] else ''}" if f["kind"] == "exit" else ""
+            print(f"{f['severity']} {f['kind']:<10} {f['label']}{code}: {f['detail']}")
+        warns = len(findings) - len(fails)
+        print(f"{'FAIL' if fails else 'PASS'} wake-audit {where}: {len(jobs)} job(s), {len(fails)} fail, {warns} warn")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# siso-runtime-sync: link
+"""siso-prompts-sync: one union of Prompts OS receipts and usage across machines, so the leaderboard counts every run.
+
+  siso-prompts-sync [--hosts mini,laptop] [--sources DIR ...] [--push] [--sync-bins] [--no-hub] [--dry-run] [--json]
+
+Each machine writes ~/.local/state/siso-prompts/{prompt-receipts.jsonl,prompt-usage.jsonl} on its own. This pulls the
+same files from --hosts (over ssh) and --sources (folders; tests and copies), and appends to the local file every record
+it does not have yet. A record is the same record when its canonical JSON (sorted keys, no spaces) has the same sha256.
+Only appends: a line already in a file is never rewritten, reordered or dropped, a bad line included. New records go
+in timestamp order, then by hash, so two machines that sync both ways end with the same set. --push appends what each
+host or source lacks to it too. Then `siso-prompt hub` rebuilds hub.html beside them, and --sync-bins runs
+`siso-bin-sync --apply`. --dry-run writes nothing and says what it would.
+
+Exit: 0 done, 1 a host, source or step failed (the rest still synced), 2 usage error.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+FILES = ("prompt-receipts.jsonl", "prompt-usage.jsonl")
+REMOTE_DIR = "~/.local/state/siso-prompts"
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+
+
+def default_state_dir():
+    env = os.environ.get("SISO_PROMPTS_STATE_DIR")
+    return Path(env).expanduser() if env else Path.home() / ".local/state/siso-prompts"
+
+
+def canonical_hash(record):
+    text = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def parse(text):
+    """(records, bad): every JSON object line once per line, and the count of lines that are not one."""
+    records, bad = [], 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            bad += 1
+            continue
+        if isinstance(row, dict):
+            records.append(row)
+        else:
+            bad += 1
+    return records, bad
+
+
+def order_key(item):
+    digest, record = item
+    stamp = record.get("timestamp") or record.get("ts") or ""
+    return (str(stamp), digest)
+
+
+def missing(have, candidates):
+    """Records in candidates whose hash is not in have, once each, in a fixed order."""
+    out = {}
+    for record in candidates:
+        digest = canonical_hash(record)
+        if digest not in have and digest not in out:
+            out[digest] = record
+    return sorted(out.items(), key=order_key)
+
+
+def append(path, items):
+    """Append records to path under a lock, never touching what is there. Adds the newline a last line lacks."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            f.seek(0, os.SEEK_END)
+            lead = b""
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                lead = b"" if f.read(1) == b"\n" else b"\n"
+            body = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for _, r in items)
+            f.write(lead + body.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+class Source:
+    """A folder or an ssh host that holds the two files."""
+
+    def __init__(self, label, folder=None, host=None, ssh=None):
+        self.label, self.folder, self.host, self.ssh = label, folder, host, ssh or SSH
+
+    def read(self, name):
+        if self.folder is not None:
+            p = self.folder / name
+            return p.read_text("utf-8", errors="replace") if p.exists() else ""
+        cmd = self.ssh + [self.host, f"cat {REMOTE_DIR}/{name} 2>/dev/null || true"]
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if done.returncode:
+            raise OSError(f"ssh {self.host} exited {done.returncode}: {done.stderr.strip()[:200]}")
+        return done.stdout
+
+    def write(self, name, items):
+        if self.folder is not None:
+            append(self.folder / name, items)
+            return
+        body = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for _, r in items)
+        remote = f"{REMOTE_DIR}/{name}"
+        script = (f"mkdir -p {REMOTE_DIR} && f={remote} && "
+                  "{ [ -s \"$f\" ] && [ \"$(tail -c1 \"$f\")\" != \"\" ] && echo >> \"$f\"; cat >> \"$f\"; }")
+        done = subprocess.run(self.ssh + [self.host, script], input=body, capture_output=True, text=True, timeout=60)
+        if done.returncode:
+            raise OSError(f"ssh {self.host} append exited {done.returncode}: {done.stderr.strip()[:200]}")
+
+
+def run_step(cmd, dry_run):
+    if dry_run:
+        return {"cmd": cmd, "ran": False}
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    return {"cmd": cmd, "ran": True, "exit": done.returncode, "error": done.stderr.strip()[-300:] if done.returncode else ""}
+
+
+def sync(state_dir, sources, push=False, dry_run=False, hub=True, sync_bins=False):
+    report = {"schema": "siso.prompts-sync/1", "state_dir": str(state_dir), "dry_run": dry_run, "files": {},
+              "sources": {}, "steps": [], "ok": True}
+    remote = {}
+    for src in sources:
+        report["sources"][src.label] = {"ok": True}
+        for name in FILES:
+            try:
+                remote[(src.label, name)] = parse(src.read(name))
+            except (OSError, subprocess.SubprocessError) as e:
+                report["sources"][src.label] = {"ok": False, "error": str(e)}
+                report["ok"] = False
+                break
+    reachable = [s for s in sources if report["sources"][s.label]["ok"]]
+
+    for name in FILES:
+        path = state_dir / name
+        local, local_bad = parse(path.read_text("utf-8", errors="replace")) if path.exists() else ([], 0)
+        have = {canonical_hash(r) for r in local}
+        pulled, bad = [], 0
+        for src in reachable:
+            rows, b = remote[(src.label, name)]
+            pulled += rows
+            bad += b
+        new = missing(have, pulled)
+        info = {"local_before": len(local), "added": len(new), "skipped_bad_remote_lines": bad,
+                "kept_bad_local_lines": local_bad, "local_after": len(local) + len(new), "pushed": {}}
+        if new and not dry_run:
+            append(path, new)
+        union = local + [r for _, r in new]
+        if push:
+            for src in reachable:
+                theirs = {canonical_hash(r) for r in remote[(src.label, name)][0]}
+                lack = missing(theirs, union)
+                info["pushed"][src.label] = len(lack)
+                if lack and not dry_run:
+                    try:
+                        src.write(name, lack)
+                    except (OSError, subprocess.SubprocessError) as e:
+                        report["sources"][src.label] = {"ok": False, "error": str(e)}
+                        report["ok"] = False
+        report["files"][name] = info
+
+    prompt = shutil.which("siso-prompt")
+    if hub and prompt:
+        report["steps"].append(run_step([prompt, "hub", "--out", str(state_dir / "hub.html"),
+                                         "--state-dir", str(state_dir)], dry_run))
+    elif hub:
+        report["steps"].append({"cmd": ["siso-prompt", "hub"], "ran": False, "skipped": "siso-prompt not on PATH"})
+    if sync_bins:
+        tool = shutil.which("siso-bin-sync")
+        if tool:
+            report["steps"].append(run_step([tool, "--apply"], dry_run))
+        else:
+            report["steps"].append({"cmd": ["siso-bin-sync", "--apply"], "ran": False, "exit": 127,
+                                    "error": "siso-bin-sync not on PATH"})
+    if any(s.get("exit") for s in report["steps"]):
+        report["ok"] = False
+    return report
+
+
+def words(report):
+    lines = [f"{'would sync' if report['dry_run'] else 'synced'} {report['state_dir']}"]
+    for name, i in report["files"].items():
+        extra = "".join(f", {n} to {h}" for h, n in i["pushed"].items() if n)
+        bad = f", {i['skipped_bad_remote_lines']} bad remote lines skipped" if i["skipped_bad_remote_lines"] else ""
+        lines.append(f"  {name}: {i['local_before']} -> {i['local_after']} (+{i['added']}{extra}{bad})")
+    for label, s in report["sources"].items():
+        if not s["ok"]:
+            lines.append(f"  {label}: FAILED {s['error']}")
+    for step in report["steps"]:
+        state = step.get("skipped") or ("would run" if not step["ran"] else f"exit {step['exit']}")
+        lines.append(f"  {' '.join(map(shlex.quote, step['cmd']))}: {state}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="siso-prompts-sync", description=__doc__.split("\n")[0])
+    ap.add_argument("--state-dir", type=Path, default=None, help="local state (default $SISO_PROMPTS_STATE_DIR or ~/.local/state/siso-prompts)")
+    ap.add_argument("--hosts", default="", help="comma-separated ssh hosts to pull from (and --push to)")
+    ap.add_argument("--sources", type=Path, action="append", default=[], help="a folder holding the two files; repeatable")
+    ap.add_argument("--ssh", default=None, help="ssh command to use (default: ssh -o BatchMode=yes -o ConnectTimeout=8)")
+    ap.add_argument("--push", action="store_true", help="also append what each host or source lacks to it")
+    ap.add_argument("--sync-bins", action="store_true", help="run siso-bin-sync --apply after the merge")
+    ap.add_argument("--no-hub", action="store_true", help="do not rebuild hub.html")
+    ap.add_argument("--dry-run", action="store_true", help="write nothing; say what would change")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    state = (a.state_dir or default_state_dir()).expanduser()
+    ssh = shlex.split(a.ssh) if a.ssh else None
+    sources = [Source(str(d), folder=d.expanduser()) for d in a.sources]
+    for d in a.sources:
+        if not d.expanduser().is_dir():
+            ap.error(f"--sources {d}: not a folder")
+    sources += [Source(h, host=h, ssh=ssh) for h in filter(None, (x.strip() for x in a.hosts.split(",")))]
+    report = sync(state, sources, push=a.push, dry_run=a.dry_run, hub=not a.no_hub, sync_bins=a.sync_bins)
+    print(json.dumps(report, indent=2) if a.json else words(report))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

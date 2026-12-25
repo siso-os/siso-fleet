@@ -1,0 +1,2 @@
+const OBJECTIVES_CAP = 5000;
+const RECORD_CAP = 200;

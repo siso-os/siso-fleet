@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# can-move <folder> [search-root ...]
+# Is anybody else's git living inside this folder? Run it before you move, archive or delete any repo.
+# Prints the reasons, then one last line: MOVE-OK or DO-NOT-MOVE. Exit 0 or 1. Read-only.
+#
+# Why it exists: on 1 Dec 2026 a folder with no open handle, no process, no symlink and no launchd job was moved
+# off the Mac mini. Its .git was the store of 13 worktrees, SISO's LIVE among them, and git broke in all of them
+# for 42 minutes (register row 27). None of those checks can see a worktree pointing in. This one can.
+set -uo pipefail
+[ $# -ge 1 ] || { sed -n 2,4p "$0"; exit 2; }
+T="$(cd "$1" 2>/dev/null && pwd -P)" || { echo "no such folder: $1"; echo DO-NOT-MOVE; exit 1; }
+shift
+ROOTS=("$@"); [ ${#ROOTS[@]} -gt 0 ] || ROOTS=("$(dirname "$T")")
+bad=0
+say() { echo "  $*"; bad=$((bad + 1)); }
+
+# 1. Worktrees whose store is in here. A bare repo keeps its git at the top of the folder.
+G="$T/.git"; [ -f "$T/HEAD" ] && [ -d "$T/objects" ] && [ -d "$T/refs" ] && G="$T"
+if [ -d "$G/worktrees" ]; then
+  for w in "$G"/worktrees/*/; do
+    [ -f "$w/gitdir" ] || continue
+    p="$(dirname "$(cat "$w/gitdir")")"
+    case "$p/" in "$T"/*) ;; *) [ -e "$p" ] && say "worktree stored here: $p" ;; esac
+  done
+fi
+
+# 2. This folder is itself a linked worktree: fine, but it moves with git, not with mv.
+if [ -f "$T/.git" ]; then
+  echo "  note: this is a linked worktree of $(sed 's/^gitdir: //' "$T/.git" | sed 's|/\.git/worktrees/.*||'); use 'git worktree move' or 'git worktree remove'"
+fi
+
+# 3. Repos elsewhere that point in: a .git file, a shared object store, or a submodule store. Not in the folders macOS
+# guards: looking in ~/Music opens a permission pop-up, and one nobody clicks blocks every external drive (row 82).
+GUARDED=(-path "$HOME/Library" -o -path "$HOME/Music" -o -path "$HOME/Movies" -o -path "$HOME/Pictures")
+for r in "${ROOTS[@]}"; do
+  [ -d "$r" ] || continue
+  while IFS= read -r g; do
+    d="$(dirname "$g")"; case "$d/" in "$T"/*) continue ;; esac
+    if [ -f "$g" ]; then
+      to="$(sed 's/^gitdir: //' "$g")"; case "$to" in /*) ;; *) to="$d/$to" ;; esac
+      case "$to" in "$T"/*) say "points in: $d" ;; esac
+    elif [ -f "$g/objects/info/alternates" ] && grep -q "^$T/" "$g/objects/info/alternates"; then
+      say "borrows objects from here: $d"
+    fi
+  done < <(find "$r" -maxdepth 3 \( -name node_modules -o "${GUARDED[@]}" \) -prune -o -name .git -print -prune 2>/dev/null)
+done
+
+# 4. Work that exists nowhere else. Only this folder's own git: a folder inside someone else's repo (~/SISO_Workspace
+# is one) is not that repo, and a linked worktree's branches live in its store, which doesn't move with it.
+if [ -d "$T/.git" ]; then
+  n="$(git -C "$T" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$n" -gt 0 ] && echo "  note: $n uncommitted file(s); save 'git status' and 'git diff' with the copy"
+  u="$(git -C "$T" log --oneline --branches --not --remotes 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$u" -gt 0 ] && say "$u commit(s) on local branches that no remote has"
+  s="$(git -C "$T" stash list 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$s" -gt 0 ] && say "$s stash(es)"
+elif [ "$G" = "$T" ]; then
+  u="$(git --git-dir="$T" log --oneline --branches --not --remotes 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$u" -gt 0 ] && say "$u commit(s) on local branches that no remote has (bare repo)"
+elif [ -f "$T/.git" ]; then
+  n="$(git -C "$T" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$n" -gt 0 ] && say "$n uncommitted file(s) in this worktree"
+  u="$(git -C "$T" log --oneline HEAD --not --remotes 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$u" -gt 0 ] && echo "  note: $u commit(s) on this HEAD no remote has; they stay in the store"
+fi
+
+if [ "$bad" -gt 0 ]; then echo DO-NOT-MOVE; exit 1; fi
+echo MOVE-OK

@@ -1,0 +1,7 @@
+Package {
+    name: "ghkey_cli"
+    version: "0.1.0"
+    entry: "ghkey_cli.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "ghkey", caps: [] }]
+}

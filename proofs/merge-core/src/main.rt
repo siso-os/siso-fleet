@@ -1,0 +1,145 @@
+#![targets("x86_64-linux")]
+
+use std::io::Read;
+
+/// A check's mark: 0 it is not finished, never ran or says something unknown; 1 it passed; 2 it was skipped; 3 it failed.
+/// Does it count as a pass? What was skipped did not run: that is enough only where nobody asked for the check by name.
+#[total]
+pub fn counts(mark: u8, named: bool) -> bool
+    ensures exact { result ≡ specs.counts mark named }
+{
+    mark == 1 || (mark == 2 && !named)
+}
+
+/// The scan for a failure, one check further.
+#[total]
+pub fn or_failed(mark: u8, rest: bool) -> bool
+    ensures exact { result ≡ specs.or_failed mark rest }
+{
+    mark == 3 || rest
+}
+
+#[total]
+pub fn any_failed(marks: &[u8]) -> bool
+    ensures exact { result ≡ specs.any_failed marks.now }
+{
+    let mut seen = false;
+    let mut i: usize = marks.len();
+    while i > 0 {
+        i -= 1;
+        let now = or_failed(marks[i], seen);
+        seen = now;
+    }
+    seen
+}
+
+/// The scan for a check that answers requirement `need`, one check further.
+#[total]
+pub fn or_met(need: u8, answers: u8, mark: u8, named: bool, rest: bool) -> bool
+    ensures exact { result ≡ specs.or_met need answers mark named rest }
+{
+    (answers == need && counts(mark, named)) || rest
+}
+
+/// Has one of the checks that answer requirement `need` passed? answers[k] says which requirement check k answers.
+#[total]
+pub fn met(answers: &[u8], marks: &[u8], need: u8, named: bool) -> bool
+    requires { length answers.now ≡ length marks.now }
+    ensures exact { result ≡ specs.met answers.now marks.now need named }
+{
+    let mut seen = false;
+    let mut i: usize = marks.len();
+    while i > 0 {
+        i -= 1;
+        let now = or_met(need, answers[i], marks[i], named, seen);
+        seen = now;
+    }
+    seen
+}
+
+#[total]
+pub fn both(a: bool, b: bool) -> bool
+    ensures exact { result ≡ specs.both a b }
+{
+    a && b
+}
+
+/// Is each of the first `many` requirements met?
+#[total]
+pub fn all_met(answers: &[u8], marks: &[u8], many: u8, named: bool) -> bool
+    requires { length answers.now ≡ length marks.now }
+    ensures exact { result ≡ specs.all_met answers.now marks.now many named }
+{
+    let mut good = true;
+    let mut g: u8 = 0;
+    while g < many {
+        let one = met(answers, marks, g, named);
+        let now = both(one, good);
+        good = now;
+        g += 1;
+    }
+    good
+}
+
+/// 0 merge it; 1 something failed; 2 leave it with GitHub, which lands it once its checks pass; 3 it has to wait.
+#[total]
+pub fn word(failed: bool, good: bool, may_queue: bool) -> u8
+    ensures go { result ≡ 0 → (failed ≡ false) × (good ≡ true) }
+    ensures says_failed { result ≡ 1 → failed ≡ true }
+    ensures queue { result ≡ 2 → (failed ≡ false) × (may_queue ≡ true) }
+    ensures wait { result ≡ 3 → (failed ≡ false) × (good ≡ false) × (may_queue ≡ false) }
+    ensures a_word { result ≤ 3 }
+{
+    if failed { 1 } else if good { 0 } else if may_queue { 2 } else { 3 }
+}
+
+/// May this change be merged? `all` holds the mark of every check on its head; `answers` and `marks` those that answer a requirement.
+#[total]
+pub fn verdict(all: &[u8], answers: &[u8], marks: &[u8], many: u8, named: bool, may_queue: bool) -> u8
+    requires { length answers.now ≡ length marks.now }
+    ensures nothing_failed_when_it_goes { result ≡ 0 → specs.none_failed all.now }
+    ensures all_it_needs_when_it_goes { result ≡ 0 → specs.each_met answers.now marks.now many named }
+    ensures failed_only_when_one_did { result ≡ 1 → specs.any_failed all.now ≡ true }
+    ensures queued_only_where_github_holds { result ≡ 2 → (may_queue ≡ true) × specs.none_failed all.now }
+    ensures waits_only_for_a_check { result ≡ 3 → (specs.all_met answers.now marks.now many named ≡ false) × (may_queue ≡ false) }
+    ensures a_word { result ≤ 3 }
+{
+    let failed = any_failed(all);
+    let good = all_met(answers, marks, many, named);
+    word(failed, good, may_queue)
+}
+
+/// Questions, one after another: how many checks there are and their marks; how many answer a requirement, which one each answers, and their
+/// marks; how many requirements; named; may_queue. Each answer is one byte.
+#[unconfined]
+fn main() {
+    let mut bytes = Vec::new();
+    if std::io::stdin().read_to_end(&mut bytes).is_err() {
+        std::process::exit(2);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let a = at + 1 + bytes[at] as usize;
+        if a >= bytes.len() {
+            std::process::exit(3);
+        }
+        let n = bytes[a] as usize;
+        let b = a + 1 + n;
+        let c = b + n;
+        if c + 3 > bytes.len() {
+            std::process::exit(3);
+        }
+        let answers: &[u8] = &bytes[a + 1..b];
+        let marks: &[u8] = &bytes[b..c];
+        if answers.len() != marks.len() {
+            std::process::exit(3);
+        }
+        out.push(verdict(&bytes[at + 1..a], answers, marks, bytes[c], bytes[c + 1] != 0, bytes[c + 2] != 0));
+        at = c + 3;
+    }
+    use std::io::Write;
+    if std::io::stdout().write_all(&out).is_err() {
+        std::process::exit(2);
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "_note": "Sanitized 2026-12-13 provider-id mapping. Same instance id, different plan per machine. plan-a = the lead plan, plan-b = the other Claude plan. No account names.",
+  "plans": {
+    "mini": {"claudeAgent": "plan-a", "claudeTwo": "plan-b"},
+    "laptop": {"claudeAgent": "plan-b", "claudeOne": "plan-a"}
+  }
+}

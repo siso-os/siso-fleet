@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+# siso-runtime-sync: link (the seat text sends every agent here)
+"""siso-handbook: generate the on-demand SISO Supercharged Agent & Ecosystem Handbook.
+
+NEVER preloaded into agent memory/prompts. The tiny system-prompt pointer merely tells
+agents this auto-generated file exists at ~/.local/share/siso-os/HANDBOOK.md so any
+agent can read it on demand when orienting, picking Bedrock/ecosystem tools, running
+local CI parity, or unblocking itself from first principles.
+
+Usage:
+  siso-handbook               Print handbook to stdout
+  siso-handbook --write       Write to ~/.local/share/siso-os/HANDBOOK.md (atomic)
+  siso-handbook --out PATH    Write to custom PATH
+  siso-handbook --quiet       Suppress status line on --write
+  siso-handbook --json        Emit structured metadata summary
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import socket
+import sys
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_overlay  # noqa: E402
+
+CONFIG = fleet_overlay.load("siso-handbook")
+OWNER = fleet_overlay.load("fleet_overlay").get("owner", "the owner")
+WORKER = {"host": "worker", "name": "the worker Mac", "role": "overflow worker, parallel agents, browser/QA",
+          **CONFIG.get("worker", {})}   # the Mac that takes what the Mini cannot; `host` is part of its hostname
+DEFAULT_OUT = HOME / ".local" / "share" / "siso-os" / "HANDBOOK.md"
+
+
+def first_dir(paths: list[Path], marker: str | None = None) -> Path | None:
+    for p in paths:
+        if p.is_dir() and (marker is None or (p / marker).exists()):
+            return p.resolve()
+    return None
+
+
+def find_roots(repo_override: Path | None = None) -> dict[str, Path | None]:
+    script_repo = Path(__file__).resolve().parents[1]
+    siso_os = repo_override or first_dir([
+        script_repo,
+        HOME / "SISO_Workspace" / "_data" / "worktrees" / "siso-omarchy" / "main",
+        HOME / "Projects" / "siso-os",
+        HOME / ".local" / "share" / "siso-os-live",
+    ], marker="factory/TOOLS.md")
+    bedrock = first_dir([
+        HOME / "SISO_Workspace" / "_data" / "worktrees" / "siso-ecosystem" / "main",
+        HOME / "Projects" / "siso-ecosystem",
+    ], marker="BEDROCK-STATUS.json")
+    siso = first_dir([
+        HOME / "SISO_Workspace" / "_data" / "worktrees" / "siso" / "main",
+        HOME / "Projects" / "siso",
+    ], marker="agents/harness/disk-os")
+    return {
+        "siso_os": siso_os,
+        "bedrock": bedrock,
+        "siso": siso,
+        **{name: first_dir([Path(p).expanduser() for p in paths])
+           for row in CONFIG.get("checkouts", []) for name, paths in row["roots"].items()},
+    }
+
+
+def parse_factory_tools(siso_os: Path | None, limit: int = 24) -> list[tuple[str, str]]:
+    if not siso_os:
+        return []
+    tf = siso_os / "factory" / "TOOLS.md"
+    if not tf.is_file():
+        return []
+    rows: list[tuple[str, str]] = []
+    for line in tf.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.startswith("| `"):
+            continue
+        parts = [c.strip() for c in line.strip("|").split("|")]
+        if len(parts) >= 2:
+            cmd = parts[0]
+            desc = re.sub(r"\s+", " ", parts[1])
+            if len(desc) > 150:
+                desc = desc[:147].rstrip() + "..."
+            rows.append((cmd, desc))
+            if len(rows) >= limit:
+                break
+    return rows
+
+
+def read_bedrock_meta(bedrock: Path | None) -> dict:
+    meta: dict = {"present": False, "path": str(bedrock) if bedrock else None}
+    if not bedrock:
+        return meta
+    meta["present"] = True
+    status_file = bedrock / "BEDROCK-STATUS.json"
+    if status_file.is_file():
+        try:
+            meta["status"] = json.loads(status_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    bins = sorted(p.name for p in (bedrock / "bin").glob("siso*.ts") if not p.name.endswith(".test.ts")) if (bedrock / "bin").is_dir() else []
+    pkgs = sorted(p.name for p in (bedrock / "packages").iterdir() if p.is_dir()) if (bedrock / "packages").is_dir() else []
+    meta["bins"] = bins
+    meta["packages"] = pkgs
+    meta["first_principles"] = (bedrock / "FIRST-PRINCIPLES-OS.md").is_file()
+    return meta
+
+
+def probe_mcp_gateway(timeout: float = 0.6) -> dict:
+    if os.environ.get("SISO_HANDBOOK_OFFLINE") == "1":
+        return {"ok": None, "url": "http://127.0.0.1:18440/health", "backends": []}
+    url = "http://127.0.0.1:18440/health"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            backends = sorted(data.get("backends", {}).keys()) if isinstance(data.get("backends"), dict) else []
+            return {"ok": True, "url": url, "backends": backends}
+    except Exception:
+        return {"ok": False, "url": url, "backends": []}
+
+
+def generate_markdown(roots: dict[str, Path | None], gw: dict, now: str) -> str:
+    host = socket.gethostname()
+    sysname = platform.system().lower()
+    arch = platform.machine()
+    if sysname == "linux":
+        role = f"Omarchy Linux laptop (lightweight dev; heavy builds → Mini, overflow agents/QA/x64 → {WORKER['name']})"
+    elif arch == "x86_64" or WORKER["host"] in host.lower():
+        role = f"{WORKER['name']} ({WORKER['role']})"
+    else:
+        role = "Mac Mini server (heavy builds, CI runners, shared services)"
+    bedrock = read_bedrock_meta(roots["bedrock"])
+    tools = parse_factory_tools(roots["siso_os"])
+
+    walls = ", ".join([*CONFIG.get("walls", []), "**no secrets/transcripts/PII in git**"])
+    manual = CONFIG.get("box_manual")
+    runner_tools = ", ".join([*CONFIG.get("runner_tools", []), "`siso-machine-audit`"])
+
+    lines: list[str] = [
+        "<!-- generated-by: bin/siso-handbook -->",
+        "# SISO Supercharged Agent Handbook (On-Demand Reference)",
+        "",
+        f"> Auto-generated on `{host}` (`{sysname}/{arch}`) at `{now}` by `bin/siso-handbook`.",
+        "> **Do not preload into system prompts.** Read sections on demand when orienting, choosing tools, or unblocking.",
+        "",
+        "## 1. First-Principles Operating Mode (Never Stall on Weak Blockers)",
+        "",
+        f"Pause for {OWNER} **ONLY** on his three hard walls: **(1) a physical step**, **(2) new money/spend**, or **(3) a message sent as him to a person** (plus hard walls: {walls}).",
+        "",
+        "Everything reversible is a **two-way door** — diagnose from first principles, fix or route around the blocker, prove on real artifacts, and ship on green:",
+        f"- **Don't sit idle. Never merge on red; if main is red, fix main first. Green means GitHub's required checks passed on the exact head.** While GitHub CI is down, offline or queued, run the repo's checks locally through `quiet-pass -- <cmd>` (evidence, not green), inspect/fix the runner ({runner_tools}), or offload heavy runs to the Mini.",
+        "- **Never stop just because `main` is red on an unrelated lint/test.** Check open PRs (`gh pr list`) — if a fix PR exists, verify or help land it; if not, fix the root cause in a tiny surgical PR, then rebase and land yours.",
+        "- **Never stop on a slow/OOM host or `siso-room` contention.** Run `siso-machine-audit --reap` (kills leaked PG16 + temp bloat + stale worktrees), wrap heavy tests/builds in `siso-room burst -- <cmd>`, and keep laptop Node heaps bounded (`NODE_OPTIONS=--max-old-space-size=1024`).",
+        "- **Never hand-roll what already exists.** Check `tf agency <keywords>`, `siso-codegraph`, `siso-brief`, `factory/TOOLS.md`, and Bedrock (`siso-ecosystem`) first; new things go where `~/Projects/siso-os/ARCHITECTURE.md` §11 says.",
+        "",
+        "## 2. Local Verification (`quiet-pass`)",
+        "",
+        "Run repo checks locally through `quiet-pass` (auto-queues heavy runs, lets quick `<10s` checks straight through, collapses passing output to 1 line, preserves full failure logs):",
+        "",
+        "```bash",
+        "quiet-pass -- python3 -m unittest discover -s bin/tests   # SISO OS tests",
+        "quiet-pass --label typecheck -- pnpm typecheck            # Fast typecheck",
+        "```",
+        "",
+        "## 3. Blocker Unblocking Playbooks (Scenario -> Action)",
+        "",
+        "| Blocker | First-Principles Action |",
+        "|---|---|",
+        "| **Checks slow, queued >5m or red** | `docs/ci.md` in this repo (`~/.local/share/siso-os-live/docs/ci.md`): where each repo's checks run, what to run before you push, why a test ran again. While you wait, run them here with `quiet-pass -- <cmd>`; merge only when the required checks pass on the exact head. |",
+        "| **`main` red on pre-existing lint/knip/test** | Check `gh pr list` for an open fix PR; verify/land it or open a minimal root-cause fix PR first, then rebase your branch. |",
+        "| **Machine overloaded / OOM / swap high** | Run `siso-machine-audit --reap` (reaps orphaned PG16, `/dev/shm`, stale worktrees); check `siso-mcp-gateway` on `:18440`; serialize heavy builds via `siso-room burst -- <cmd>`. |",
+        "| **Duplicate repos / dirty sibling worktree** | `siso-disk duplicate-repos` lists them. Disk OS removes a finished copy by itself: `siso-disk finished` says which, and why each other one stays. `siso-overlap` before edits, and `siso-control` `lease_check`/`lease_claim`. |",
+        f"| **A long test or build in a {CONFIG.get('box_houses', 'SISO')} checkout** | `box-run -- <cmd>` runs a commit on that house's Google test box and returns the output and exit code; `box-run-here -- <cmd>` takes uncommitted files too. Laptop and Mini only.{f' Manual: {manual}.' if manual else ''} |",
+        "| **Heavy E2E / Chrome / Docker build on laptop** | Delegate heavy builds to the primary Mac host, or overflow parallel agents, browser/QA, x86_64 checks, and big-disk scratch to the Intel Mac host, via T3 `t3_environment_links` + `delegate_task(environmentId)`. |",
+        "| **Agent spawning duplicate stdio MCPs** | Route MCPs through loopback `http://127.0.0.1:18440/mcp/<backend>` (via `t3_mcp_server_update` in T3 Code). |",
+        f"| **GitHub refuses a push or clone over SSH** | On the Mini, SSH to GitHub is another login (`{CONFIG.get('ssh_login', 'example-org')}`). Use the `https://github.com/<org>/<repo>` address, which uses the `gh` login. For `sisodias` repos git now does this by itself (`url.insteadOf` in `~/.gitconfig`, 22 Dec). |",
+        "| **Need prior decision / symbol / module** | `siso-codegraph find <sym>` (MCP `codegraph_find`), `tf agency <kw>`, `siso-brief \"<topic>\"`, `siso-orient`. |",
+        "",
+        "## 4. This Host & Live Workspace Map",
+        "",
+        f"- **Host role:** {role}",
+        f"- **Shared MCP Gateway:** `{gw['url']}` (status: `{'UP' if gw['ok'] is True else ('OFFLINE' if gw['ok'] is False else 'SKIPPED')}`"
+        + (f", backends: `{', '.join(gw['backends'])}`" if gw.get("backends") else "") + ")",
+        f"- **siso-omarchy (SISO OS):** `{roots['siso_os'] or '~/Projects/siso-os'}`",
+        f"- **siso-ecosystem (Bedrock):** `{roots['bedrock'] or '~/SISO_Workspace/_data/worktrees/siso-ecosystem/main'}`",
+        f"- **siso (Disk OS + Agent Stack):** `{roots['siso'] or '~/SISO_Workspace/_data/worktrees/siso/main'}`",
+        *(f"- **{row['label']}:** " + " · ".join(f"`{roots[name] or row['usual'][name]}`" for name in row["roots"])
+          for row in CONFIG.get("checkouts", [])),
+        "- **Efficiency runbook:** `~/Projects/siso-os/docs/MACHINE-EFFICIENCY.md`",
+        "",
+        "## 5. Bedrock (`siso-ecosystem`) Snapshot",
+        "",
+    ]
+
+    if bedrock["present"]:
+        st = bedrock.get("status") or {}
+        if st:
+            lines.append(
+                f"- **Version:** `{st.get('version', '?')}` · **Grade:** `{st.get('grade100', '?')}` · "
+                f"**Bench p50 (ms):** `{json.dumps(st.get('benchP50Ms', {}))}` · **Router:** `{st.get('howToUpdate', 'node bin/siso.ts route <task>')}`"
+            )
+        if bedrock.get("first_principles"):
+            lines.append(f"- **First-Principles OS canon:** `{roots['bedrock']}/FIRST-PRINCIPLES-OS.md`")
+        if bedrock.get("bins"):
+            lines.append(f"- **Key CLIs (`bin/`):** `{', '.join(bedrock['bins'][:20])}`" + (f" (+{len(bedrock['bins']) - 20} more)" if len(bedrock["bins"]) > 20 else ""))
+        if bedrock.get("packages"):
+            lines.append(f"- **Packages (`packages/`):** `{', '.join(bedrock['packages'][:24])}`" + (f" (+{len(bedrock['packages']) - 24} more)" if len(bedrock["packages"]) > 24 else ""))
+    else:
+        lines.append("- Bedrock checkout not found on this host (expected `~/SISO_Workspace/_data/worktrees/siso-ecosystem/main` or `~/Projects/siso-ecosystem`).")
+
+    lines.extend([
+        "",
+        "## 6. Core SISO Ecosystem Tools (Auto-Indexed from `factory/TOOLS.md`)",
+        "",
+        "| Command | Purpose |",
+        "|---|---|",
+        "| `quiet-pass [--label L] -- <cmd>` | Fail-closed local check runner with FIFO queue, fast `<10s` bypass, and 1-line PASS output |",
+        "| `siso-thread-vault search <q>` / `show <id>` / `ingest` / `sync` | Lossless T3 & Codex thread vault + `<10ms` SQLite FTS5 search synced to `/Volumes/SISO-STORAGE-VAULT` |",
+        "| `siso-vm-admit status` / `check <vm>` | Host-wide `flock` 8 GiB Lima VM RAM budget guard across Mac Mini Lima homes |",
+        "| `siso_ask({calls:[...]})` (`/mcp/siso` `:18440`) | 2-tool `<1KB` MCP facade supporting wildcard discovery, `describe:true`, and multi-call 1-turn batch fan-out |",
+        "| `mergiraf` / `lightpanda` / `pinchtab` / `rtk-oss` | AST Git merge driver (`mergiraf`), 22 MiB Zig CDP headless browser (`lightpanda`), shared-Chrome ARIA daemon (`pinchtab`), 86.7% CLI output compressor (`rtk-oss`) |",
+        "| `siso-handbook --write` | Regenerate this on-demand handbook from live repos and host state |",
+        "| `siso-disk optimize-audit` / `tmp --apply` / `finished` / `duplicate-repos` | Disk OS storage, `/dev/shm` + macOS `/private/tmp` harness cleanup, finished working copies, list of duplicate clones |",
+        "| `tf agency <keywords>` / `tf tests <paths>` | Token Factory reusable module search and ranked test selection |",
+    ])
+    for cmd, desc in tools:
+        lines.append(f"| {cmd} | {desc} |")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Auto-generate the on-demand SISO Supercharged Agent Handbook.")
+    ap.add_argument("--write", action="store_true", help=f"Write atomically to {DEFAULT_OUT}")
+    ap.add_argument("--out", default=None, help="Write atomically to custom path")
+    ap.add_argument("--repo", default=None, help="Override siso-omarchy repo root")
+    ap.add_argument("--quiet", action="store_true", help="Suppress confirmation message on write")
+    ap.add_argument("--json", action="store_true", help="Print JSON summary instead of markdown")
+    args = ap.parse_args(argv)
+
+    roots = find_roots(Path(args.repo).resolve() if args.repo else None)
+    gw = probe_mcp_gateway()
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    md = generate_markdown(roots, gw, now)
+
+    out_path = Path(args.out).expanduser() if args.out else (DEFAULT_OUT if args.write else None)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp.write_text(md, encoding="utf-8")
+        os.replace(tmp, out_path)
+
+    if args.json:
+        print(json.dumps({
+            "schema": "siso.handbook/1",
+            "generated_at": now,
+            "host": socket.gethostname(),
+            "bytes": len(md.encode("utf-8")),
+            "lines": md.count("\n") + 1,
+            "written_to": str(out_path) if out_path else None,
+            "gateway_ok": gw["ok"],
+            "roots": {k: (str(v) if v else None) for k, v in roots.items()},
+        }, indent=2))
+    elif out_path is not None:
+        if not args.quiet:
+            print(f"wrote {out_path} ({len(md.encode('utf-8'))} bytes)")
+    else:
+        sys.stdout.write(md)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

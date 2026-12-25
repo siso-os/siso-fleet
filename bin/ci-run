@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""ci-run: run every portable test suite in this repo with inventory/known-red gating; reuse a pass while nothing it read has changed."""
+import argparse, functools, hashlib, json, os, platform, posixpath, re, resource, shutil, signal, subprocess, sys, tempfile, threading, time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+try:
+    from control_plane.overlay import load_overlay_json
+except ImportError:
+    def load_overlay_json(_rel_path, default=None, **_kw):
+        return default
+
+INVENTORY = "bin/ci-inventory.json"
+PRIVATE_INVENTORY = "factory/overlay/ci-inventory.json"   # tests the public copy does not have
+SUITE = str(Path(__file__).resolve().with_name("ci-suite"))
+GIT_CONFIG = str(Path(SUITE).with_name("ci-gitconfig"))
+_EXTRA_SUITES = load_overlay_json("factory/overlay/ci-run.json", {}, local_only=True) or {}
+SH_SUITES = [*_EXTRA_SUITES.get("sh_suites", []), "bin/tests/siso-run.test.sh",
+             "bin/can-move.test.sh", "bin/tests/ci-smoke-seat-route.sh", "bin/tests/siso-battery-guard.test.sh",
+             "bin/tests/full-send-gate.test.sh",
+             "bin/tests/agent-command-group.test.sh", "bin/tests/siso-kitchen.test.sh"]
+NODE_SUITES = {"bin/siso-map.test.mjs": {}, "bin/tests/siso-cert-remote.test.ts": {}, **_EXTRA_SUITES.get("node_suites", {})}
+PY_SCRIPTS = [*_EXTRA_SUITES.get("py_scripts", []), "kit/score/test_score.py"]
+# What these read stays private. A public copy (no factory/, no files/) skips them and says so; a private checkout always runs them.
+HOME_FILES = "files/home"   # what the private checkout installs under $HOME
+PRIVATE_NEEDS = {"bin/siso-map.test.mjs": "bin/siso-map.mjs",
+                 "bin/tests/ci-smoke-seat-route.sh": "bin/seat-route",
+                 "bin/tests/siso-battery-guard.test.sh": f"{HOME_FILES}/.local/bin/siso-battery-guard",
+                 "bin/tests/full-send-gate.test.sh": "agents/hooks/full-send-gate.py",
+                 "bin/tests/agent-command-group.test.sh": f"{HOME_FILES}/.config/siso/agent-command-group.sh"}
+PRIVATE_GRADERS = {"ah-client-fence", "ah-dayshrink", "decisions-numbering", "rg-wide-line", "t3-backup-lowmem"}
+ROWS_CMD = ["python3", "bin/check-rows.py"]
+EVAL_CMDS = [(["python3", "tools/evals/siso-eval.py", "run", "--mode", "deterministic", "--k", "2"], "FAILED: siso-eval deterministic"),
+             (["python3", "tools/evals/siso-eval.py", "selfcheck"], "FAILED: siso-eval selfcheck")]
+SLOW_HINTS = ["test_property_invariants.py", "test_siso_chain.py", "kit/tests/test_siso_seats.py", "test_agent_history.py",
+              "test_ci_run.py", "test_siso_spawn.py", "test_siso_patch.py", "test_siso_brief.py", "test_harness_sync.py",
+              "test_siso_capabilities.py", "test_quiet_pass.py", "bin/tests/siso-cert-remote.test.ts",
+              "lab/lab.test.ts", "test_t3_link_renew.py", "test_t3_db_backup.py", "test_runtime_sync.py"]
+TEST_NAME = re.compile(r"(?:^|/)(?:test_[^/]+\.(?:py|mjs|cjs|js|ts|mts|sh|bash)|[^/]+[._-]test\.(?:py|mjs|cjs|js|ts|mts|sh|bash)|[^/]+_test\.py)$")
+TEST_DIR = re.compile(r"(?:^|/)tests?/[^/]+$")
+NOT_TESTS = re.compile(r"(?:^|/)(?:fixtures|node_modules|_archive)/")
+INVENTORY_KINDS = ("nested", "host_only", "excluded")
+CASE = re.compile(r"^(FAIL|ERROR|UNEXPECTED SUCCESS): (\S+) \(([^)\s]+)\)(.*)$", re.M)
+_live, _live_lock, _stopping = set(), threading.Lock(), threading.Event()
+
+class Job(SimpleNamespace):
+    def __init__(self, key, header, cmd, fail_msg=None, suite=None, known_red=None, path=None, env=None):
+        super().__init__(key=key, header=header, cmd=cmd, fail_msg=fail_msg, suite=suite, known_red=known_red,
+                         path=path, env=env, ok=None, output="", seconds=0.0, cached=False, cache_key=None, red=None, tracer=None, saw={}, why="")
+
+def load_inventory(root: Path) -> dict:
+    """The public list plus, in a checkout that has the private overlay, the overlay's own. One test is never in both."""
+    p, none, merged = root / INVENTORY, {"schema": "siso.ci-inventory/1"}, {k: {} for k in ("known_red",) + INVENTORY_KINDS}
+    for name, inv in ((INVENTORY, json.loads(p.read_text("utf-8")) if p.exists() else none),
+                      (PRIVATE_INVENTORY, load_overlay_json(PRIVATE_INVENTORY, none, repo_root=root, local_only=True))):
+        if not isinstance(inv, dict) or inv.get("schema") != "siso.ci-inventory/1":
+            raise ValueError("%s: schema is not siso.ci-inventory/1" % name)
+        for k, entries in merged.items():
+            if not isinstance(inv.get(k, {}), dict):
+                raise ValueError("%s: %s must be an object" % (name, k))
+            if twice := sorted(entries.keys() & inv.get(k, {}).keys()):
+                raise ValueError("%s: %s already in %s: %s" % (name, k, INVENTORY, ", ".join(twice)))
+            entries.update(inv.get(k, {}))
+    return merged
+
+def _git(root: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    p = subprocess.run(["git", "-C", str(root), "-c", "core.fsmonitor=false", *args], capture_output=True, env=env, timeout=60)
+    if p.returncode:
+        raise ValueError(p.stderr.decode("utf-8", "replace").strip()[:200])
+    return p.stdout.decode("utf-8", "surrogateescape")
+
+def tracked_files(root: Path) -> list[str]:
+    try:
+        return sorted({p for p in _git(root, "ls-files", "-z", "-co", "--exclude-standard").split("\0") if p and (root / p).is_file()})
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and ".git" not in p.relative_to(root).parts)
+
+def is_test_file(root: Path, rel: str) -> bool:
+    if NOT_TESTS.search(rel):
+        return False
+    if TEST_NAME.search(rel):
+        return True
+    if not TEST_DIR.search(rel):
+        return False
+    if rel.endswith((".sh", ".bash")):
+        return True
+    with suppress(OSError), open(root / rel, "rb") as fh:
+        return fh.read(2) == b"#!"
+    return False
+
+def is_public_copy(root: Path) -> bool:
+    return not ((root / "factory").is_dir() or (root / "files").is_dir())
+
+def held_back(root: Path) -> dict[str, str]:
+    return {t: need for t, need in PRIVATE_NEEDS.items() if is_public_copy(root) and not (root / need).exists()}
+
+def eval_jobs(root: Path) -> list[Job]:
+    cmds, about = EVAL_CMDS, "siso-eval deterministic (12 graders, k=2, pass^2) + selfcheck"
+    manifest = root / "tools/evals/tasks.jsonl"
+    if cmds and is_public_copy(root) and manifest.is_file():   # only graders whose subject is here; selfcheck cannot pick, so it goes
+        rows = map(json.loads, filter(str.strip, manifest.read_text("utf-8").splitlines()))
+        ids = [r["id"] for r in rows if r.get("id") and r["id"] not in PRIVATE_GRADERS]
+        run, msg = cmds[0]
+        cmds = [([*run, *(a for i in ids for a in ("--only", i))], msg)]
+        about = "siso-eval deterministic (%d graders, k=2, pass^2); not in a public copy: selfcheck, %s" % (len(ids), ", ".join(sorted(PRIVATE_GRADERS)))
+    return [Job("eval%d" % i, about if i == 0 else None, c, m) for i, (c, m) in enumerate(cmds)]
+
+def inventory(root: Path, jobs: list[Job], inv: dict):
+    problems, listed = [], {}
+    tests = [rel for rel in tracked_files(root) if is_test_file(root, rel)]
+    direct = {j.path: j.key for j in jobs if j.path}
+    for kind in INVENTORY_KINDS:
+        for rel, e in inv[kind].items():
+            d = e if isinstance(e, dict) else {}
+            if rel in listed:
+                problems.append("%s is listed twice (%s and %s)" % (rel, listed[rel], kind))
+            listed[rel] = kind
+            if not str(d.get("owner", "")).strip() or not str(d.get("why", "")).strip():
+                problems.append("%s entry %s needs an owner and a why" % (kind, rel))
+            elif kind == "host_only" and not str(d.get("needs", "")).strip():
+                problems.append("host_only entry %s needs `needs` (what the host has that CI lacks)" % rel)
+            if rel in direct:
+                problems.append("stale %s entry %s: ci-run runs it (%s); delete the entry" % (kind, rel, direct[rel]))
+            elif rel not in tests:
+                problems.append("stale %s entry %s: no such test file; delete the entry" % (kind, rel))
+    nested_ok, todo = {}, {r: (e.get("by", "") if isinstance(e, dict) else "") for r, e in inv["nested"].items()}
+    while todo:
+        ready = [(r, by) for r, by in todo.items() if by in direct or by in nested_ok]
+        if not ready:
+            problems.extend("nested entry %s: its runner %r does not run in ci-run" % pair for pair in todo.items())
+            break
+        for rel, by in ready:
+            todo.pop(rel)
+            text = (root / by).read_text("utf-8", "surrogateescape") if (root / by).is_file() else ""
+            if rel in text or ("/" + posixpath.basename(rel)) in text or posixpath.basename(rel) in text.split():
+                nested_ok[rel] = by
+            else:
+                problems.append("nested entry %s: its runner %s never names it" % (rel, by))
+    problems.extend("%s: `python3 %s` runs no test and exits 0. End it with unittest.main()" % (j.path, j.path)
+                    for j in jobs if j.path and SUITE in j.cmd and "unittest.main(" not in (root / j.path).read_text("utf-8", "surrogateescape"))
+    for name, e in inv["known_red"].items():
+        d = e if isinstance(e, dict) else {}
+        if not str(d.get("owner", "")).strip() or not str(d.get("why", "")).strip():
+            problems.append("known_red %s needs an owner and a why" % name)
+        if not d.get("failing") or not isinstance(d["failing"], list):
+            problems.append("known_red %s needs the exact failing cases (a non-empty `failing` list)" % name)
+        if not any(j.suite == name for j in jobs):
+            problems.append("stale known_red entry %s: no such suite in bin/tests; delete the entry" % name)
+    held = {t: need for t, need in held_back(root).items() if t in tests and t not in direct and t not in listed}
+    unwired = [rel for rel in tests if rel not in direct and rel not in listed and rel not in held]
+    problems.extend("UNWIRED test %s: nothing in ci-run runs it. Wire it into bin/ci-run, or list it in %s (nested with `by`, host_only with `needs`, or excluded; %s for a private test) with an owner and a why" % (r, INVENTORY, PRIVATE_INVENTORY) for r in unwired)
+    report = ["%d test files: %d run here, %d nested, %d host-only, %d excluded, %d unwired" % (
+        len(tests), sum(1 for t in tests if t in direct), *(sum(1 for v in listed.values() if v == k) for k in INVENTORY_KINDS), len(unwired))]
+    report.extend("  %-9s %s%s [%s]" % (k, r, (" by " + e.get("by", "?")) if k == "nested" else "", e.get("owner", "?"))
+                  for k in INVENTORY_KINDS for r, e in sorted(inv[k].items()) if isinstance(e, dict))
+    report.extend("  skipped   %s: needs %s, which a public copy does not have" % h for h in sorted(held.items()))
+    return problems, report
+
+def failing_cases(output: str) -> set[str]:
+    return {(w if w.endswith("." + n) else w + "." + n) + (" " + r.strip() if r.strip() else "") for _, n, w, r in CASE.findall(output)}
+
+def judge_known_red(job: Job) -> None:
+    pinned = set(job.known_red.get("failing") or [])
+    seen = set() if job.ok else (failing_cases(job.output) or {"<%s exited non-zero with no FAIL/ERROR case in its output>" % job.suite})
+    job.red = {"failing": seen & pinned, "new": seen - pinned, "fixed": pinned - seen, "green": bool(job.ok)}
+
+def plan(root: Path, inv=None) -> list[Job]:
+    known = (inv or {}).get("known_red", {})
+    jobs = [Job("inventory", "test inventory (%s)" % INVENTORY, None)]
+    if (root / "bin/check-rows.py").is_file() and (root / "factory/DECISIONS.md").is_file():   # the public copy has no rows to check
+        jobs.append(Job("rows", "row numbers (factory/DECISIONS.md, DUMB-THINGS.md)", ROWS_CMD))
+    if (root / "steps/repo-map/check_homes.py").is_file():
+        jobs.append(Job("homes", "repository homes", ["python3", "steps/repo-map/check_homes.py", "--offline"], "FAILED: repository homes"))
+    for f in sorted((root / "bin/tests").glob("test_*.py")):
+        red = (known[f.name] if isinstance(known[f.name], dict) else {}) if f.name in known else None
+        jobs.append(Job(f.name, "unittest " + f.name, ["python3", SUITE, "bin/tests/" + f.name], None if f.name in known else "FAILED: " + f.name, f.name, red, "bin/tests/" + f.name))
+    jobs += [Job("bin/tests/" + f.name, "node --test " + f.name, ["node", "--test", "bin/tests/" + f.name], "FAILED: bin/tests/" + f.name, path="bin/tests/" + f.name) for f in sorted((root / "bin/tests").glob("test_*.mjs"))]
+    jobs += [Job("kit/tests/" + f.name, "unittest kit/tests/" + f.name, ["python3", SUITE, "kit/tests/" + f.name], "FAILED: kit/tests/" + f.name, path="kit/tests/" + f.name) for f in sorted((root / "kit/tests").glob("test_*.py"))]
+    jobs += [Job(r, "node --test " + r, ["node", "--test", r], "FAILED: " + r, path=r) for r in (f.relative_to(root).as_posix() for f in sorted((root / "kit").rglob("*.test.mjs")))]
+    held = held_back(root)
+    jobs += [Job(r, "node --test " + r, ["node", "--test", r], "FAILED: " + r, path=r, env=e) for r, e in NODE_SUITES.items() if r not in held]
+    if (root / "tools/evals/siso-eval.py").is_file():
+        jobs += eval_jobs(root)
+    jobs += [Job(f, f, ["bash", f], "FAILED: " + f, path=f) for f in SH_SUITES if f not in held]
+    jobs += [Job(f, "python3 " + f, ["python3", f], "FAILED: " + f, path=f) for f in PY_SCRIPTS]
+    return jobs
+
+def start_order(jobs: list[Job]) -> list[Job]:
+    rank = {n: i for i, n in enumerate(SLOW_HINTS)}
+    return sorted(jobs, key=lambda j: rank.get(j.suite or j.key, len(rank)))
+
+def worker_count(requested: int | None) -> int:
+    cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 2
+    jobs = min(cpus, 8) if requested is None else max(1, requested)
+    try:
+        kib = {k: int(v) for k, v in re.findall(r"^(MemTotal|MemAvailable):\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)}
+    except OSError:
+        return jobs
+    if kib.get("MemAvailable", 0) < 1024**2:
+        return 1
+    return min(jobs, 2) if kib["MemAvailable"] < 2560 * 1024 or kib.get("MemTotal", 0) < 3 * 1024**2 else jobs
+
+def env_key() -> str:
+    parts = ["ci-run-reads/1", sys.version, os.path.realpath(sys.executable), platform.platform(),
+             "GITHUB_ACTIONS=" + ("1" if os.environ.get("GITHUB_ACTIONS") else ""),
+             *(k + "=" + os.environ.get(k, "").replace(str(Path.home()), "$HOME") for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ")),
+             "ci-run=" + hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()]
+    # A tool that gave up on answering would change the key, and every saved pass would be lost: a busy machine gets five minutes.
+    for tool in ("python3", "node", "git", "bash"):
+        exe = shutil.which(tool)
+        try:
+            ver = (subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=300).stdout.splitlines() or ["-"])[0] if exe else "-"
+        except (OSError, subprocess.SubprocessError):
+            ver = "?"
+        parts.append("%s=%s" % (tool, ver))
+    return hashlib.sha256("\n".join(parts).encode("utf-8", "surrogateescape")).hexdigest()
+
+# --- reuse a pass while nothing the suite looked at has changed. bin/ftrace.c (copied from siso-ecosystem packages/deploy)
+# follows every program a suite starts, so nobody keeps a list. A suite it can't vouch for simply runs again.
+SYSTEM = ("/proc/", "/sys/", "/dev/", "/usr/", "/lib", "/bin/", "/sbin/", "/etc/", "/run/", "/var/")   # env_key covers the versions
+MAX_INPUTS = 20000
+KEEP_S = 7 * 86400   # a suite can also depend on the date, so no pass is trusted for longer than this
+KEEP_PASSES = 8      # per suite and runner: pull requests take turns, and each has its own version of the files
+UNTRACED = {   # suite: what it reads, named by hand; None runs it every time
+    # it traces suites of its own, and a traced program can't trace another. env_key covers bin/ci-run itself
+    "test_ci_run.py": ["bin/ci-suite", "bin/ci-gitconfig", "bin/ci-inventory.json", "bin/ftrace.c", "bin/tests/test_ci_run.py"],
+    "test_context_diet.py": None}   # compares processor time, and following a program costs some
+
+def tracer(cache_dir: Path) -> str | None:
+    src = Path(__file__).resolve().with_name("ftrace.c")
+    if sys.platform != "linux" or not src.is_file():
+        return None
+    exe = cache_dir / ("ftrace-" + hashlib.sha256(src.read_bytes()).hexdigest()[:16])
+    tmp = "%s.%d" % (exe, os.getpid())
+    if not exe.exists() and (not shutil.which("gcc") or subprocess.run(["gcc", "-O2", "-o", tmp, str(src)]).returncode or os.replace(tmp, exe)):
+        return None
+    return None if subprocess.run([str(exe), os.devnull, "true"], capture_output=True).returncode else str(exe)   # not allowed here
+
+def looks_like(path: str, kind: str) -> str:
+    """What a suite would see at `path` now: a file's bytes and whether it can run, a listing when it listed the folder, or that it is missing."""
+    try:
+        if kind == "I":   # git's index: which files are tracked. The index's own bytes hold timestamps
+            rows = _git(Path(path).parent.parent, "ls-files", "-s", "-z").split("\0")
+            return "tracked " + hashlib.sha256("\0".join(r[:7] + r.partition("\t")[2] for r in rows).encode("utf-8", "surrogateescape")).hexdigest()
+        link = "-> %s " % os.readlink(path) if os.path.islink(path) else ""
+        if os.path.isdir(path):
+            return link + ("dir" if kind != "D" else "dir " + hashlib.sha256("\0".join(sorted(os.listdir(path))).encode("utf-8", "surrogateescape")).hexdigest())
+        if not os.path.exists(path):
+            return link + "missing"
+        return link + (hashlib.sha256(Path(path).read_bytes()).hexdigest() + (" x" if os.access(path, os.X_OK) else "") if os.path.isfile(path) else "other")
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return "error %s" % getattr(e, "errno", type(e).__name__)
+
+def read_trace(text: str, root: str, tmpdir: str) -> tuple[dict, str]:
+    """({"kind path": what it looks like}, "") or ({}, why this pass can't be reused)."""
+    # quiet-pass's queue, timings and logs, and uv's downloads (main's full run meets a new version): no verdict rests on them
+    aside = tuple(os.path.expanduser(p).rstrip("/") + "/" for p in ("~/.local/state/siso/run-v2", os.environ.get("UV_CACHE_DIR") or "~/.cache/uv"))
+    skip, seen, git = SYSTEM + (sys.prefix + "/", sys.base_prefix + "/"), {}, root + "/.git/"
+    for line in text.splitlines():
+        kind, _, path = line.partition(" ")
+        if kind == "!":
+            return {}, "the tracer lost a step (%s)" % path
+        if kind == "N":
+            if path.startswith("169.254.169.254 "):
+                continue   # a Google machine asks its own host about each user name it does not know: that is /etc/passwd there
+            return {}, "uses the network: " + path
+        path = os.path.normpath(path) if path else ""
+        if not path or any(a.startswith(path + "/") or path.startswith(a) for a in aside) or (path + "/").startswith(tmpdir + "/") or ((path + "/").startswith(skip) and (not path.startswith("/dev/shm/") or path.startswith("/dev/shm/sem."))):
+            continue
+        if "\x01" in path:
+            return {}, "reads a path with a line break: " + path.replace("\x01", " ")
+        if kind == "W":
+            return {}, "writes outside its own temp folder: " + path
+        if path.startswith(git + "objects/") and path != git + "objects/info/alternates":   # newer git looks there on every command
+            return {}, "reads this checkout's git history"
+        if path.startswith((git + "HEAD", git + "refs/", git + "packed-refs")):
+            continue   # every git command looks at these; one that goes on to a commit also opens objects/
+        seen[("I" if path == git + "index" else "D" if kind == "D" else "F") + " " + path] = ""
+        if len(seen) > MAX_INPUTS:
+            return {}, "reads more than %d paths" % MAX_INPUTS
+    return ({k: looks_like(k[2:], k[0]) for k in sorted(seen)}, "") if seen else ({}, "no trace")
+
+def passes(cache_dir: Path, job: Job, by="*") -> list[dict]:
+    """The passes still trusted for this suite, newest first. Runners on one machine are different users: each writes its own file, reads all."""
+    kept = []
+    for f in cache_dir.glob("%s.%s.json" % (job.cache_key, by)):
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            kept += [r for r in json.loads(f.read_text()) if r["saw"] and time.time() - r["at"] < KEEP_S]
+    return sorted(kept, key=lambda r: -r["at"])
+
+SUITE_LIMIT = 600   # seconds. The slowest takes under two minutes, and a suite that hangs holds up every landing behind it.
+
+def stop_tree(pid: int) -> None:
+    """End a program and all it started. Ending it alone would leave the others holding its output open."""
+    kids = {}
+    for line in subprocess.run(["ps", "-Ao", "pid=,ppid="], capture_output=True, text=True).stdout.splitlines():
+        kid, parent = map(int, line.split())
+        kids.setdefault(parent, []).append(kid)
+    todo = [pid]
+    for p in todo:
+        todo += kids.get(p, [])
+    for p in todo:
+        with suppress(OSError):
+            os.kill(p, signal.SIGKILL)
+
+def run_job(job: Job, root: Path, tmp_parent: str, stream=None) -> Job:
+    t0, buf = time.monotonic(), []
+    try:
+        if _stopping.is_set():
+            raise OSError("interrupted")
+        with tempfile.TemporaryDirectory(prefix="ci-run-", dir=tmp_parent, ignore_cleanup_errors=True) as tmpdir, \
+             tempfile.NamedTemporaryFile(prefix="ci-trace-", dir=tmp_parent) as trace:
+            env = dict(os.environ, **(job.env or {}), TMPDIR=tmpdir, TMP=tmpdir, TEMP=tmpdir, CI_RUN_JOB=job.key, PYTHONDONTWRITEBYTECODE="1",
+                       GIT_CONFIG_SYSTEM=GIT_CONFIG)
+            cmd = [job.tracer, trace.name, *job.cmd] if job.tracer else job.cmd
+            with subprocess.Popen(cmd, cwd=str(root), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
+                with _live_lock:
+                    _live.add(p)
+                late = threading.Timer(SUITE_LIMIT, stop_tree, [p.pid])
+                late.daemon = True
+                late.start()
+                for raw in p.stdout:
+                    s = raw.decode("utf-8", "replace")
+                    if stream:
+                        stream(s)
+                    buf.append(s)
+                rc = p.wait()
+                late.cancel()
+                if time.monotonic() - t0 >= SUITE_LIMIT:
+                    buf.append("ci-run: stopped %s: still running after %d seconds, so it hangs\n" % (job.key, SUITE_LIMIT))
+                with _live_lock:
+                    _live.discard(p)
+            if job.tracer and rc == 0:
+                job.saw, job.why = read_trace(Path(trace.name).read_text("utf-8", "surrogateescape"), str(root), tmpdir)
+            elif job.cache_key and rc == 0:
+                job.saw = {k: looks_like(k[2:], k[0]) for k in ("F %s/%s" % (root, f) for f in UNTRACED[job.key])}
+    except OSError as e:
+        buf.append("ci-run: could not start %s: %s\n" % (job.cmd[0], e))
+        rc = 127
+    job.seconds, job.ok, job.output = time.monotonic() - t0, rc == 0, "".join(buf)
+    return job
+
+def kill_all() -> None:
+    _stopping.set()
+    with _live_lock:
+        for p in list(_live):
+            with suppress(OSError):
+                p.terminate()
+
+def stop_when_orphaned() -> None:
+    """GitHub cancels a job by killing the shell above ci-run; unnoticed, the run goes on for nobody and slows the next one."""
+    parent = os.getppid()
+    signal.signal(signal.SIGINT, signal.default_int_handler)   # started with a shell's "&", it would be ignored
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(1)
+        os.kill(os.getpid(), signal.SIGINT)
+    threading.Thread(target=watch, daemon=True).start()
+
+def main(argv=None, out=None) -> int:
+    out = out or sys.stdout
+    ap = argparse.ArgumentParser(prog="ci-run", description="Every portable test suite in this repo.")
+    ap.add_argument("--jobs", "-j", type=int, default=os.getenv("SISO_CI_JOBS"), help="suites run at once")
+    ap.add_argument("--cache-dir", help="keep passes here and reuse each while nothing its suite read has changed")
+    ap.add_argument("--fresh", action="store_true", help="run every suite, but still record what each one reads")
+    ap.add_argument("--inventory", action="store_true", help="print test inventory and verdict only")
+    ap.add_argument("--root", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    jobs_n, root = worker_count(a.jobs), Path(a.root).resolve() if a.root else Path(__file__).resolve().parent.parent
+    os.chdir(root)
+    on_ci, tmp_parent = bool(os.environ.get("GITHUB_ACTIONS")), tempfile.gettempdir()
+    def emit(s: str) -> None:
+        out.write(s)
+        out.flush()
+    try:
+        inv, inv_error = load_inventory(root), None
+    except (OSError, ValueError) as e:
+        inv, inv_error = {k: {} for k in ("known_red",) + INVENTORY_KINDS}, str(e)
+    jobs = plan(root, inv)
+    problems, report = inventory(root, jobs, inv)
+    if inv_error:
+        problems.insert(0, "%s unreadable: %s" % (INVENTORY, inv_error))
+    inv_job = jobs[0]
+    inv_job.ok, inv_job.fail_msg, inv_job.output = not problems, "FAILED: test inventory", "".join(l + "\n" for l in report + problems)
+    if a.inventory:
+        emit(inv_job.output + ("INVENTORY PASS\n" if inv_job.ok else "INVENTORY FAIL (%d)\n" % len(problems)))
+        return 0 if inv_job.ok else 1
+    cache_dir = Path(a.cache_dir) if a.cache_dir else None
+    # A pass is kept without this runner's own folders in it, so that it holds in another runner's checkout of the same files.
+    ours = [(str(root), "$ROOT"), (str(Path.home()), "$HOME")]
+    def away(s: str) -> str:
+        return functools.reduce(lambda s, o: s.replace(*o), ours, s)
+    def back(s: str) -> str:
+        return functools.reduce(lambda s, o: s.replace(*o[::-1]), ours, s)
+    now = functools.lru_cache(None)(lambda k: away(looks_like(back(k)[2:], k[0])))
+    if cache_dir:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            cache_dir.chmod(0o2775)   # shared by a machine's runners through their group; only the one who made it can do this
+        env_digest, trace_with = env_key(), tracer(cache_dir)
+        for j in jobs if trace_with else []:
+            if j.cmd is None or j.known_red is not None or UNTRACED.get(j.key, "") is None:
+                continue
+            j.tracer = None if j.key in UNTRACED else trace_with
+            j.cache_key = hashlib.sha256(json.dumps([env_digest, j.key, j.cmd]).encode()).hexdigest()
+            for rec in [] if a.fresh else passes(cache_dir, j):
+                if all(now(k) == v for k, v in rec["saw"].items()):
+                    j.ok, j.cached, j.saw = True, True, rec["saw"]
+                    break
+    def exec_one(j: Job, stream=None) -> None:
+        try:
+            run_job(j, root, tmp_parent, stream=stream)
+        except BaseException as e:
+            j.ok, j.output = False, j.output + "ci-run: %s: %r\n" % (j.key, e)
+            return
+        if j.cache_key and j.ok and j.saw:
+            dst = cache_dir / ("%s.%d.json" % (j.cache_key, os.getuid()))
+            tmp = dst.with_suffix(".tmp%d.%d" % (os.getpid(), threading.get_ident()))
+            try:
+                rec = {"job": j.key, "seconds": round(j.seconds, 2), "at": int(time.time()), "saw": {away(k): away(v) for k, v in j.saw.items()}}
+                tmp.write_text(json.dumps([rec] + [r for r in passes(cache_dir, j, os.getuid()) if r["saw"] != rec["saw"]][:KEEP_PASSES - 1]))
+                os.replace(tmp, dst)
+            except OSError as e:
+                emit("ci-run: cache write skipped for %s: %s\n" % (j.key, e))
+    def finish(j: Job, streamed: bool = False) -> None:
+        if not streamed and j.header is not None:
+            emit("\n== %s\n" % j.header)
+        if not streamed:
+            emit(j.output)
+        if j.cached:
+            emit("passed before, and none of the %d paths it read has changed\n" % len(j.saw))
+        if not j.ok and j.fail_msg:
+            emit(j.fail_msg + "\n")
+    todo, t0 = [j for j in jobs if not j.cached and j.cmd is not None], time.monotonic()
+    try:
+        if jobs_n == 1:
+            for j in jobs:
+                if j.header is not None:
+                    emit("\n== %s\n" % j.header)
+                if j in todo:
+                    exec_one(j, emit)
+                else:
+                    emit(j.output)
+                finish(j, streamed=True)
+        else:
+            with ThreadPoolExecutor(max_workers=jobs_n) as pool:
+                futs = {id(j): pool.submit(exec_one, j) for j in start_order(todo)}
+                try:
+                    for j in jobs:
+                        if id(j) in futs:
+                            futs[id(j)].result()
+                        finish(j)
+                except BaseException:   # also when nobody reads our output any more
+                    kill_all()
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+    except KeyboardInterrupt:
+        kill_all()
+        emit("\nci-run: interrupted\n")
+        return 130
+    reds = [j for j in jobs if j.known_red is not None]
+    for j in reds:
+        judge_known_red(j)
+    red_still = [j for j in reds if not j.red["green"]]
+    red_fixed = [j.suite for j in reds if j.red["green"]]
+    failed = [j.key for j in jobs if j.known_red is None and not j.ok]
+    emit("\n== summary\n")
+    if not inv_job.ok:
+        emit("INVENTORY: %d problem(s), see the test inventory section; `bin/ci-run --inventory` lists them\n" % len(problems))
+    if inv["host_only"] or inv["excluded"]:
+        emit("NOT RUN BY ci-run (owned, reasons in %s): %d host-only, %d excluded\n" % (INVENTORY, len(inv["host_only"]), len(inv["excluded"])))
+    if red_still:
+        emit("KNOWN RED (red on main, pinned cases not gating):\n")
+        for j in red_still:
+            emit("  %s [%s]: %s\n" % (j.suite, j.known_red.get("owner", "?"), ", ".join(sorted(j.red["failing"])) or "-"))
+        if on_ci:
+            emit("::warning title=Known-red suites:: %s are failing on main; their pinned cases do NOT gate. Fix them, then delete them from known_red in %s.\n" % (" ".join(j.suite for j in red_still), INVENTORY))
+    for j in [j for j in red_still if j.red["new"]]:
+        emit("NEW FAILURE in known-red %s (gating; the pinned list never grows): %s\n" % (j.suite, ", ".join(sorted(j.red["new"]))))
+        failed.append(j.suite + " (new failure)")
+    for j in [j for j in red_still if j.red["fixed"]]:
+        emit("NOW PASSING but still pinned in known-red %s: %s -- delete from its `failing` list in %s\n" % (j.suite, ", ".join(sorted(j.red["fixed"])), INVENTORY))
+    if red_fixed:
+        emit("NOW GREEN but still in known_red: %s -- delete from known_red in %s\n" % (" ".join(red_fixed), INVENTORY))
+    if failed:
+        emit("FAILED (%d): %s\n" % (len(failed), " ".join(failed)))
+    fail = int(bool(failed or red_fixed or any(j.red["fixed"] for j in red_still)))
+    ran = sorted((j for j in todo if j.ok is not None), key=lambda j: -j.seconds)
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    emit("wall %.1fs, processor %.0fs, jobs %d, ran %d, cached %d; slowest: %s\n" % (
+        time.monotonic() - t0, used.ru_utime + used.ru_stime, jobs_n, len(ran), sum(1 for j in jobs if j.cached), ", ".join("%s %.1fs" % (j.key, j.seconds) for j in ran[:5])))
+    for j in ran:
+        if j.why:
+            emit("runs every time: %s %.1fs, %s\n" % (j.key, j.seconds, j.why))
+    emit("CI PASS\n" if fail == 0 else "CI FAIL\n")
+    return fail
+
+if __name__ == "__main__":
+    if os.getenv("GITHUB_ACTIONS"):
+        stop_when_orphaned()
+    sys.exit(main())

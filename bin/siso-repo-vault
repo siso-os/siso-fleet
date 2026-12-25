@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""siso-repo-vault: retire a GitHub repo with zero loss.
+
+  bundle  OWNER/NAME... [--store vault|DIR] [--reason TEXT]   mirror -> bundle -> verify -> catalogue row
+  check   OWNER/NAME                                         exit 0 when 2 verified copies on 2 hosts exist
+  queue   [--json]                                           repos that may be deleted, with bytes
+  restore OWNER/NAME DEST [--host H]                         git clone from a stored bundle
+  delete  OWNER/NAME... --yes                                refuses unless `check` passes, the estate map says
+                                                             DELETE-AFTER-BUNDLE, GitHub still matches the copies
+                                                             (ref count, no push since), the Vault sha256 holds and gh
+                                                             has delete_repo; a deletion is a catalogue row
+
+`--store vault` runs every git step over `ssh localhost` on /Volumes/SISO-STORAGE-VAULT (agent shells lack TCC
+access; sshd has it), so no bulk bytes land on the Mini SSD. `--store DIR` writes locally (the off-Mini copy).
+A copy is verified when `git bundle verify` passes and the bundle's ref names equal `git ls-remote` (peeled
+entries dropped). Release assets, LFS and the wiki are recorded; a repo with unmirrored asset bytes or LFS is
+KEEP-ARCHIVED and never enters the queue. Issues and PRs (with comments) are exported as JSON beside the bundle.
+Catalogue: steps/repo-map/repo-vault.jsonl, one append-only line per copy; an off-Mini host appends to its own
+repo-vault.<host>.jsonl beside it (SISO_REPO_VAULT_CATALOGUE) and both are read together. Host `github` is a private
+release (store `github:OWNER/REPO@TAG`): restore uses a copy on this machine first, else downloads that one.
+"""
+import argparse, hashlib, json, os, socket, subprocess, sys, tempfile, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT) + "/tools")
+from control_plane.overlay import load_overlay_json  # noqa: E402
+CATALOGUE = Path(os.environ.get("SISO_REPO_VAULT_CATALOGUE", ROOT / "steps/repo-map/repo-vault.jsonl"))
+VAULT = "/Volumes/SISO-STORAGE-VAULT/cold-storage/github-bundles"
+HOST = os.environ.get("SISO_REPO_VAULT_HOST") or socket.gethostname().split(".")[0].lower()
+
+# Runs on the store host. Args: repo store. Prints one JSON line.
+REMOTE = r'''set -uo pipefail
+R="$1"; S="$2"; O="${R%%/*}"; N="${R##*/}"; U="https://github.com/$R.git"; T="$S/_tmp/$O/$N.git"; B="$S/$O/$N.bundle"
+mkdir -p "$S/$O" "$S/_tmp/$O" || { echo '{"error":"mkdir denied"}'; exit 2; }
+rm -rf "$T"; trap 'rm -rf "$T" "$T.wiki"' EXIT
+LS=$(git ls-remote "$U" 2>/dev/null) || { echo '{"error":"ls-remote failed"}'; exit 3; }
+WANT=$(printf '%s\n' "$LS" | awk 'NF && $2 !~ /\^\{\}$/ {print $2}' | sort)
+NREM=$(printf '%s\n' "$WANT" | grep -c . || true)
+if [ "$NREM" = 0 ]; then echo "{\"empty\":true,\"refs\":0,\"ls_remote_refs\":0,\"bundle\":null,\"bytes\":0,\"sha256\":null,\"verify\":\"empty\"}"; exit 0; fi
+git clone -q --mirror "$U" "$T" 2>/dev/null || { echo '{"error":"clone failed"}'; exit 4; }
+git -C "$T" bundle create -q "$B.part" --all 2>/dev/null && mv "$B.part" "$B" || { echo '{"error":"bundle create failed"}'; exit 5; }
+git -C "$T" bundle verify -q "$B" >/dev/null 2>&1 && V=ok || V=FAILED
+GOT=$(git bundle list-heads "$B" | awk '{print $2}' | sort -u)
+MISS=$(comm -23 <(printf '%s\n' "$WANT" | grep -v '^HEAD$') <(printf '%s\n' "$GOT") | grep -c . || true)
+LFS=$(git -C "$T" grep -l "filter=lfs" HEAD -- .gitattributes '*/.gitattributes' 2>/dev/null | grep -c . || true)
+W=null; if git ls-remote "https://github.com/$R.wiki.git" >/dev/null 2>&1 && git clone -q --mirror "https://github.com/$R.wiki.git" "$T.wiki" 2>/dev/null \
+  && git -C "$T.wiki" bundle create -q "$S/$O/$N.wiki.bundle" --all 2>/dev/null; then W="\"$S/$O/$N.wiki.bundle\""; fi
+SZ=$(stat -c %s "$B" 2>/dev/null || stat -f %z "$B"); SHA=$(shasum -a 256 "$B" | cut -d' ' -f1)
+echo "{\"empty\":false,\"refs\":$(printf '%s\n' "$GOT" | grep -c .),\"ls_remote_refs\":$NREM,\"missing_refs\":$MISS,\"bundle\":\"$B\",\"bytes\":$SZ,\"sha256\":\"$SHA\",\"verify\":\"$V\",\"lfs\":$LFS,\"wiki_bundle\":$W}"
+'''
+
+
+def sh(args, inp=None, check=False):
+    env = dict(os.environ, GIT_PAGER="cat", PAGER="cat", LESS="-FRX")
+    kw = {"capture_output": True, "text": True, "env": env}
+    if inp is None:
+        kw["stdin"] = subprocess.DEVNULL
+    else:
+        kw["input"] = inp
+    p = subprocess.run(args, **kw)
+    if check and p.returncode:
+        sys.exit(f"{' '.join(args[:3])}: {p.stderr.strip()[:300]}")
+    return p
+
+
+def on_store(store, script, *args):
+    if store == "vault":
+        # Preserves stdin: remote script/sidecar content goes over stdin.
+        return sh(["ssh", "-T", "-o", "BatchMode=yes", "localhost",
+                   "export GIT_PAGER=cat PAGER=cat LESS=-FRX; bash -s -- " + " ".join(
+                       "'" + str(a).replace("'", "'\\''") + "'" for a in args)], inp=script)
+    return sh(["bash", "-s", "--", *args], inp=script)
+
+
+def store_path(store):
+    return VAULT if store == "vault" else str(Path(store).expanduser().resolve())
+
+
+def gh_json(path):
+    p = sh(["gh", "api", "--paginate", "--slurp", path])
+    if p.returncode:
+        return None
+    return [x for page in json.loads(p.stdout or "[]") for x in (page if isinstance(page, list) else [page])]
+
+
+def rows():
+    files = [CATALOGUE, *sorted(CATALOGUE.parent.glob(CATALOGUE.stem + ".*.jsonl"))]  # + one file per other host
+    return [json.loads(l) for f in files if f.exists() for l in f.read_text().splitlines() if l.strip()]
+
+
+def bundle(repo, store, reason):
+    meta = json.loads(sh(["gh", "api", f"repos/{repo}"], check=True).stdout)
+    out = on_store(store, REMOTE, repo, store_path(store))
+    try:
+        res = json.loads(out.stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        res = {"error": (out.stderr or "no output").strip()[:200]}
+    rel = gh_json(f"repos/{repo}/releases?per_page=100") or []
+    assets = sum(a.get("size", 0) for r in rel for a in r.get("assets", []))
+    issues = gh_json(f"repos/{repo}/issues?state=all&per_page=100") or []
+    comments = gh_json(f"repos/{repo}/issues/comments?per_page=100") if issues else []
+    side = json.dumps({"repo": meta, "releases": rel, "issues": issues, "comments": comments or []}, sort_keys=True)
+    dest = f"{store_path(store)}/{repo}.github.json"
+    w = on_store(store, 'cat > "$1"', dest) if store == "vault" else None
+    if store != "vault":
+        Path(dest).write_text(side)
+    side_ok = store != "vault" or (w and w.returncode == 0)
+    ok = (not res.get("error")) and res.get("verify") in ("ok", "empty") and res.get("missing_refs", 0) == 0 \
+        and res.get("refs", 0) >= res.get("ls_remote_refs", 0) - 1 and side_ok
+    keep = assets > 0 or res.get("lfs", 0) > 0
+    row = {"repo": repo, "host": HOST, "store": store_path(store), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           **res, "github_kib": meta.get("size"), "archived": meta.get("archived"), "private": meta.get("private"),
+           "release_asset_bytes": assets, "issues": len(issues), "sidecar": dest,
+           "sidecar_sha256": hashlib.sha256(side.encode()).hexdigest(), "verified": bool(ok),
+           "disposition": "KEEP-ARCHIVED" if keep else "DELETE-AFTER-BUNDLE", "reason": reason,
+           "restore": f"git clone {res.get('bundle')} {repo.split('/')[1]} && gh repo create {repo} --private --source {repo.split('/')[1]} --push"
+           if res.get("bundle") else f"gh repo create {repo} --private  # empty repo"}
+    CATALOGUE.parent.mkdir(parents=True, exist_ok=True)
+    with CATALOGUE.open("a") as f:
+        f.write(json.dumps(row, sort_keys=True) + "\n")
+    print(f"{'OK ' if ok else 'BAD'} {repo} host={HOST} refs={res.get('refs')}/{res.get('ls_remote_refs')} "
+          f"bytes={res.get('bytes')} assets={assets} {row['disposition']} {res.get('error', '')}")
+    return ok
+
+
+TENANTS = tuple(load_overlay_json("factory/overlay/bin-siso-repo-vault.json", {}).get("never_touch", ()))
+NEVER = ("/siso-held-backups", "/siso-asset-bank", "/siso-data-credentials", *TENANTS)
+
+
+def map_disposition(repo):
+    import csv
+    homes = ROOT / "steps/repo-map/repo-homes.tsv"
+    for r in csv.DictReader(open(homes), delimiter="\t") if homes.exists() else []:
+        if f"{r['org']}/{r['repo']}".lower() == repo.lower():
+            return r.get("disposition") or ""
+    return ""
+
+
+def deleted():
+    return {r["repo"] for r in rows() if r.get("event") == "deleted"}
+
+
+def still_matches(repo, good):
+    """At delete time GitHub must still be what the copies hold, and the Vault bundle must still be intact."""
+    ls = sh(["git", "ls-remote", f"https://github.com/{repo}.git"])
+    if ls.returncode:
+        return "ls-remote failed"
+    n = sum(1 for l in ls.stdout.splitlines() if "\t" in l and not l.split("\t")[1].endswith("^{}"))
+    if any(g.get("ls_remote_refs") != n for g in good):
+        return f"GitHub has {n} refs now; copies recorded {sorted({g.get('ls_remote_refs') for g in good})}"
+    meta = (gh_json(f"repos/{repo}") or [{}])[0]
+    if (meta.get("pushed_at") or "") > min(g["at"] for g in good):
+        return f"pushed at {meta.get('pushed_at')}, after the oldest copy"
+    for g in good:
+        if g.get("store") == VAULT and g.get("bundle"):
+            p = sh(["ssh", "-T", "-o", "BatchMode=yes", "localhost",
+                    f"export GIT_PAGER=cat PAGER=cat LESS=-FRX; shasum -a 256 '{g['bundle']}'"])
+            if (p.stdout.split(" ") or [""])[0] != g.get("sha256"):
+                return f"Vault bundle sha256 does not match the catalogue: {g['bundle']}"
+    return ""
+
+
+def status(repo):
+    good = [r for r in rows() if r["repo"] == repo and r.get("verified")]
+    hosts = {r["host"] for r in good}
+    keep = any(r.get("disposition") == "KEEP-ARCHIVED" for r in good)
+    shas = {r["sha256"] for r in good}
+    refs = {r.get("refs") for r in good}
+    # Two hosts, same ref count; bundles from independent clones may differ in pack bytes, so refs must agree.
+    return len(hosts) >= 2 and len(refs) == 1 and not keep, good, shas
+
+
+def restore_from_github(row, dest):
+    repo, tag = row["store"].removeprefix("github:").split("@")
+    with tempfile.TemporaryDirectory(dir=Path(dest).resolve().parent, prefix=".repo-vault-") as tmp:
+        sh(["gh", "release", "download", tag, "-R", repo, "-p", row["bundle"], "-D", tmp], check=True)
+        got = Path(tmp, row["bundle"])
+        with got.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != row["sha256"]:
+                sys.exit(f"refused: {row['bundle']} does not match its catalogue sha256")
+        p = sh(["git", "clone", "-q", str(got), dest])
+    print(p.stderr.strip() or f"restored {row['repo']} -> {dest} (from GitHub)")
+    return p.returncode
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    b = sp.add_parser("bundle"); b.add_argument("repos", nargs="+"); b.add_argument("--store", default="vault"); b.add_argument("--reason", default="")
+    c = sp.add_parser("check"); c.add_argument("repo")
+    q = sp.add_parser("queue"); q.add_argument("--json", action="store_true")
+    r = sp.add_parser("restore"); r.add_argument("repo"); r.add_argument("dest"); r.add_argument("--host", help="default: any copy this machine can open (a machine can be renamed)")
+    d = sp.add_parser("delete"); d.add_argument("repos", nargs="+"); d.add_argument("--yes", action="store_true")
+    a = ap.parse_args()
+    if a.cmd == "bundle":
+        bad = [x for x in a.repos if not bundle(x, a.store, a.reason)]
+        sys.exit(1 if bad else 0)
+    if a.cmd == "check":
+        ok, good, _ = status(a.repo)
+        print(f"{'READY' if ok else 'NOT READY'} {a.repo}: {len(good)} verified copies on {sorted({g['host'] for g in good})}")
+        sys.exit(0 if ok else 1)
+    if a.cmd == "queue":
+        q = []
+        for repo in sorted({r["repo"] for r in rows()} - deleted()):
+            ok, good, _ = status(repo)
+            if ok:
+                q.append({"repo": repo, "bytes": max(g.get("bytes") or 0 for g in good), "copies": [g["bundle"] or g["store"] for g in good]})
+        if a.json:
+            print(json.dumps(q, indent=1))
+        else:
+            print(f"{len(q)} repos ready to delete, {sum(x['bytes'] for x in q) / 2**30:.2f} GiB of bundles")
+        return
+    if a.cmd == "restore":
+        src = [r for r in rows() if r["repo"] == a.repo and r.get("verified") and r.get("bundle")
+               and (r["host"] == a.host if a.host else r["host"] in (HOST, "github") or os.path.exists(r["bundle"]))]
+        src.sort(key=lambda r: r["host"] != "github")   # the last one is used: a copy here before a download
+        if not src:
+            sys.exit(f"no verified bundle for {a.repo} on {a.host or HOST}")
+        if src[-1]["host"] == "github":
+            sys.exit(restore_from_github(src[-1], a.dest))
+        cmd = ["git", "clone", "-q", src[-1]["bundle"], a.dest]
+        p = sh(["ssh", "-T", "-o", "BatchMode=yes", "localhost",
+                "export GIT_PAGER=cat PAGER=cat LESS=-FRX; " + " ".join(cmd)]) if src[-1]["store"] == VAULT else sh(cmd)
+        print(p.stderr.strip() or f"restored {a.repo} -> {a.dest}"); sys.exit(p.returncode)
+    if a.cmd == "delete":
+        auth = sh(["gh", "auth", "status"])
+        if "delete_repo" not in auth.stdout + auth.stderr:
+            sys.exit("refused: gh token lacks delete_repo (run: gh auth refresh -h github.com -s delete_repo)")
+        failed = 0
+        for repo in a.repos:
+            ok, good, _ = status(repo)
+            why = ("never touched (tenant or held data)" if any(n in f"/{repo.lower()}" or repo.lower().startswith(n) for n in NEVER)
+                   else "this private checkout has no tenant list (bin-siso-repo-vault.json)" if not TENANTS and (ROOT / "factory/overlay").is_dir()
+                   else "already deleted" if repo in deleted()
+                   else "lacks 2 verified copies on 2 hosts (see `siso-repo-vault check`)" if not ok
+                   else f"the estate map says {map_disposition(repo) or 'nothing'}, not DELETE-AFTER-BUNDLE"
+                   if map_disposition(repo) != "DELETE-AFTER-BUNDLE" else still_matches(repo, good))
+            if why or not a.yes:
+                print(f"{'refused' if why else 'would delete'} {repo}: {why or 'pass --yes'}")
+                failed += bool(why)
+                continue
+            p = sh(["gh", "repo", "delete", repo, "--yes"])
+            gone = p.returncode == 0 and sh(["gh", "api", f"repos/{repo}"]).returncode != 0
+            if gone:
+                with CATALOGUE.open("a") as f:
+                    f.write(json.dumps({"repo": repo, "event": "deleted", "host": HOST, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                        "copies": sorted({g["bundle"] or g["store"] for g in good}),
+                                        "restore": good[-1].get("restore")}, sort_keys=True) + "\n")
+            print(f"{'deleted' if gone else 'FAILED'} {repo}" + ("" if gone else f": {(p.stderr or p.stdout).strip()[:200]}"))
+            failed += not gone
+        sys.exit(1 if failed else 0)
+
+if __name__ == "__main__":
+    main()

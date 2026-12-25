@@ -1,0 +1,1048 @@
+#!/usr/bin/env python3
+"""siso-runtime-sync: put merged siso-os tools on PATH (fleet-update's runtime step runs it).
+
+  siso-runtime-sync audit [--json] [--remote] [--home P] [--workspace P] [--projects P] [--source P]
+  siso-runtime-sync apply [--dry-run] [--json] [--backup-dir P] [--with-tf [--tf-rev SHA]] [same location flags]
+
+audit is read-only. It reports managed commands in ~/.local/bin that are missing, dangling or stale copies of
+siso-os main (SHA-256), wrappers that point at missing paths or into empty map folders, and the pinned Token
+Factory release, each with a severity (error, warn, info) and a repair.
+
+apply links checkout-backed tools, copies standalone tools from clean main, and installs a siso-map shim when the map is available.
+It backs up each overwrite with its restore command in MANIFEST.json. Plain apply is offline and leaves
+repositories, seat instruction files and credentials alone. With --with-tf, gh and node install a verified Token Factory release from
+main or --tf-rev, retaining the previous pin. Checkout drift under ~/Projects is fleet-update's (`projects`).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SCHEMA = "siso-runtime-sync/1"
+# Copy-installed tools without a PATH marker.
+STANDALONE_TOOLS = ("siso-brief", "siso-find", "siso-overlap", "siso-resume",
+                    "quiet-pass", "siso-runtime-sync")
+# `siso` lives in the siso repo. The Mini has its own wrapper, which runs the landed copy; other machines get a link.
+SISO_COMMAND = "siso/bin/siso"
+CHECKOUT_DATA = {"siso-capabilities": "capabilities.json"}
+# bin/siso-* entries that must never be linked from main, even if they import tools/. One reason each.
+EXCLUDE = {
+    "siso-desktop": "siso-desktop-release links it from a pinned, reviewed release, not from main",
+    "siso-desktop-release": "siso-desktop-release links itself from a pinned, reviewed release, not from main",
+    **dict.fromkeys(("siso-room", "siso-launch-preflight"),
+                    "siso-resource-deploy links it from siso-os-live (one writer, 17 Dec 2026), never from main"),
+    **dict.fromkeys(("siso-codegraph.py", "siso-codegraph-mcp.py"), "siso-codegraph runs it, from beside itself"),
+}
+WRAPPER_TOOLS = ("tf", "wg", "estate", "siso-task")
+SHIM = "siso-map"
+# Values of one fleet only, read from the checkout the tools come from, since an installed copy of this script has none
+# beside it: `tool_dirs`, more folders of tools, and `private_segments`, more folder names audits stay out of.
+OVERLAY = "factory/overlay/bin-siso-runtime-sync.json"
+OVERLAY_OFF = {"", "0", "false", "none", "off", "/dev/null"}
+# Only binary is checked; the others stay accepted by --skip for callers written before 22 Dec 2026.
+CATEGORIES = ("binary", "rules", "checkout", "daemon", "disk")
+MARKER = ".installed-by-siso-os"
+SHIM_TAG = "# siso-runtime-sync: siso-map shim"
+SOURCE_REMOTE = re.compile(r"[/:]sisodias/(siso-omarchy|siso-os)(\.git)?/?$")
+TF_REMOTE = os.environ.get("SISO_TF_REMOTE", "https://github.com/sisodias/siso-token-factory.git")
+TF_REPO = "sisodias/siso-token-factory"
+TF_INSTALLER = "bin/tf-install-agent.ts"
+SHA40 = re.compile(r"[0-9a-f]{40}")
+# A bin/ entry that puts the checkout's tools/ package on sys.path only runs from inside the checkout.
+CHECKOUT_IMPORT = re.compile(r"(?:sys\.path\.insert\([^\n]*['\"]tools['\"]|^\s*from\s+tools\.)", re.M)
+# Any other bin/ entry that belongs on PATH says so on a line of its own in its first 8 KB: a comment reading
+# `siso-runtime-sync: link` (it reads or runs files beside it in the checkout, like bin/factory) or
+# `siso-runtime-sync: copy` (self-contained, copy-installed like STANDALONE_TOOLS). The same mark works in the overlay's
+# `tool_dirs`. bin/tests/test_kit_commands.py fails when the kit names a command of ours without one. Unmarked repo scripts
+# stay off PATH on purpose: bin/ci-run from PATH would test the canonical checkout, not the worktree an agent is in.
+PATH_MARK = re.compile(r"^(?:#|//)[ \t]*siso-runtime-sync:[ \t]*(link|copy)\b", re.M)
+SEVERITY_ORDER = {"error": 0, "warn": 1, "info": 2}
+# Never inspect these, even if a wrapper mentions them.
+PRIVATE_SEGMENTS = (".credentials", "personal", ".snapshots")
+# An absolute or home path that starts a token (not the tail of a URL or a relative path like a/b).
+HOME_PATH = re.compile(r"(?<![\w/:.~$}])(?:\$\{HOME\}|\$HOME|~)?/[\w.@+-][^\s\"'`;|&)(<>:*{}$,]*")
+
+
+# ---------- small helpers ----------
+
+def sha256(path: Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def git(repo: Path, *args: str, timeout: float = 5.0) -> str | None:
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0",
+               GIT_PAGER="cat", PAGER="cat", LESS="-FRX", LC_ALL="C")
+    try:
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                           timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def run(argv: list, **kw) -> subprocess.CompletedProcess:
+    """The one place --with-tf starts a process (tests replace it, so they make no network calls)."""
+    env = dict(os.environ if kw.get("env") is None else kw["env"])
+    env.update(GIT_PAGER="cat", PAGER="cat", LESS="-FRX")
+    kw["env"] = env
+    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, **kw)
+
+
+def which(cmd: str) -> str | None:
+    return shutil.which(cmd)
+
+
+def overlay(repo: Path | None) -> dict:
+    """The private overlay of this checkout, or of SISO_OVERLAY (a file, a folder of overlay files or a checkout; 0 or none
+    switches it off). {} when there is none; a file that is there but cannot be used is an error, never taken for no file."""
+    chosen = os.environ.get("SISO_OVERLAY")
+    if chosen is None:
+        places = [repo / OVERLAY] if repo else []
+    elif chosen.strip().lower() in OVERLAY_OFF:
+        places = []
+    else:
+        at = Path(chosen.strip()).expanduser()
+        places = [at, at / OVERLAY, at / Path(OVERLAY).name]
+    path = next((p for p in places if p.is_file()), None)
+    if path is None:
+        return {}
+    try:
+        found = json.loads(path.read_text("utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(found, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    return found
+
+
+def tool_dirs(repo: Path | None) -> tuple:
+    """The folders of a checkout that hold managed tools: bin/, then the overlay's own."""
+    return ("bin", *overlay(repo).get("tool_dirs", ()))
+
+
+def _head(src: Path) -> str:
+    try:
+        return src.read_text(errors="replace")[:8192]
+    except OSError:
+        return ""
+
+
+def path_mark(src: Path) -> str | None:
+    """'link' or 'copy' when a bin/ entry declares itself for PATH, else None."""
+    m = PATH_MARK.search(_head(src))
+    return m.group(1) if m else None
+
+
+def needs_checkout(src: Path) -> bool:
+    text = _head(src)
+    if src.name in CHECKOUT_DATA or CHECKOUT_IMPORT.search(text):
+        return True
+    m = PATH_MARK.search(text)
+    return bool(m and m.group(1) == "link")
+
+
+def tools_backed(bin_dir: Path) -> tuple:
+    """Every bin/siso-* that depends on files in its checkout."""
+    try:
+        entries = sorted(bin_dir.glob("siso-*"))
+    except OSError:
+        return ()
+    return tuple(f.name for f in entries if f.name not in EXCLUDE and f.is_file() and needs_checkout(f))
+
+
+def marked_tools(bin_dir: Path) -> tuple:
+    """Every bin/ file, whatever its name, that declares itself for PATH with a siso-runtime-sync mark."""
+    try:
+        entries = sorted(bin_dir.iterdir())
+    except OSError:
+        return ()
+    return tuple(f.name for f in entries
+                 if f.name not in EXCLUDE and f.is_file() and not f.is_symlink() and path_mark(f))
+
+
+def tool_source(repo: Path, name: str) -> Path:
+    """Where a managed tool lives in the checkout: the first of tool_dirs that has it, else bin/."""
+    return next((p for p in (repo / d / name for d in tool_dirs(repo)) if p.is_file()), repo / "bin" / name)
+
+
+def managed_tools(repo: Path | None) -> tuple:
+    """Managed tools include declared commands and eligible entries discovered in the checkout."""
+    out = [n for n in STANDALONE_TOOLS if n not in EXCLUDE]
+    if repo:
+        for n in (*tools_backed(repo / "bin"), *(n for d in tool_dirs(repo) for n in marked_tools(repo / d))):
+            if n not in out:
+                out.append(n)
+    return tuple(out)
+
+
+# Preserve the importable tool set. Audits derive it from the canonical checkout (Env.tools).
+_HERE = Path(__file__).resolve().parent.parent
+SISO_OS_TOOLS = managed_tools(_HERE if (_HERE / "tools").is_dir() else None)
+
+
+def is_private(path: Path, repo: Path | None) -> bool:
+    return any(seg in path.parts for seg in (*PRIVATE_SEGMENTS, *overlay(repo).get("private_segments", ())))
+
+
+def dir_empty(path: Path) -> bool:
+    try:
+        return path.is_dir() and not any(path.iterdir())
+    except OSError:
+        return False
+
+
+def nearest_existing(path: Path) -> Path | None:
+    for p in (path, *path.parents):
+        if os.path.lexists(p):
+            return p
+    return None
+
+
+class Env:
+    def __init__(self, home: Path, workspace: Path, projects: Path, source: Path | None = None,
+                 remote: bool = False, skip: tuple = (), real_home: Path | None = None):
+        self.home, self.workspace, self.projects = home, workspace, projects
+        self.bin = home / ".local" / "bin"
+        self.share = home / ".local" / "share"
+        self.remote, self.skip = remote, set(skip)
+        self.real_home = real_home or Path.home()
+        self._source = source
+        self._source_state = None
+        self._tools = None
+
+    def tools(self) -> tuple:
+        """The managed siso-os tools, derived from the canonical checkout's bin/ (SISO_OS_TOOLS without one)."""
+        if self._tools is None:
+            st = self.source()
+            self._tools = managed_tools(st["path"]) if st["path"] else SISO_OS_TOOLS
+        return self._tools
+
+    def show(self, path) -> str:
+        p = str(path)
+        h = str(self.home)
+        return "~" + p[len(h):] if p == h or p.startswith(h + "/") else p
+
+    def expand(self, raw: str) -> Path:
+        for pre in ("${HOME}", "$HOME", "~"):
+            if raw == pre or raw.startswith(pre + "/"):
+                return Path(str(self.home) + raw[len(pre):])
+        return Path(raw)
+
+    def on_path(self, cmd: str) -> Path | None:
+        """Look a command up the way an agent shell would, with the real home swapped for --home."""
+        local = self.bin / cmd
+        if local.exists() and os.access(local, os.X_OK):
+            return local
+        dirs = []
+        for d in os.environ.get("PATH", "").split(os.pathsep):
+            if not d:
+                continue
+            if self.home != self.real_home and (d == str(self.real_home) or d.startswith(str(self.real_home) + "/")):
+                continue  # under --home, the real home's tools must not count
+            dirs.append(d)
+        found = shutil.which(cmd, path=os.pathsep.join(dirs))
+        return Path(found) if found else None
+
+    # ---- canonical siso-os checkout ----
+    def source(self) -> dict:
+        if self._source_state is not None:
+            return self._source_state
+        candidates = [self._source] if self._source else [
+            *(self.workspace / "_data" / "worktrees" / n / "main" for n in ("siso-os", "siso-omarchy")),
+            self.share / "siso-os-live",
+            *(self.projects / n for n in ("siso-os", "siso-omarchy"))]
+        state = {
+            "path": None, "head": None, "branch": None, "effective_branch": None, "origin_main": None,
+            "ahead": None, "behind": None, "verified": False, "why": "no siso-os checkout found",
+            "dirty": set(),
+            "drift": {"status": "missing", "ahead": None, "behind": None, "dirty_count": 0,
+                      "off_main": False, "reasons": ["no-checkout"]},
+        }
+        first = None
+        for cand in candidates:
+            if not cand or not (cand / "bin").is_dir():
+                continue
+            url = git(cand, "config", "--get", "remote.origin.url") or ""
+            if not self._source and not SOURCE_REMOTE.search(url):
+                continue
+            head = git(cand, "rev-parse", "HEAD")
+            branch = git(cand, "rev-parse", "--abbrev-ref", "HEAD")
+            effective_branch = "(detached)" if branch == "HEAD" else branch
+            upstream = git(cand, "rev-parse", "-q", "--verify", "refs/remotes/origin/main")
+            ahead, behind = None, None
+            if head and upstream:
+                counts = git(cand, "rev-list", "--left-right", "--count", f"HEAD...{upstream}")
+                if counts and len(counts.split()) == 2:
+                    ahead, behind = (int(x) for x in counts.split())
+            status_out = git(cand, "status", "--porcelain")
+            dirty_paths = set()
+            if status_out is not None:
+                for line in status_out.splitlines():
+                    if not line.strip():
+                        continue
+                    rel = line.split(None, 1)[-1]
+                    if " -> " in rel:
+                        rel = rel.split(" -> ", 1)[1]
+                    dirty_paths.add(rel.strip().strip('"'))
+            off_main = branch not in ("main", "HEAD")
+            drift_reasons = []
+            if status_out is None:
+                drift_reasons.append("status-failed")
+            if off_main:
+                drift_reasons.append(f"branch:{effective_branch or 'unknown'}")
+            if not upstream:
+                drift_reasons.append("missing:origin/main")
+            else:
+                if ahead:
+                    drift_reasons.append(f"ahead:{ahead}")
+                if behind:
+                    drift_reasons.append(f"behind:{behind}")
+                if head != upstream and not ahead and not behind:
+                    drift_reasons.append("head-mismatch")
+            if dirty_paths:
+                drift_reasons.append(f"dirty:{len(dirty_paths)}")
+            drift = {
+                "status": "clean" if not drift_reasons else "drifted",
+                "ahead": ahead,
+                "behind": behind,
+                "dirty_count": len(dirty_paths),
+                "off_main": off_main,
+                "reasons": drift_reasons,
+            }
+            cand_state = {
+                "path": cand.resolve(), "head": head, "branch": branch, "effective_branch": effective_branch,
+                "origin_main": upstream, "ahead": ahead, "behind": behind,
+                "verified": False, "dirty": dirty_paths, "drift": drift,
+            }
+            if status_out is None:
+                cand_state["why"] = "git status failed"
+            elif off_main:
+                cand_state["why"] = f"checkout is on {branch}, not main"
+            elif not upstream or head != upstream:
+                if upstream and (ahead is not None or behind is not None):
+                    cand_state["why"] = (
+                        f"HEAD is not origin/main ({ahead or 0} ahead, {behind or 0} behind; pull --ff-only first)"
+                    )
+                else:
+                    cand_state["why"] = "HEAD is not origin/main (pull --ff-only first)"
+            elif dirty_paths:
+                n_dirty = len(dirty_paths)
+                cand_state["why"] = (
+                    f"dirty checkout refused as release source ({n_dirty} dirty path{'s' if n_dirty != 1 else ''})"
+                )
+            else:
+                cand_state["verified"] = True
+                cand_state["why"] = "clean main at origin/main" if branch == "main" else "clean detached HEAD at origin/main"
+            if cand_state["verified"]:
+                state = cand_state
+                break
+            if first is None:
+                first = cand_state
+        else:
+            if first is not None:
+                state = first
+        self._source_state = state
+        return state
+
+
+class Item(dict):
+    """One drift finding. Plain dict so --json is stable; `action` stays private to apply."""
+
+    def __init__(self, id, category, severity, subject, message, repair, auto_fix=False, detail=None, action=None):
+        super().__init__(id=id, category=category, severity=severity, subject=subject, message=message,
+                         repair=repair, auto_fix=auto_fix)
+        if detail:
+            self["detail"] = detail
+        self.action = action
+
+
+# ---------- binary drift ----------
+
+def managed_copy_root(real: Path, env: Env, name: str) -> Path | None:
+    """~/.local/share/<name> when real is <that>/scripts/<name> and the folder carries the siso-os marker."""
+    root = env.share / name
+    try:
+        if real.parent == (root / "scripts").resolve() and real.name == name and (root / MARKER).is_file():
+            return root
+    except OSError:
+        pass
+    return None
+
+
+def wrapper_paths(text: str, env: Env):
+    """(path, is_exec_target) for every home or system path a small shell wrapper uses (PATH= lines skipped)."""
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or re.search(r"\bPATH=", s):
+            continue
+        for m in HOME_PATH.finditer(s):
+            raw = m.group(0).rstrip(".,}")
+            if raw in ("~", "$HOME", "${HOME}") or raw.count("/") < 2:
+                continue
+            yield env.expand(raw), s.startswith("exec")
+
+
+def audit_wrapper(name: str, live: Path, env: Env, items: list):
+    try:
+        if live.stat().st_size > 16384:
+            return
+        text = live.read_text(errors="replace")
+    except OSError:
+        return
+    if not text.startswith("#!"):
+        return
+    seen = set()
+    for path, is_exec in wrapper_paths(text, env):
+        if path in seen or is_private(path, env.source()["path"]):
+            continue
+        seen.add(path)
+        if path.exists():
+            if path.is_dir() and dir_empty(path):
+                items.append(Item(f"bin.wrapper-empty.{name}", "binary", "error", env.show(live),
+                                  f"wrapper points into empty folder {env.show(path)}",
+                                  "check out the repo on this machine or repoint the wrapper", detail={"path": str(path)}))
+            continue
+        anc = nearest_existing(path.parent)
+        if anc is not None and anc.is_dir() and dir_empty(anc):
+            items.append(Item(f"bin.wrapper-empty.{name}", "binary", "error", env.show(live),
+                              f"wrapper uses {env.show(path)}, inside empty map folder {env.show(anc)} "
+                              "(repo not checked out here)",
+                              "point the wrapper at a live location or check the repo out",
+                              detail={"path": str(path), "empty_ancestor": str(anc)}))
+        else:
+            items.append(Item(f"bin.wrapper-missing.{name}", "binary", "error" if is_exec else "warn", env.show(live),
+                              f"wrapper {'execs' if is_exec else 'uses'} missing path {env.show(path)}",
+                              "repoint the wrapper or restore the target", detail={"path": str(path)}))
+
+
+def audit_tf(live: Path, env: Env, items: list):
+    try:
+        real = live.resolve()
+    except OSError:
+        return
+    pinned = next((p.name for p in real.parents if re.fullmatch(r"[0-9a-f]{40}", p.name)), None)
+    if not pinned:
+        return
+    main_sha, where = None, None
+    for cand in (env.workspace / "_data" / "worktrees" / "siso-token-factory" / "main",
+                 env.projects / "siso-token-factory", env.workspace / "SISO_Agents" / "siso-token-factory"):
+        sha = git(cand, "rev-parse", "-q", "--verify", "refs/remotes/origin/main") if (cand / ".git").exists() else None
+        if sha:
+            main_sha, where = sha, env.show(cand)
+            break
+    if not main_sha and env.remote:
+        out = git(env.home, "ls-remote", TF_REMOTE, "refs/heads/main", timeout=6)
+        if out:
+            main_sha, where = out.split()[0], "ls-remote"
+    if not main_sha:
+        items.append(Item("bin.tf-unchecked", "binary", "info", env.show(live),
+                          f"tf release pinned at {pinned[:12]}; no local siso-token-factory checkout to compare",
+                          "rerun with --remote to compare against GitHub main", detail={"pinned": pinned}))
+    elif main_sha != pinned:
+        items.append(Item("bin.tf-pinned", "binary", "warn", env.show(live),
+                          f"tf release pinned at {pinned[:12]}, siso-token-factory main is {main_sha[:12]} ({where})",
+                          "siso-runtime-sync apply --with-tf (verified installer from siso-token-factory main)",
+                          detail={"pinned": pinned, "main": main_sha, "compared_with": where}))
+
+
+def plan_install(name: str, src: Path, env: Env, old_link: str | None = None) -> dict:
+    return {"kind": "install", "name": name, "src": str(src), "live": str(env.bin / name),
+            "dest": str(env.share / name / "scripts" / name), "old_link": old_link}
+
+
+def plan_link(name: str, src: Path, env: Env, old_link: str | None = None, expect: str | None = None) -> dict:
+    return {"kind": "link", "name": name, "live": str(env.bin / name), "target": str(src), "old_link": old_link,
+            "expect": expect}
+
+
+def audit_linked_tool(name: str, live: Path, src: Path, env: Env, items: list, verified: bool, why: str):
+    """Checkout-backed tools must resolve to the canonical bin/."""
+    real = live.resolve()
+    if real == src.resolve():
+        return
+    detail = {"live": str(real), "source": str(src)}
+    action, repair = None, f"source not promotable: {why}"
+    if not live.is_symlink():
+        msg = "plain copy, which cannot access its checkout dependencies"
+        if verified:
+            action, repair = plan_link(name, src, env, expect=sha256(live)), "siso-runtime-sync apply"
+    else:
+        managed = managed_copy_root(real, env, name)
+        msg = (f"managed copy at {env.show(real)} cannot access its checkout dependencies" if managed
+               else f"linked into another checkout ({env.show(real)})")
+        if verified and (managed or git(real.parent, "rev-parse", "--show-toplevel")):
+            action, repair = plan_link(name, src, env, old_link=os.readlink(live)), "siso-runtime-sync apply"
+        elif verified:
+            repair = "unmanaged link target: relink by hand to the canonical checkout"
+    items.append(Item(f"bin.stale.{name}", "binary", "error", env.show(live), msg, repair,
+                      auto_fix=action is not None, detail=detail, action=action))
+
+
+def audit_siso_os_tool(name: str, env: Env, items: list):
+    live = env.bin / name
+    st = env.source()
+    src = tool_source(st["path"], name) if st["path"] else None
+    has_src = bool(src and src.is_file() and not src.is_symlink())
+    verified = has_src and st["verified"] and str(src.relative_to(st["path"])) not in st["dirty"]
+    linked = has_src and needs_checkout(src)
+    if has_src and name in CHECKOUT_DATA:
+        rel = CHECKOUT_DATA[name]
+        data = st["path"] / rel
+        if (data.is_symlink() or not data.is_file() or not os.access(data, os.R_OK)
+                or not git(st["path"], "ls-files", "--", rel)):
+            items.append(Item(f"bin.missing-data.{name}", "binary", "error", env.show(live),
+                              f"canonical checkout lacks readable tracked {rel}",
+                              "restore the data file from the reviewed release"))
+            return
+    if linked:  # the link runs the checkout's tools/ too, so that must be clean as well
+        verified = verified and not any(d == "tools" or d.startswith("tools/") for d in st["dirty"])
+    sev_missing = "warn"
+    why = st.get("why", "")
+    if linked and not os.path.lexists(live):
+        items.append(Item(f"bin.missing.{name}", "binary", sev_missing, env.show(live),
+                          f"missing; on siso-os main ({env.show(src)}), linked because it runs from the checkout",
+                          "siso-runtime-sync apply" if verified else f"source not promotable: {why}",
+                          auto_fix=verified, action=plan_link(name, src, env) if verified else None))
+        return
+    if linked and live.is_symlink() and not live.exists():
+        link = os.readlink(live)
+        items.append(Item(f"bin.dangling.{name}", "binary", "error", env.show(live), f"dangling link to {link}",
+                          "siso-runtime-sync apply" if verified else "relink by hand", auto_fix=verified,
+                          action=plan_link(name, src, env, old_link=link) if verified else None))
+        return
+    if linked:
+        audit_linked_tool(name, live, src, env, items, verified, why)
+        return
+    if not os.path.lexists(live):
+        if not has_src:
+            items.append(Item(f"bin.not-on-main.{name}", "binary", "info", env.show(live),
+                              "not installed and not on siso-os main yet", "merge it to siso-os main first"))
+            return
+        if (env.share / name).exists() and not (env.share / name / MARKER).is_file():
+            items.append(Item(f"bin.missing.{name}", "binary", sev_missing, env.show(live),
+                              f"missing; {env.show(env.share / name)} exists but is not siso-os managed",
+                              "move the unmanaged folder aside, then siso-runtime-sync apply"))
+            return
+        items.append(Item(f"bin.missing.{name}", "binary", sev_missing, env.show(live),
+                          f"missing; on siso-os main ({env.show(src)})",
+                          "siso-runtime-sync apply" if verified else f"source not promotable: {why}",
+                          auto_fix=verified, action=plan_install(name, src, env) if verified else None))
+        return
+    if live.is_symlink() and not live.exists():
+        link = os.readlink(live)
+        items.append(Item(f"bin.dangling.{name}", "binary", "error", env.show(live), f"dangling link to {link}",
+                          "siso-runtime-sync apply" if verified else "relink by hand",
+                          auto_fix=bool(verified), action=plan_install(name, src, env, old_link=link) if verified else None))
+        return
+    if not has_src:
+        return
+    real = live.resolve()
+    live_sha, src_sha = sha256(real), sha256(src)
+    if live_sha == src_sha:
+        return
+    detail = {"live": str(real), "live_sha256": live_sha, "main_sha256": src_sha, "source": str(src)}
+    msg = f"stale (live {str(live_sha)[:12]}, siso-os main {str(src_sha)[:12]})"
+    action, repair = None, f"source not promotable: {why}"
+    if verified:
+        repair = "siso-runtime-sync apply"
+        if managed_copy_root(real, env, name):
+            action = {"kind": "copy", "src": str(src), "dest": str(real), "expect": live_sha, "mode": 0o755}
+            msg += f" managed copy at {env.show(real)}"
+        elif not live.is_symlink():
+            action = {"kind": "copy", "src": str(src), "dest": str(live), "expect": live_sha, "mode": 0o755}
+            msg += " plain file"
+        elif git(real.parent, "rev-parse", "--show-toplevel"):
+            action = {"kind": "relink", "live": str(live), "target": str(src), "old_link": os.readlink(live)}
+            msg += f" linked into another checkout ({env.show(real)})"
+        else:
+            repair = "unmanaged link target: replace by hand or rerun agents/install-brief.sh"
+    items.append(Item(f"bin.stale.{name}", "binary", "error", env.show(live), msg, repair,
+                      auto_fix=action is not None, detail=detail, action=action))
+
+
+def map_script(env: Env) -> Path:
+    return (env.source()["path"] or env.projects / "siso-os") / "bin" / "siso-map.mjs"
+
+
+def shim_text(env: Env) -> str:
+    mjs = map_script(env)
+    return f"""#!/bin/sh
+{SHIM_TAG}. Global agent rules call `siso-map --brief`.
+# Runs the real map (siso-os bin/siso-map.mjs) when node and the checkout are here, else the closest fallback.
+MJS="{mjs}"
+if command -v node >/dev/null 2>&1 && [ -f "$MJS" ]; then exec node "$MJS" "$@"; fi
+if command -v siso-capabilities >/dev/null 2>&1; then exec siso-capabilities "$@"; fi
+if command -v siso-runtime-sync >/dev/null 2>&1; then exec siso-runtime-sync audit; fi
+if command -v estate >/dev/null 2>&1; then exec estate map; fi
+echo "siso-map: no backend found (need node + $MJS)" >&2
+exit 127
+"""
+
+
+def audit_binaries(env: Env, items: list):
+    st = env.source()
+    if st["path"] and not st["verified"]:
+        items.append(Item(
+            "bin.source-unverified", "binary", "error", env.show(st["path"]),
+            f"release source refused: {st.get('why')}",
+            "use a clean checkout at origin/main (e.g. ~/.local/share/siso-os-live) or pass --source <clean-release>",
+            detail={
+                "branch": st.get("effective_branch"),
+                "head": st.get("head"),
+                "origin_main": st.get("origin_main"),
+                "drift": st.get("drift"),
+            },
+        ))
+    for name in env.tools():
+        audit_siso_os_tool(name, env, items)
+    for name in WRAPPER_TOOLS:
+        live = env.bin / name
+        if not os.path.lexists(live):
+            items.append(Item(f"bin.missing.{name}", "binary", "warn",
+                              env.show(live), "missing", "reinstall it from its owning repo"))
+        elif live.is_symlink() and not live.exists():
+            items.append(Item(f"bin.dangling.{name}", "binary", "error", env.show(live),
+                              f"dangling link to {os.readlink(live)}", "reinstall it from its owning repo"))
+        elif name == "tf":
+            audit_tf(live, env, items)
+        elif not live.is_symlink():
+            audit_wrapper(name, live, env, items)
+    live, src = env.bin / "siso", env.projects / SISO_COMMAND
+    if not os.path.lexists(live) and src.is_file():
+        items.append(Item("bin.missing.siso", "binary", "warn", env.show(live), "missing",
+                          "siso-runtime-sync apply", auto_fix=True, action=plan_link("siso", src, env)))
+    live = env.bin / SHIM
+    if os.path.lexists(live):
+        if live.is_symlink() and not live.exists():
+            items.append(Item(f"bin.dangling.{SHIM}", "binary", "error", env.show(live),
+                              f"dangling link to {os.readlink(live)}", "remove the link, then siso-runtime-sync apply"))
+        elif not live.is_symlink():
+            audit_wrapper(SHIM, live, env, items)
+    elif not env.on_path(SHIM) and map_script(env).is_file():
+        can_install_shim = bool(st["verified"]) or st["path"] is None
+        items.append(Item(f"bin.missing.{SHIM}", "binary", "info", env.show(live),
+                          "missing from PATH",
+                          "siso-runtime-sync apply (installs a shim to siso-os bin/siso-map.mjs)" if can_install_shim
+                          else f"source not promotable: {st.get('why')}",
+                          auto_fix=can_install_shim,
+                          action={"kind": "shim", "live": str(live)} if can_install_shim else None))
+
+
+# ---------- audit ----------
+
+def collect(env: Env) -> list:
+    items = []
+    if "binary" not in env.skip:
+        audit_binaries(env, items)
+    items.sort(key=lambda i: (SEVERITY_ORDER[i["severity"]], i["id"]))
+    return items
+
+
+def report(env: Env, items: list, started: float) -> dict:
+    st = env.source()
+    return {
+        "schema": SCHEMA,
+        "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "host": platform.node().split(".")[0],
+        "home": str(env.home),
+        "source": {**{k: st.get(k) for k in ("verified", "why", "head", "origin_main", "ahead", "behind", "drift")},
+                   "path": str(st["path"]) if st["path"] else None, "branch": st.get("effective_branch"),
+                   "dirty": bool(st.get("dirty")), "dirty_count": len(st.get("dirty") or ()),
+                   "dirty_paths": sorted(st.get("dirty") or ())[:20]},
+        "summary": {s: sum(i["severity"] == s for i in items) for s in ("error", "warn", "info")},
+        "auto_fixable": sum(bool(i["auto_fix"]) for i in items),
+        "elapsed_ms": round((time.monotonic() - started) * 1000),
+        "items": [dict(i) for i in items],
+    }
+
+
+def print_report(rep: dict):
+    s = rep["summary"]
+    print(f"SISO runtime sync · audit · {rep['host']}  "
+          f"{s['error']} error · {s['warn']} warn · {s['info']} info · {rep['elapsed_ms']} ms")
+    src = rep.get("source") or {}
+    drift = src.get("drift") or {}
+    reasons = ", ".join(drift.get("reasons") or []) or drift.get("status", "unknown")
+    head = (src.get("head") or "none")[:12]
+    verdict = "verified" if src.get("verified") else "REFUSED"
+    print(f"Source  {src.get('path') or 'none'} · branch {src.get('branch') or 'none'} · head {head} · "
+          f"drift {reasons} · {verdict}")
+    for i in rep["items"]:
+        print(f"{i['severity'].upper():<6} {i['category']:<9} {i['subject']}  {i['message']}")
+        print(f"{'':<17}fix: {i['repair']}{'  (auto)' if i['auto_fix'] else ''}")
+    if rep["auto_fixable"]:
+        print(f"{rep['auto_fixable']} item(s) can be fixed by `siso-runtime-sync apply` (try --dry-run first).")
+
+
+# ---------- apply ----------
+
+def atomic_write(dest: Path, data: bytes, mode: int):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", dir=dest.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, dest)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def atomic_symlink(target: str, link: Path):
+    link.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link.with_name(f".{link.name}.{os.getpid()}.{time.time_ns()}")
+    os.symlink(target, tmp)
+    try:
+        os.replace(tmp, link)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+class Backup:
+    def __init__(self, env: Env, root: Path | None):
+        self.env = env
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        base = root or env.home / ".local" / "state" / "siso-runtime-sync" / "backups"
+        self.dir = base / stamp
+        n = 1
+        while self.dir.exists():
+            self.dir, n = base / f"{stamp}-{n}", n + 1
+        self.entries = []
+
+    def save(self, target: Path) -> str | None:
+        if not target.is_file() or target.is_symlink():
+            return None
+        rel = Path(os.path.relpath(target, self.env.home)) if str(target).startswith(str(self.env.home) + "/") \
+            else Path("abs") / str(target).lstrip("/")
+        dest = self.dir / "files" / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target, dest)
+        return str(dest)
+
+    def record(self, **entry):
+        self.entries.append(entry)
+        manifest = {"schema": SCHEMA + "/backup", "host": platform.node().split(".")[0],
+                    "created_at": self.dir.name, "home": str(self.env.home), "entries": self.entries}
+        atomic_write(self.dir / "MANIFEST.json", (json.dumps(manifest, indent=2) + "\n").encode(), 0o600)
+
+
+def do_action(a: dict, env: Env, backup: Backup | None, dry: bool) -> dict:
+    kind = a["kind"]
+    if kind == "copy":
+        src, dest = Path(a["src"]), Path(a["dest"])
+        data = src.read_bytes()
+        new_sha = hashlib.sha256(data).hexdigest()
+        res = {"action": "promote", "target": str(dest), "source": str(src), "old_sha256": a["expect"], "new_sha256": new_sha}
+        if dry:
+            return res
+        if sha256(dest) != a["expect"]:
+            raise OSError(f"{env.show(dest)} changed since the audit; left alone")
+        saved = backup.save(dest)
+        atomic_write(dest, data, a["mode"])
+        backup.record(**res, backup=saved, restore=f"cp -p '{saved}' '{dest}'")
+        return res
+    if kind == "relink":
+        live, target = Path(a["live"]), a["target"]
+        res = {"action": "relink", "target": str(live), "old_link": a["old_link"], "new_link": target}
+        if dry:
+            return res
+        if os.readlink(live) != a["old_link"]:
+            raise OSError(f"{env.show(live)} changed since the audit; left alone")
+        atomic_symlink(target, live)
+        backup.record(**res, backup=None, restore=f"ln -sfn '{a['old_link']}' '{live}'")
+        return res
+    if kind == "link":
+        live, target, old = Path(a["live"]), a["target"], a.get("old_link")
+        res = {"action": "link", "target": str(live), "old_link": old, "new_link": target}
+        if dry:
+            return res
+        saved = None
+        if a.get("expect"):  # a plain file: back it up, then put the link in its place
+            if live.is_symlink() or sha256(live) != a["expect"]:
+                raise OSError(f"{env.show(live)} changed since the audit; left alone")
+            saved = backup.save(live)
+            restore = f"rm '{live}' && cp -p '{saved}' '{live}'"
+        elif old is not None:
+            if not live.is_symlink() or os.readlink(live) != old:
+                raise OSError(f"{env.show(live)} changed since the audit; left alone")
+            restore = f"ln -sfn '{old}' '{live}'"
+        else:
+            if os.path.lexists(live):
+                raise OSError(f"{env.show(live)} appeared since the audit; left alone")
+            restore = f"rm '{live}'"
+        atomic_symlink(target, live)
+        backup.record(**res, backup=saved, restore=restore)
+        return res
+    if kind == "install":
+        live, dest, src, name = Path(a["live"]), Path(a["dest"]), Path(a["src"]), a["name"]
+        data = src.read_bytes()
+        res = {"action": "install", "target": str(live), "copy": str(dest), "source": str(src),
+               "new_sha256": hashlib.sha256(data).hexdigest(), "old_link": a.get("old_link")}
+        if dry:
+            return res
+        root = dest.parent.parent
+        if root.exists() and not (root / MARKER).is_file():
+            raise OSError(f"{env.show(root)} exists and is not siso-os managed; left alone")
+        if a.get("old_link") is None and os.path.lexists(live):
+            raise OSError(f"{env.show(live)} appeared since the audit; left alone")
+        root.mkdir(parents=True, exist_ok=True)
+        (root / MARKER).touch()
+        saved = backup.save(dest) if dest.exists() else None
+        atomic_write(dest, data, 0o755)
+        atomic_symlink(str(dest), live)
+        restore = f"ln -sfn '{a['old_link']}' '{live}'" if a.get("old_link") else f"rm '{live}'"
+        backup.record(**res, backup=saved, restore=restore)
+        return res
+    if kind == "shim":
+        live = Path(a["live"])
+        data = shim_text(env).encode()
+        res = {"action": "shim", "target": str(live), "new_sha256": hashlib.sha256(data).hexdigest()}
+        if dry:
+            return res
+        if os.path.lexists(live):
+            raise OSError(f"{env.show(live)} appeared since the audit; left alone")
+        atomic_write(live, data, 0o755)
+        backup.record(**res, backup=None, restore=f"rm '{live}'")
+        return res
+    raise ValueError(kind)
+
+
+# ---------- Token Factory release (apply --with-tf) ----------
+
+def tf_root(env: Env) -> Path:
+    return env.share / "siso" / "token-factory"
+
+
+def tf_installed(env: Env):
+    """(rev, current link target, problem) for ~/.local/share/siso/token-factory/current."""
+    root = tf_root(env)
+    cur = root / "current"
+    if not os.path.lexists(cur):
+        return None, None, None
+    if not cur.is_symlink():
+        return None, None, f"{env.show(cur)} is not a link; the installer will not replace it"
+    target = os.readlink(cur)
+    real = cur.resolve()
+    stamp = real / ".agent-install"
+    if real.parent != (root / "versions").resolve() or not stamp.is_file():
+        return None, target, f"{env.show(cur)} is not an installer-made release; the installer will not replace it"
+    rev = stamp.read_text(errors="replace").strip()
+    return (rev if SHA40.fullmatch(rev) else None), target, None
+
+
+def git_blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def gh_json(route: str) -> dict:
+    r = run(["gh", "api", route], timeout=30)
+    if r.returncode != 0:
+        err = (r.stderr or "").strip().splitlines()
+        raise OSError(f"gh api {route} failed: {err[-1] if err else r.returncode}")
+    try:
+        return json.loads(r.stdout)
+    except ValueError as exc:
+        raise OSError(f"gh api {route} returned no JSON") from exc
+
+
+def tf_main_rev() -> str:
+    sha = str(gh_json(f"repos/{TF_REPO}/commits/main").get("sha", ""))
+    if not SHA40.fullmatch(sha):
+        raise OSError(f"{TF_REPO} main did not resolve to a commit ID")
+    return sha
+
+
+def tf_fetch_installer(rev: str):
+    """The installer's bytes at rev, checked against the Git blob ID GitHub lists for that path at that commit."""
+    data = gh_json(f"repos/{TF_REPO}/contents/{TF_INSTALLER}?ref={rev}")
+    if data.get("type") != "file" or data.get("path") != TF_INSTALLER or data.get("encoding") != "base64":
+        raise OSError(f"{TF_INSTALLER} at {rev[:12]} is not a plain file")
+    try:
+        body = base64.b64decode(str(data.get("content", "")), validate=False)
+    except ValueError as exc:
+        raise OSError(f"{TF_INSTALLER} at {rev[:12]}: bad base64") from exc
+    blob = str(data.get("sha", ""))
+    if not SHA40.fullmatch(blob) or git_blob_id(body) != blob:
+        raise OSError(f"{TF_INSTALLER} at {rev[:12]}: bytes do not match Git blob {blob[:12] or '?'}")
+    if not body.startswith(b"#!/usr/bin/env node"):
+        raise OSError(f"{TF_INSTALLER} at {rev[:12]} is not a node script")
+    return body, blob
+
+
+def sync_tf(env: Env, rev: str | None, dry: bool, backup: Backup | None) -> dict:
+    """Promote the Token Factory release to rev (default: siso-token-factory main). Raises OSError on failure."""
+    cur = tf_root(env) / "current"
+    res = {"action": "tf-promote", "target": str(cur)}
+    missing = [c for c in ("gh", "node") if not which(c)]
+    if missing:
+        return {**res, "status": "skipped", "why": f"{' and '.join(missing)} not on PATH"}
+    pinned, old_target, problem = tf_installed(env)
+    if problem:
+        raise OSError(problem)
+    rev = rev or tf_main_rev()
+    res.update(from_rev=pinned, to_rev=rev)
+    if pinned == rev:
+        return {**res, "status": "current"}
+    body, blob = tf_fetch_installer(rev)
+    res["installer_blob"] = blob
+    if dry:
+        return {**res, "status": "would-promote"}
+    with tempfile.TemporaryDirectory(prefix="siso-tf-install-") as td:
+        installer = Path(td) / "tf-install-agent.ts"
+        installer.write_bytes(body)
+        installer.chmod(0o600)
+        r = run([which("node"), str(installer), rev], cwd=td, timeout=600, env=dict(os.environ, HOME=str(env.home)))
+    if r.returncode != 0:
+        lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+        err_line = next((ln for ln in lines if re.match(r"^[A-Za-z]*Error:", ln)), None)
+        if not err_line:
+            non_banner = [ln for ln in lines if not ln.startswith(("Node.js v", "at "))]
+            err_line = non_banner[-1] if non_banner else (lines[-1] if lines else "no output")
+        raise OSError(f"tf installer exited {r.returncode}: {err_line}")
+    now, _, _ = tf_installed(env)
+    if now != rev:
+        raise OSError(f"tf installer exited 0 but current is {now or 'unset'}, not {rev[:12]}")
+    restore = f"ln -sfn '{old_target}' '{cur}'" if old_target else f"rm '{cur}'"
+    res["status"] = "promoted"
+    backup.record(**res, backup=None, restore=restore)
+    return res
+
+
+def apply(env: Env, dry: bool, backup_root: Path | None, with_tf: bool = False, tf_rev: str | None = None) -> dict:
+    started = time.monotonic()
+    items = collect(env)
+    actions, seen = [], set()
+    for i in items:
+        if i.action:
+            key = (i.action["kind"], i.action.get("dest") or i.action.get("live"))
+            if key not in seen:
+                seen.add(key)
+                actions.append((i, i.action))
+    backup = None if dry or not (actions or with_tf) else Backup(env, backup_root)
+    done, failed = [], []
+    for item, a in actions:
+        try:
+            done.append(do_action(a, env, backup, dry))
+        except (OSError, ValueError) as exc:
+            failed.append({"id": item["id"], "error": str(exc)})
+    tf = None
+    if with_tf:
+        try:
+            tf = sync_tf(env, tf_rev, dry, backup)
+        except (OSError, subprocess.SubprocessError) as exc:
+            tf = {"action": "tf-promote", "target": str(tf_root(env) / "current"), "status": "failed", "why": str(exc)}
+            failed.append({"id": "bin.tf-pinned", "error": str(exc)})
+        if tf["status"] in ("promoted", "would-promote"):
+            done.append(tf)
+    changed = 0 if dry else len(done)
+    res = {"schema": SCHEMA + "/apply", "dry_run": dry, "planned": len(actions), "changed": changed,
+           "actions": done, "failed": failed, "backup_dir": str(backup.dir) if backup and backup.entries else None,
+           "remaining": [dict(i) for i in items if not i["auto_fix"] and i["severity"] == "error"],
+           "elapsed_ms": round((time.monotonic() - started) * 1000)}
+    if with_tf:
+        res["tf"] = tf
+    return res
+
+
+def print_apply(res: dict, env: Env):
+    verb = "Would" if res["dry_run"] else "Did"
+    print(f"SISO runtime sync · apply{' --dry-run' if res['dry_run'] else ''} · {res['planned']} planned · "
+          f"{res['changed']} changed · {len(res['failed'])} failed")
+    for d in res["actions"]:
+        extra = ""
+        if d["action"] == "tf-promote":
+            extra = f" ({str(d.get('from_rev') or 'none')[:12]} -> {d['to_rev'][:12]})"
+        print(f"  {verb} {d['action']:<8} {env.show(d['target'])}{extra}")
+    tf = res.get("tf")
+    if tf and tf["status"] not in ("promoted", "would-promote", "failed"):
+        print(f"  tf      {tf['status']}" + (f": {tf['why']}" if tf.get("why") else f" at {str(tf.get('to_rev'))[:12]}"))
+    for f in res["failed"]:
+        print(f"  FAILED  {f['id']}: {f['error']}", file=sys.stderr)
+    if res["backup_dir"]:
+        print(f"Backup and restore commands: {env.show(res['backup_dir'])}/MANIFEST.json")
+    if res["remaining"]:
+        print(f"{len(res['remaining'])} error(s) need a person or another tool; run `siso-runtime-sync audit`.")
+
+
+# ---------- CLI ----------
+
+def make_env(args) -> Env:
+    home = Path(args.home).expanduser().resolve() if args.home else Path.home()
+    workspace = Path(args.workspace).expanduser().resolve() if args.workspace else home / "SISO_Workspace"
+    projects = Path(args.projects).expanduser().resolve() if args.projects else home / "Projects"
+    source = Path(args.source).expanduser().resolve() if getattr(args, "source", None) else None
+    return Env(home, workspace, projects, source=source, remote=getattr(args, "remote", False),
+               skip=tuple(getattr(args, "skip", None) or ()))
+
+
+def tf_rev_arg(value: str) -> str:
+    if not SHA40.fullmatch(value):
+        raise argparse.ArgumentTypeError("--tf-rev needs the full 40-character lowercase commit ID")
+    return value
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="siso-runtime-sync", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    loc = argparse.ArgumentParser(add_help=False)
+    loc.add_argument("--json", action="store_true", help="machine-readable output")
+    loc.add_argument("--home", help="home to check (default: $HOME)")
+    loc.add_argument("--workspace", help="SISO workspace (default: HOME/SISO_Workspace)")
+    loc.add_argument("--projects", help="projects folder (default: HOME/Projects)")
+    loc.add_argument("--source", help="canonical siso-os checkout (default: workspace worktrees/siso-os/main)")
+    loc.add_argument("--remote", action="store_true", help="allow one git ls-remote for the tf comparison")
+    loc.add_argument("--skip", action="append", choices=CATEGORIES, help="skip a category (repeatable)")
+    sub.add_parser("audit", parents=[loc], help="read-only drift report")
+    ap = sub.add_parser("apply", parents=[loc], help="safe, reversible repairs")
+    ap.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
+    ap.add_argument("--backup-dir", help="backup root (default: HOME/.local/state/siso-runtime-sync/backups)")
+    ap.add_argument("--with-tf", action="store_true",
+                    help="also promote the Token Factory release to siso-token-factory main (needs gh and node)")
+    ap.add_argument("--tf-rev", type=tf_rev_arg, help="promote this 40-hex siso-token-factory commit (implies --with-tf)")
+    args = parser.parse_args(argv)
+
+    env = make_env(args)
+    if args.cmd == "audit":
+        started = time.monotonic()
+        rep = report(env, collect(env), started)
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print_report(rep)
+        return 1 if rep["summary"]["error"] else 0
+    res = apply(env, args.dry_run, Path(args.backup_dir).expanduser() if args.backup_dir else None,
+                with_tf=args.with_tf or bool(args.tf_rev), tf_rev=args.tf_rev)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print_apply(res, env)
+    return 1 if res["failed"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

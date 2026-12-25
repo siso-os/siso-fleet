@@ -1,0 +1,29 @@
+[package]
+name = "siso-room-fast"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+autotests = false
+description = "Native status, agents and burst commands of bin/siso-room"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+
+[[test]]
+name = "state"
+path = "tests/state/main.rs"
+
+[[test]]
+name = "program"
+path = "tests/program/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

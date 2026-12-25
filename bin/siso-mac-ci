@@ -1,0 +1,73 @@
+#!/bin/bash
+# siso-mac-ci: runs the macOS half of .github/workflows/rust.yml on the Mini, one waiting job at a time.
+#
+#   siso-mac-ci tick    is a Mac job waiting? Start a runner for that one job, and remove it when the job is done
+#   siso-mac-ci status  the jobs that wait, and what this would do about them
+#
+# A runner that stays signed in holds about 120 MB all day for a job that comes a few times a week, and GitHub's own Macs cost
+# money. This one exists for one job (GitHub's "just-in-time" runner: its key works once). launchd runs `tick` every two
+# minutes (com.siso.mac-ci, log ~/Library/Logs/siso/mac-ci.log) and never starts a second while one is at work.
+# It waits while the Mini is short of memory or disk, or very busy: agents come first, the Mini is not a test machine.
+# Stop it with `launchctl bootout gui/501/com.siso.mac-ci`.
+set -euo pipefail
+repo=${SISO_MAC_CI_REPO:-sisodias/siso-omarchy} workflow=rust.yml label=siso-mac-once
+kit=${SISO_MAC_CI_KIT:-$HOME/actions-runner-pool/tf-1}   # its program files only: never its sign-in
+cache=${SISO_MAC_CI_CACHE:-$HOME/.cache/siso-mac-ci/cargo-target} cache_mb=${SISO_MAC_CI_CACHE_MB:-1500}   # built dependencies, kept between jobs
+need_gb=${SISO_MAC_CI_DISK_GB:-6} need_mib=700 max_load=${SISO_MAC_CI_LOAD:-40} grace=${SISO_MAC_CI_GRACE:-180} limit=${SISO_MAC_CI_LIMIT:-2700} pause=${SISO_MAC_CI_PAUSE:-5}
+say() { echo "$(date -u +%FT%TZ) siso-mac-ci: $*"; }
+
+waiting() { # the ids of the Mac jobs nobody has taken. A run whose Linux half has begun is `in_progress`
+  local state runs run
+  for state in queued in_progress; do
+    runs=$(gh api "repos/$repo/actions/workflows/$workflow/runs?status=$state&per_page=20" --jq '.workflow_runs[].id') || return 1
+    for run in $runs; do
+      gh api "repos/$repo/actions/runs/$run/jobs" --jq ".jobs[] | select(.status == \"queued\" and (.labels | index(\"$label\"))) | .id" || return 1
+    done
+  done | sort -un
+}
+
+one() { # one runner for one job
+  local dir jit part pid code=0
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/siso-mac-ci.XXXXXX")
+  # shellcheck disable=SC2064  # the folder of this run, as it is now
+  trap "rm -rf '$dir'" EXIT
+  for part in bin externals run.sh run-helper.sh.template safe_sleep.sh env.sh config.sh; do
+    cp -cRL "$kit/$part" "$dir/$part" 2>/dev/null || cp -RL "$kit/$part" "$dir/$part"   # -c: shares the disk blocks
+  done
+  # Each job builds in a new folder, so old copies of our own crates pile up here: start again when it is over its size
+  if [ -d "$cache" ] && [ "$(du -sm "$cache" | cut -f1)" -gt "$cache_mb" ]; then rm -rf "$cache"; fi
+  jit=$(gh api -X POST "repos/$repo/actions/runners/generate-jitconfig" -f "name=siso-mac-once-$1-$$" -F runner_group_id=1 \
+    -f "labels[]=$label" -f work_folder=_work --jq .encoded_jit_config) || { say "GitHub gave no key for job $1"; return 1; }
+  say "job $1: runner started"
+  # None of this account's sign-ins are in the job's environment. The key goes in as a variable, not on the command line
+  set -m   # a process group of its own, so that stopping it stops the build too
+  (cd "$dir" && mkdir tmp && exec env -i HOME="$HOME" USER="${USER:-}" TMPDIR="$dir/tmp" LANG=en_GB.UTF-8 \
+    PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    CARGO_TARGET_DIR="$cache" ACTIONS_RUNNER_INPUT_JITCONFIG="$jit" ./run.sh) >"$dir/log" 2>&1 &
+  pid=$!; set +m
+  while kill -0 "$pid" 2>/dev/null; do   # a job cancelled just now never comes, and its runner would wait for ever
+    if [ "$SECONDS" -gt "$limit" ] || { [ "$SECONDS" -gt "$grace" ] && ! grep -q 'Running job' "$dir/log"; }; then
+      say "job $1: stopped after $SECONDS s"; kill -INT -- "-$pid" 2>/dev/null || true; sleep "$pause"; kill -KILL -- "-$pid" 2>/dev/null || true
+    fi
+    sleep "$pause"
+  done
+  wait "$pid" || code=$?
+  say "job $1: $(grep -E 'completed with result|rror' "$dir/log" | tail -1 | cut -c1-200) (exit $code)"
+}
+
+case ${1:-} in
+  status) jobs=$(waiting) || exit 1; echo "waiting: ${jobs:-none}" ;;
+  tick)
+    jobs=$(waiting) || { say "GitHub did not answer"; exit 1; }
+    job=${jobs%%$'\n'*}; [ -n "$job" ] || exit 0
+    free=$(df -Pk "$HOME" | awk 'NR == 2 { print int($4 / 1048576) }')
+    [ "$free" -ge "$need_gb" ] || { say "job $job waits: $free GB of disk is free and a build wants $need_gb"; exit 0; }
+    # At load 100 (25 Dec, ten cores) a 3 minute build was not done after 20, and it slows everyone else
+    load=$(uptime | sed -E 's/.*averages?: *([0-9]+).*/\1/')
+    [ "$load" -lt "$max_load" ] || { say "job $job waits: the load is $load and a build starts below $max_load"; exit 0; }
+    # siso-room's own figure: what is left after the reserve and what others have claimed
+    ram=$(siso-room status --json | sed -nE 's/.*"ram_mib": *([0-9]+).*/\1/p' | head -1) || true
+    [ "${ram:-0}" -ge "$need_mib" ] || { say "job $job waits: ${ram:-no figure for} MiB of memory to spare and a build wants $need_mib"; exit 0; }
+    one "$job" ;;
+  *) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

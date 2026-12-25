@@ -1,0 +1,782 @@
+#!/usr/bin/env python3
+"""omarchy-land: squash-merge a sisodias/siso-omarchy PR only when CI is green on that PR's exact head commit.
+
+GitHub Free has no branch protection on private repos, so nothing else stops a red or still-running PR from merging.
+This is the gate: it reads the PR's head SHA, reads the check runs GitHub recorded for that SHA, and refuses unless
+the required check ("test", the job in .github/workflows/ci.yml) finished `success` on it and nothing else on that SHA
+is failing or pending. The merge then passes --match-head-commit, so a push that lands between the check and the
+merge makes GitHub refuse instead of merging unchecked code.
+
+  omarchy-land PR [--repo sisodias/siso-omarchy] [--require test] [--dry-run] [--now]
+
+A PR that rides an open train lands with it, so landing it by itself is refused: that spends a second run and moves main
+under the train. --now lands it anyway, for a fix that main needs at once.
+
+A train lands many PRs with one run. 22 Dec 2026: 25 ready PRs each waited for their own run on one runner, and 22 of
+them merged cleanly together. `train` combines them on one branch, oldest first, and prints who rides and who does not,
+and why. With --open it pushes the branch and opens one PR; `omarchy-land` on that PR then lands every member, each as
+its own merge commit, and GitHub closes them. Ready means it may land: a draft, or the label `hold`, stays off.
+A red train: read which suite failed, then run it again with --without the PR that broke it.
+
+  omarchy-land train [--open] [--without PR ...] [--also PR ...] [--only PR ...]     in a checkout of the repo
+  omarchy-land tick                                                                  in a checkout of the repo
+
+`tick` is one step of doing all this with nobody watching, for each repo in REPOS below; the Mini runs it every two
+minutes. Unless main is red, it opens a train with every PR that has sat still for three minutes, lands it when it is
+green, and runs a red one (or a red main) again once. A train that stays red, on a main that passed, is split in half until
+the change that breaks it is alone: that one gets the label `hold` and a comment, and the rest land. A main that stays red
+for 30 minutes gets its owner one message, and one line says how long it was red once it passes again. GitHub holds nearly
+all the state, so a missed step costs only time. Trains test on our own runner, not on GitHub's minutes; one that GitHub's machine
+was asked for and refused is sent to our runner.
+
+External repositories are configured via `factory/overlay/omarchy-land.json` in `SISO_OVERLAY`. A repository with its own
+planner says who may land and its own lander lands; when a PR run skips heavy checks, nothing lands until a full heavy
+check passes on it, and when main's last judged run is red nothing lands until a later one passes. Repositories with a
+per-change door (`each`) run that door for every ready change in its own process, up to six at once.
+A repo whose steps break off ten times in a row gets its owner one message.
+
+  Check it     tail ~/Library/Logs/siso/omarchy-land.out   on the host: one line per step, and the last says what it waits for
+               launchctl list com.siso.omarchy-land        on the host: it is loaded, and LastExitStatus is 0
+               omarchy-land train --repo OWNER/REPO        who would ride now, who stays, and why (changes nothing)
+  Pause it     label the open train `hold`; take the label off to go on
+               ~/.local/share/siso-lander/<owner>/<repo>.goes/   what a repo's door said about each change
+  One repo     add 'show': True to its row in REPOS: it goes on saying what it would do, and does nothing
+  Switch off   launchctl bootout gui/501/com.siso.omarchy-land   on the Mini. That lasts until the Mini restarts or the job
+               file changes. For good: also delete ~/Library/LaunchAgents/com.siso.omarchy-land.plist and its line in
+               bin/siso-resource-deploy. Landing by hand (`omarchy-land PR`) goes on working.
+  Switch on    launchctl bootstrap gui/501 ~/Library/LaunchAgents/com.siso.omarchy-land.plist
+  Main is red after its second go: nothing leaves until a fix is in, and a fix lands by hand once its own run is green.
+
+Exit 0 merged (or dry-run would merge), 1 refused with the reasons, 2 could not read GitHub or run the repo's own lander, 3 refused by its rules.
+"""
+import argparse, calendar, fcntl, json, os, pathlib, re, signal, subprocess, sys, time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'tools'))
+from control_plane.again import AUTHOR, LATER, NOW, SOON as SHORTLY, WHEN_MAIN_MOVES, again  # noqa: E402
+try:
+    from control_plane.overlay import load_overlay_json  # noqa: E402
+except ImportError:
+    def load_overlay_json(_rel_path, default=None, **_kw):
+        return default
+
+REPO = 'sisodias/siso-omarchy'
+OWNER = load_overlay_json('factory/overlay/bin-fleet_overlay.json', {}).get('owner', 'the owner')
+WORKER = load_overlay_json('factory/overlay/bin-omarchy-land.json', {}).get('worker', 'worker')   # the machine behind `own runner`
+# The repos `tick` looks after, in order. `workflow` tests a train on `base`, `check` is the one that must be green, and
+# `branch` starts a train's name. A repo with landing rules of its own names its commands: `plan` says who may ride, `land`
+# lands a pull request, and both run in the lander's own clone of its trunk. Never copy such a rule into this file.
+# `alone` reads that plan and names those whose review covers them only by themselves: they land on their own run.
+# `each` is a repo's own door for one change, which checks and lands it; `ready` lists who may, and why the others stay. `files` is what
+# the two need of the repo; () is all of it. `red`: what a check that found a fault prints; any other end is no change's fault.
+# `main red`: what the door prints when it turns a change away because main is red, and `main` asks whether it still is. `outside`: what
+# it prints when the machine or the network failed, `moved` when another change landed in the second before the merge. None counts as a try. An end that none of them names does.
+# `whole`: the label that makes a pull request's run test all that main tests, and the status such a run leaves when it passes.
+# `docs`: the workflow and check of a train of documents only, for which `workflow` starts no run.
+# When its main has been red for RED seconds, `siso-stalled --owner` says which open chat hears it, once.
+# `show` says what it would do and does nothing.
+_TUPLE_KEYS = frozenset({'files', 'plan', 'land', 'alone', 'whole', 'docs', 'ready', 'each', 'main'})
+
+
+def load_repos(repo_root=None):
+    """Build REPOS from the own-repo default plus optional private overlay entries."""
+    repos = {
+        REPO: {
+            'base': 'main', 'workflow': 'ci.yml', 'check': 'test', 'branch': 'hotfix/train-',  # hotfix/ has a runner to itself
+            'own runner': 'siso-omarchy-main',
+        },
+    }
+    extra = load_overlay_json('factory/overlay/omarchy-land.json', {}, repo_root=repo_root) or {}
+    for name, conf in extra.items():
+        if not isinstance(conf, dict):
+            continue
+        repos[name] = {k: (tuple(v) if k in _TUPLE_KEYS and isinstance(v, list) else v) for k, v in conf.items()}
+    return repos
+
+
+REPOS = load_repos()
+CLONES = pathlib.Path.home() / '.local/share/siso-lander'
+WHY = {}  # what a step of this run broke off on, by repo
+OK = {'success', 'skipped', 'neutral'}
+TRAIN = re.compile(r'^(hotfix/)?train[-/]')
+MEMBER = re.compile(r'^- #(\d+) ', re.M)
+ROW = re.compile(r'^[-*|] *#(\d+)\b', re.M)
+TESTED = re.compile(r'^- #(\d+) ([0-9a-f]{7,40}) ', re.M)  # the commit of each member that its train tests
+BUILT_ON = re.compile(r'^Built on ([0-9a-f]{40})', re.M)
+RED = 30 * 60
+SLOW = 30 * 60  # seconds a green train waits for a check that has not finished, before its owner hears of it
+LATE = re.compile(r"^check '(.+)' is still ")
+SETTLE = 3 * 60  # seconds a PR must sit still before `tick` takes it: its author may still be pushing
+AGAIN = 10 * 60  # seconds until a change that did not land goes again; twice as long each time, 80 minutes at most
+SOON = 4 * 60    # the same when what turned it away lay outside it: never longer, however often
+TOGETHER = 6     # changes the timer has at the door at once; a batching door checks up to six that wait as one
+LONG = 75 * 60   # seconds after which a landing hangs: the door itself waits half an hour for a turn
+STALE = 30 * 60  # seconds the lander's clone may lag its trunk while landings use it
+BREAKS = 10      # steps in a row that broke off before an owner hears of it: twenty minutes
+
+
+def verdict(pr, runs, required=('test',)):
+    """(ok, reasons). pr: {state, isDraft, headRefOid}. runs: the check_runs GitHub reports for pr['headRefOid']."""
+    sha = pr.get('headRefOid') or ''
+    why = []
+    if not sha:
+        return False, ['PR has no head commit']
+    if pr.get('state') != 'OPEN':
+        why.append(f"PR is {pr.get('state')}, not OPEN")
+    if pr.get('isDraft'):
+        why.append('PR is a draft')
+    mine = []
+    for r in runs:
+        if r.get('head_sha') != sha:
+            why.append(f"check '{r.get('name')}' is for {str(r.get('head_sha'))[:7]}, not the head {sha[:7]}")
+        else:
+            mine.append(r)
+    for need in required:
+        got = [r for r in mine if r.get('name') == need]
+        if not got:
+            why.append(f"required check '{need}' has not run on {sha[:7]}")
+        elif not any(r.get('status') == 'completed' and r.get('conclusion') == 'success' for r in got):
+            why.append(f"required check '{need}' is not green on {sha[:7]}")
+    for r in mine:
+        if r.get('status') != 'completed':
+            why.append(f"check '{r.get('name')}' is still {r.get('status')} on {sha[:7]}")
+        elif r.get('conclusion') not in OK:
+            why.append(f"check '{r.get('name')}' ended {r.get('conclusion')} on {sha[:7]}")
+    return not why, why
+
+
+def sh(*args):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{' '.join(args[:4])} gave no answer in 5 minutes")
+    if p.returncode:
+        said = (p.stderr or p.stdout).strip()
+        said = next((line for line in said.splitlines() if re.search(r'Error\b.*: ', line)), said)  # not the end of its stack
+        raise RuntimeError(f"{' '.join(args[:4])} failed: {said.strip()[:300]}")
+    return p.stdout
+
+
+def gh(*args):
+    return sh('gh', *args)
+
+
+def git(*args):
+    return sh('git', *args).strip()
+
+
+def test_whole(repo, n, label):
+    """One run of everything on this PR. Some repos start none for a draft or label alone, only for a draft made ready."""
+    gh('pr', 'edit', n, '--repo', repo, '--add-label', label)
+    gh('pr', 'ready', n, '--repo', repo)
+
+
+def enter(repo):
+    """The repo's settings. One with its own rules: also go to the lander's clone of it, at its newest trunk."""
+    conf = REPOS.get(repo, REPOS[REPO])
+    if 'plan' in conf or 'each' in conf:
+        home, base = CLONES / repo, conf['base']
+        if not (home / '.git').exists():
+            url = json.loads(gh('repo', 'view', repo, '--json', 'url'))['url']
+            git('clone', '--quiet', '--filter=blob:none', '--no-checkout', '--single-branch', '--branch', base, url, str(home))
+        files = conf.get('files', ('ops/ci', 'ops/bin'))
+        git('-C', str(home), 'sparse-checkout', *(('set', '--cone', *files) if files else ('disable',)))  # each time: a new list reaches an old clone
+        os.chdir(home)
+        git('fetch', '--quiet', 'origin', base)
+        git('checkout', '--quiet', '--force', '--detach', f'origin/{base}')
+    return conf
+
+
+def planned(conf, prs):
+    """What the repo's own planner says: ({number: head} that may ride together, {number: why not}, {number: head} that may
+    land, but only by itself)."""
+    def ask(command, stdin=''):
+        p = subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=300)
+        try:
+            return json.loads(p.stdout)  # the planner exits 1 when fewer than two can ride, and prints the plan all the same
+        except ValueError:
+            raise RuntimeError(f"{' '.join(command)[:80]} gave no answer: {p.stderr.strip()[:300]}")
+
+    plan = ask(conf['plan'])
+    for _ in range(3):  # main just moved and GitHub still works out what fits: a train left with one change of five (22 Dec)
+        if not any(r['reasons'] and all('plan again' in why for why in r['reasons']) for r in plan['held']):
+            break
+        time.sleep(15)
+        plan = ask(conf['plan'])
+    alone = ask(conf['alone'], json.dumps(plan))
+    why = {r['number']: '; '.join(r['reasons']) for r in plan['held']}
+    why |= {r['number']: 'shares a file with one that rides' for r in plan['deferred']}
+    why |= {n: 'its review covers it alone, not a train' for n in alone}
+    # A change that someone joined with others lands with them. A run for it alone tests it twice.
+    joined = {int(n): f"rides in #{p['number']}" for p in prs if p['title'].startswith('Joined') and not p['isCrossRepository']
+              for n in ROW.findall(p['body'])}
+    why |= joined
+    return ({r['number']: r['head'] for r in plan['train'] if r['number'] not in {*alone, *joined}}, why,
+            {r['number']: r['head'] for r in plan['eligible'] if r['number'] in alone and r['number'] not in joined})
+
+
+def ours(pr):
+    """A train of our own. Anyone may name a branch in a fork `train/x`, and write any list of members in its text."""
+    return bool(TRAIN.match(pr['headRefName'])) and not pr['isCrossRepository']
+
+
+def off(pr):
+    """Why this PR's owner does not want it landed now, or None."""
+    if pr['state'] != 'OPEN':
+        return f"it is {pr['state'].lower()}"
+    if pr['isDraft']:
+        return 'draft'
+    return 'label hold' if any(x['name'] == 'hold' for x in pr['labels']) else None
+
+
+def couple(prs, base, also=()):
+    """(tip, riders, left out). Merges each PR in memory: no checkout, index or branch changes."""
+    tip, riders, left = base, [], []
+    for pr in sorted(prs, key=lambda p: p['number']):
+        head, checks = pr['headRefOid'], [c.get('conclusion') for c in pr['statusCheckRollup']]
+        why = off(pr) or ('from a fork' if pr['isCrossRepository'] else None)
+        if not why and 'FAILURE' in checks and pr['number'] not in also:
+            why = 'its own check failed (--also takes it anyway)'
+        if not why and git('merge-base', tip, head) == head:
+            why = 'already in, inside another PR'
+        if not why:
+            m = subprocess.run(['git', 'merge-tree', '--write-tree', '--name-only', '--no-messages', tip, head],
+                               capture_output=True, text=True)
+            tree, *files = m.stdout.split('\n')
+            if m.returncode:
+                why = 'does not merge: ' + (', '.join(f for f in files if f)[:200] or m.stderr.strip()[:200])
+        if why:
+            left.append((pr, why))
+            continue
+        tip = git('commit-tree', tree, '-p', tip, '-p', head, '-m', f"Merge #{pr['number']}: {pr['title']}")
+        riders.append(pr)
+    return tip, riders, left
+
+
+def train(argv, least=2, closed=None, say=None):
+    # closed: a train this step just closed. GitHub can go on listing it as open for a while.
+    # say: how `tick` speaks. It asks every two minutes, so it gets one line, and the whole list only when a train leaves.
+    ap = argparse.ArgumentParser(prog='omarchy-land train', description='Land many ready PRs with one run.')
+    ap.add_argument('--repo', default=REPO)
+    for flag in ('--without', '--also', '--only'):
+        ap.add_argument(flag, type=int, nargs='+', default=[], metavar='PR')
+    ap.add_argument('--branch', default=time.strftime('train/%m%d-%H%M', time.gmtime()))
+    ap.add_argument('--open', action='store_true', help='push the branch and open the PR')
+    a = ap.parse_args(argv)
+    if by := own_tool(a.repo):
+        print(by, file=sys.stderr)
+        return 1
+    try:
+        conf = enter(a.repo)
+        base = json.loads(gh('repo', 'view', a.repo, '--json', 'defaultBranchRef'))['defaultBranchRef']['name']
+        prs = json.loads(gh('pr', 'list', '--repo', a.repo, '--base', base, '--limit', '200', '--json', 'number,title,state,'
+                            'isDraft,labels,headRefOid,headRefName,isCrossRepository,statusCheckRollup,url,body'))
+        running = [p['url'] for p in prs if ours(p) and p['number'] != closed]
+        if running and a.open:
+            print(f'omarchy-land: a train is already open: {running[0]}', file=sys.stderr)
+            return 1
+        every, prs = prs, [p for p in prs if p['number'] not in a.without and (not a.only or p['number'] in a.only)
+                           and not TRAIN.match(p['headRefName'])]
+        barred = []
+        if 'plan' in conf:
+            may, why, _ = planned(conf, every)
+            barred = [(p, why.get(p['number'], 'not in its plan')) for p in prs if may.get(p['number']) != p['headRefOid']]
+            prs = [p for p in prs if may.get(p['number']) == p['headRefOid']]
+        url = 'origin' if 'plan' in conf else json.loads(gh('repo', 'view', a.repo, '--json', 'url'))['url']
+        git('fetch', '--quiet', '--no-write-fetch-head', url, base, *(p['headRefOid'] for p in prs))
+        main_sha = json.loads(gh('api', f'repos/{a.repo}/commits/{base}'))['sha']
+        tip, riders, left = couple(prs, main_sha, a.also)
+        left += barred
+        rows = ''.join(f"- #{p['number']} {p['headRefOid'][:7]} {p['title']}\n" for p in riders)
+        out = ''.join(f"* {p['number']} {p['title'][:60]}: {why}\n" for p, why in left)
+        leaves = a.open and len(riders) >= least
+        if say and not leaves:
+            say(f"{len(riders)} ready{':' * bool(riders)}{''.join(' #%s' % p['number'] for p in riders)}, {len(left)} stay "
+                f'(`omarchy-land train --repo {a.repo}` says why)')
+        else:
+            print(f'{len(riders)} ride:\n{rows}{len(left)} stay:\n{out}', end='')
+        if not leaves:
+            return 0 if len(riders) >= least else 1
+        git('push', '--quiet', url, f'{tip}:refs/heads/{a.branch}')
+        body = (f'One run for {len(riders)} ready pull requests. When it is green, `omarchy-land` on this one lands them '
+                f'all.\n\nTo stay off, make yours a draft or label it `hold` before then.\n\n{rows}\nBuilt on {main_sha}\n')
+        made = gh('pr', 'create', '--repo', a.repo, '--base', base, '--head', a.branch, '--title', f"Train: {len(riders)} pull "
+                  f"request{'s'[:len(riders) > 1]}, one run", '--body', body, *['--draft'] * ('whole' in conf)).strip()
+        print(made)
+        if 'whole' in conf:
+            test_whole(a.repo, made.rsplit('/', 1)[-1], conf['whole'][0])
+        return 0
+    except (RuntimeError, ValueError, KeyError) as e:
+        print(f'omarchy-land: {e}', file=sys.stderr)
+        return 2
+
+
+def age(stamp):
+    return time.time() - calendar.timegm(time.strptime(stamp, '%Y-%m-%dT%H:%M:%SZ'))
+
+
+def tick(argv):
+    ap = argparse.ArgumentParser(prog='omarchy-land tick', description='One step for each repo.')
+    ap.add_argument('--repo', choices=REPOS, help='only this one')
+    one, here, worst = ap.parse_args(argv).repo, os.getcwd(), 0
+    for repo in [one] if one else REPOS:
+        os.chdir(here)  # a repo with its own rules moves to the lander's clone of it
+        rc = step(repo)
+        worst, broke = max(worst, rc), CLONES / f'{repo}.broke'
+        if rc != 2:
+            broke.unlink(missing_ok=True)
+            continue
+        broke.parent.mkdir(parents=True, exist_ok=True)
+        with open(broke, 'a') as f:
+            f.write('x')
+        if broke.stat().st_size == BREAKS:  # alert once after repeated failures instead of only logging
+            try:
+                tell_owner(repo, f'PLEASE: nothing lands by itself in {repo}: the last {BREAKS} steps of its landing timer broke off, and no change is to '
+                                        f'blame. The last one said: {WHY.get(repo, "nothing")}\n\nAll of them, on the Mini: ~/Library/Logs/siso/omarchy-land.err', 'until a step works again')
+            except RuntimeError as e:
+                if 'gave no answer' not in str(e):  # that one may have arrived
+                    broke.write_text('x' * (BREAKS - 1))
+                print(f'omarchy-land: {repo}: {e}', file=sys.stderr)
+    return worst
+
+
+def own_tool(repo):
+    if tool := REPOS.get(repo, {}).get('each'):
+        return f"omarchy-land: {repo} lands with its own tool, in a checkout of it: {' '.join(tool)}"
+
+
+def tell_owner(repo, text, once):
+    # Asked anew each time: the names once written here were a closed chat, a renamed one and one on another machine (24 Dec 2026).
+    owner = sh(sys.executable, str(pathlib.Path(__file__).resolve().parent / 'siso-stalled'), '--owner', repo).strip()
+    sh('t3', 'thread', 'send', owner, f'{text}\n\nFrom the landing timer on the Mini (a program, not {OWNER}). It says this once {once}.')
+
+
+def taken(lock):
+    """Its landing still runs, though the step that started it is long gone."""
+    with open(lock, 'a') as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def each(repo, conf, say):
+    """Every ready change goes through the door its author would use, in a process of its own: none waits for a batch to fill, or for one
+    to end. In the 40 hours to 24 Dec 2026 that door landed 166 changes, the middle one 15 minutes after its last push. The batch
+    that stood here landed 8, the middle one after 115 minutes."""
+    goes, since = CLONES / f'{repo}.goes', lambda f: time.time() - f.stat().st_mtime
+    goes.mkdir(parents=True, exist_ok=True)
+    going, fresh = [f.stem for f in goes.glob('*.lock') if taken(f)], goes / 'fresh'
+    if not going:
+        enter(repo)
+        fresh.touch()
+        for old in goes.iterdir():
+            if since(old) > 7 * 86400:
+                old.unlink()
+    elif not fresh.exists() or since(fresh) > STALE:  # never under a landing that reads these files
+        say(f"{tags(going)} end first, then the tools are brought up to date")
+        return 0
+    else:
+        os.chdir(CLONES / repo)
+    rest, later, wait, red = [], [], [], 'not asked'
+    for p in json.loads(sh(*conf['ready'])):
+        n, tried = str(p['number']), goes / f"{p['number']}-{p['headRefOid'][:12]}"
+        if p.get('stays') or n in going:
+            continue
+        cause = note.read_text() if (note := tried.with_suffix('.outside')).exists() else ''
+        if cause == 'main':
+            red = main_red(repo, conf) if red == 'not asked' else red  # once a step, however many wait for it
+        word = again(CAUSES.get(cause, 'nothing'), red=cause == 'main' and not p.get('repair') and (None if red is None else bool(red)))
+        if word == WHEN_MAIN_MOVES:
+            wait.append(n)
+        elif word == SHORTLY and since(note) < SOON or word == LATER and tried.exists() and since(tried) < AGAIN * 2 ** min(tried.stat().st_size - 1, 3):
+            rest.append(n)
+        elif len(going) >= TOGETHER or conf.get('show'):
+            later.append(n)
+        else:
+            with open(goes / f'{n}.lock', 'a') as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                subprocess.Popen([sys.executable, os.path.abspath(__file__), 'go', repo, n, p['headRefOid']], stdin=subprocess.DEVNULL,
+                                 start_new_session=True, pass_fds=(held.fileno(),))
+            going.append(n)
+    line = ', '.join(f'{word} {tags(ns)}' for word, ns in (('landing', going), ('to try again', rest), ('next', later), (f'waits for main, {red}:', wait)) if ns)
+    (goes / 'said').write_text(line)  # `siso-kit-rollout status` shows it
+    say(line or 'nobody is ready')
+    return 0
+
+
+def main_red(repo, conf):
+    """'red since 03:15Z on `ops-tests: x`', '' when it is not, None when nobody can say: then the door is asked, as it always was."""
+    try:
+        said = json.loads(sh(*conf['main']))
+        return f"red since {said['since'][11:16]}Z on `{re.sub(r'^red: | [(]since .*$', '', said['on'])}`" if said else ''
+    except (RuntimeError, ValueError, KeyError, TypeError) as e:
+        print(f'omarchy-land: {repo}: whether main is red: {e}', file=sys.stderr)
+
+
+CAUSES = {'main': 'main is red', 'moved': 'main moved', 'machine': 'machine'}
+
+
+def outside(conf, said):
+    """What turned a change away: 'own', a check of it; 'main', 'moved' or 'machine'; or '' when it ended in a way that none of them names."""
+    if conf['red'] in said:
+        return 'own'
+    return next((cause for cause, key in (('main', 'main red'), ('moved', 'moved'), ('machine', 'outside')) if key in conf and re.search(conf[key], said, re.M)), '')
+
+
+def tags(prs):
+    return ' '.join(f'#{n}' for n in prs)
+
+
+def faults(said):
+    """The tests that a failed landing names, or the checks when it names no test."""
+    return set(re.findall(r'FAIL (\S+?):\d+:\d+ ::', said)) or set(re.findall(r'"id":"([^"]+)"[^{}]*"status":"fail"', said))
+
+
+def go(repo, n, head):
+    """One change at that door, from `each`. Its author hears of a conflict and of a red check; anything else is tried again."""
+    conf, tried = REPOS[repo], CLONES / f'{repo}.goes' / f'{n}-{head[:12]}'
+    log, note, base = tried.with_suffix('.log'), tried.with_suffix('.outside'), conf['base']
+
+    def say(text):
+        print(f"{repo.split('/')[1]}: #{n} {text}", flush=True)
+
+    def now():
+        return json.loads(gh('pr', 'view', n, '--repo', repo, '--json', 'state,headRefOid,mergeable,comments'))
+
+    def tell(about, text):
+        first = f'This change did not land: {head[:10]} {about}.'
+        if not any(c['body'].startswith(first) for c in now()['comments']):
+            gh('pr', 'comment', n, '--repo', repo, '--body', f'{first} {text}')
+
+    with open(tried, 'a') as f:
+        f.write('x')
+    note.unlink(missing_ok=True)
+    if now()['mergeable'] == 'CONFLICTING':
+        tell(f'conflicts with {base}', f'Merge {base} into it and push, and it goes again by itself.')
+        say(f'conflicts with {base}')
+        return 1
+    before = faults(log.read_text(errors='replace')) if log.exists() else set()
+    with open(log, 'w') as out:
+        door = subprocess.Popen([a.replace('{pr}', n) for a in conf['each']], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        try:
+            code = door.wait(LONG)
+        except subprocess.TimeoutExpired:
+            os.killpg(door.pid, signal.SIGTERM)
+            code = door.wait()
+            out.write(f'\nit hung: stopped after {LONG // 60} minutes')
+    tried.touch()  # the wait until it goes again counts from here
+    said, at = log.read_text(errors='replace').strip(), now()
+    if at['state'] == 'MERGED':
+        for f in (tried, log):
+            f.unlink(missing_ok=True)
+        say('landed')
+        return 0
+    if at['state'] != 'OPEN' or at['headRefOid'] != head:
+        say('was closed or pushed to meanwhile')
+        return 0
+    why = next((line for line in reversed(said.splitlines()) if 'not landed: ' in line), said.splitlines()[-1] if said else 'it said nothing')
+    say(f'did not land (exit {code}): {why[-300:]}')
+    cause = outside(conf, said) if code else ''
+    if cause in ('main', 'moved', 'machine'):
+        os.truncate(tried, tried.stat().st_size - 1)  # no try of its own
+        note.write_text(cause)
+    elif cause:
+        end = f'\n\n```\n{said[-1500:]}\n```'
+        # other tests than last time: a box under load does that, and it goes again
+        if again('own check', same=bool(before & faults(said)), patient=True) != AUTHOR:
+            tell('has a red check', f'It goes again by itself in {AGAIN // 60} minutes. If the fault below is yours, push the fix.{end}')
+        else:
+            gh('pr', 'edit', n, '--repo', repo, '--add-label', 'hold')
+            tell('failed the same check twice', f'It is on `hold` now. Fix it, then take the label off, and it goes again by itself.{end}')
+    return 1
+
+
+def step(repo):
+    conf, name = REPOS[repo], repo.split('/')[1]
+    base = conf['base']
+
+    def say(text):
+        print(f'{name}: {text}', flush=True)
+
+    def jobs(run):
+        return json.loads(gh('api', f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100"))['jobs']
+
+    def newest(query, judged=False, flow=conf.get('workflow')):
+        # A label put on or taken off starts a run that skips every job: it says nothing about the commit.
+        # `judged`: the newest one that says green or red. One failed job makes a run red while its other jobs go on.
+        runs = json.loads(gh('api', f"repos/{repo}/actions/workflows/{flow}/runs?{query}&per_page={50 if judged else 9}"))
+        for r in runs['workflow_runs']:
+            if judged and r['status'] == 'in_progress' and any(j['conclusion'] == 'failure' for j in jobs(r)):
+                return {**r, 'status': 'completed', 'conclusion': 'failure'}
+            if r['conclusion'] not in ('skipped', *((None, 'cancelled') if judged else ())):
+                return r
+        return {'status': 'missing', 'conclusion': None}
+
+    def judged(run):
+        # A run that hit the time limit kept its passes, so another go gets further: up to three. A failure gets one more go.
+        stopped = run['conclusion'] == 'cancelled'
+        return again('machine' if stopped else 'own check', doubt=not stopped, gone=run['run_attempt'] - 1, most=3 if stopped else 1)
+
+    def go_on(run):
+        if run['status'] != 'completed' or judged(run) != NOW:
+            return False
+        gh('run', 'rerun', str(run['id']), '--repo', repo, '--failed')
+        return True
+
+    def spell(run):
+        # A main that nobody mends stops everyone; track how long it stays red.
+        file = CLONES / f'{repo}.red'
+        try:
+            was = json.loads(file.read_text())
+        except (OSError, ValueError):  # not red until now, or a write that was cut off
+            was = None
+        if run['conclusion'] == 'success' and was:
+            lasted = age(was['since']) - (age(run['updated_at']) if 'updated_at' in run else 0)
+            say(f'{base} is green again, {lasted / 60:.0f} minutes after it went red')
+            file.unlink()
+        if run['status'] != 'completed' or run['conclusion'] in ('success', 'cancelled'):
+            return
+        was = was or {'since': run.get('updated_at') or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'told': False}
+        tell = not was['told'] and age(was['since']) >= RED
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps({**was, 'told': was['told'] or tell}))  # first: a send cut off must not repeat every two minutes
+        if tell:
+            broken = ', '.join(j['name'] for j in jobs(run) if j['conclusion'] == 'failure')
+            try:
+                tell_owner(repo, f"PLEASE: {repo}'s {base} has been red for {age(was['since']) / 60:.0f} minutes, since {was['since'][11:16]} UTC, and "
+                                 f"nothing lands there until it passes. Failed: {broken or 'no job says which'}. {run.get('html_url', '')}", 'for each time main goes red')
+                say(f'told the owner of {base} that it is still red')
+            except RuntimeError as e:
+                if 'gave no answer' not in str(e):  # that one may have arrived
+                    file.write_text(json.dumps(was))
+                print(f'omarchy-land: {name}: {e}', file=sys.stderr)
+
+    part = f"#{{}} is green, but nothing says it passed all that {base} tests ({conf.get('whole', ' ')[-1]}): push to it once more"
+
+    def whole(head):
+        said = json.loads(gh('api', f'repos/{repo}/commits/{head}/status?per_page=100'))['statuses']
+        return any(s['context'] == conf['whole'][1] and s['state'] == 'success' for s in said)
+
+    def land(n):
+        rc = main([n, '--repo', repo])
+        if rc == 3:  # asking again every two minutes would only repeat the same comment on it
+            gh('pr', 'edit', n, '--repo', repo, '--add-label', 'hold')
+            say(f"#{n} is green, but {name}'s own rules refused it: it is on hold, read its last comment")
+        return rc
+
+    def leave(*flags, closed=None):
+        # Exit 1 means nobody is ready, which is a normal step here.
+        branch = time.strftime(conf['branch'] + '%m%d-%H%M', time.gmtime())
+        mode = [] if conf.get('show') else ['--open', '--branch', branch]
+        return 2 if train(['--repo', repo, *mode, *flags], 1, closed, say) == 2 else 0
+
+    owed = CLONES / f'{repo}.owed'  # the change a step made a draft for a moment, in case that step was cut off there
+    try:
+        if 'each' in conf:
+            return each(repo, conf, say)
+        if owed.exists():
+            n = owed.read_text()
+            if json.loads(gh('pr', 'view', n, '--repo', repo, '--json', 'state'))['state'] == 'OPEN':
+                test_whole(repo, n, conf['whole'][0])
+            owed.unlink()
+        prs = json.loads(gh('pr', 'list', '--repo', repo, '--limit', '200', '--json',
+                            'number,title,state,isDraft,labels,headRefName,headRefOid,body,updatedAt,isCrossRepository'))
+        trains = sorted(filter(ours, prs), key=lambda p: p['number'])
+        if not trains or 'land' in conf:
+            # A main still under test is no reason to wait: a green train proves the main it was built on too. When pull
+            # requests skip heavy tests, the last judged run of main decides, for an open train too.
+            run = newest(f'branch={base}&event=push', judged='land' in conf)
+            if not conf.get('show'):
+                spell(run)
+            if run['conclusion'] != 'success' and (run['status'] in ('completed', 'missing')):
+                rerun = 'land' not in conf and go_on(run)  # a repo with its own rules has its own owner of a red trunk
+                say(f"{base} is {run['conclusion'] or run['status']}: " + (
+                    'running it again' if rerun else 'no train leaves until it is green'))
+                return 0
+        if not trains:
+            if conf.get('show'):
+                say('shown only, nothing leaves')
+            fresh = [str(p['number']) for p in prs if age(p['updatedAt']) < SETTLE]
+            if 'plan' in conf and not conf.get('show'):
+                enter(repo)
+                may, _, alone = planned(conf, prs)
+                # A change is on its own run first: one that fails there would take a train down with it.
+                heads = {str(n): head for n, head in (may | alone).items()}
+                own = {n: newest(f'head_sha={head}') for n, head in heads.items()}
+                busy = [n for n, r in own.items() if r['status'] not in ('completed', 'missing')]
+                asked = {str(p['number']) for p in prs if any(x['name'] == conf['whole'][0] for x in p['labels'])}
+                for n in (n for n, r in own.items() if int(n) in alone and n not in fresh and r['conclusion'] == 'success'):
+                    if whole(heads[n]):
+                        if (rc := land(n)) != 1:
+                            return 0 if rc in (3, 4) else rc
+                    elif n in asked:
+                        say(part.format(n))
+                    elif not any(int(b) in alone for b in busy):  # one at a time: heavy runs tie up a runner for a long time
+                        say(f'#{n} is green on its own run: now all that {base} tests, by itself')
+                        owed.parent.mkdir(parents=True, exist_ok=True)
+                        owed.write_text(n)
+                        gh('pr', 'ready', n, '--repo', repo, '--undo')
+                        test_whole(repo, n, conf['whole'][0])
+                        owed.unlink()
+                        busy.append(n)
+                if busy:
+                    say(f"still in their own run: {' '.join('#' + n for n in busy)}")
+                    fresh += busy
+            return leave(*(['--without', *fresh] if fresh else []))
+        t = trains[0]
+        n, run = str(t['number']), newest(f"head_sha={t['headRefOid']}")
+        if papers := run['status'] == 'missing' and 'docs' in conf:
+            run = newest(f"head_sha={t['headRefOid']}", flow=conf['docs'][0])
+        if 'whole' in conf and t['isDraft'] and not conf.get('show') and not off({**t, 'isDraft': False}):
+            test_whole(repo, n, conf['whole'][0])  # the step that opened it was cut off
+            return 0
+        if why := 'shown only' if conf.get('show') else off(t):
+            say(f'train #{n} waits: {why}')
+            return 0
+        if run['status'] != 'completed':
+            say(f"train #{n} is {run['status']}")
+            return 0
+        if run['conclusion'] == 'success':
+            if 'whole' in conf and not papers and not whole(t['headRefOid']):
+                say(part.format(n))
+                return 0
+            rc = land(n)
+            if rc == 1:  # a member wants off, or main moved into its way: the next step builds a new one
+                gh('pr', 'close', n, '--repo', repo, '--comment', 'Green, but it could not land as it was. A new one follows.')
+            if rc == 4:  # 24 Dec: `test` was green, a slower check still ran, and five trains in a row were closed for it
+                waited, told = age(run['updated_at']) if 'updated_at' in run else 0, CLONES / f'{repo}.slow'
+                say(f'train #{n} is green and waits for {WHY[repo]}, for {waited / 60:.0f} minutes now')
+                if waited >= SLOW and not (told.exists() and told.read_text() == n):
+                    told.parent.mkdir(parents=True, exist_ok=True)
+                    told.write_text(n)  # first: a send cut off must not repeat every two minutes
+                    tell_owner(repo, f'PLEASE: train #{n} of {repo} passed its tests {waited / 60:.0f} minutes ago, and {WHY[repo]} has still not finished on it. '
+                                     'No other train leaves until it has, or until this one is closed.', 'for each train')
+            return 0 if rc in (1, 3, 4) else rc
+        if 'own runner' in conf and run['conclusion'] == 'failure' and not any(j['steps'] for j in jobs(run)):  # refused: nothing ran
+            gh('variable', 'set', 'BATCH_RUNNER', '--repo', repo, '--body', conf['own runner'])
+            gh('run', 'rerun', str(run['id']), '--repo', repo)
+            say(f'GitHub would not start train #{n}: batches now test on {WORKER}')
+            return 0
+        if under := BUILT_ON.search(t['body']):  # a main that was red under it would blame a change that did nothing
+            under = newest(f'head_sha={under[1]}&event=push')
+            if under['status'] not in ('completed', 'missing'):
+                say(f"train #{n} ended {run['conclusion']}: {base}'s own run on the commit under it says whose fault it is")
+                return 0
+            if again('main is red' if under['conclusion'] != 'success' else 'own check', red=under['conclusion'] != 'success') == WHEN_MAIN_MOVES:
+                gh('pr', 'close', n, '--repo', repo, '--comment', f'{base} did not pass on the commit under this one either, '
+                   'so none of these changes is to blame. A new one follows.')
+                say(f'train #{n} closed: {base} was not green under it')
+                return 0
+        if go_on(run):
+            say(f"train #{n} ended {run['conclusion']}: running it again")
+            return 0
+        riders = MEMBER.findall(t['body'])
+        half = riders[:len(riders) // 2]
+        if len(riders) == 1:
+            gh('pr', 'edit', riders[0], '--repo', repo, '--add-label', 'hold')
+            gh('pr', 'comment', riders[0], '--repo', repo, '--body',
+               (f"This change breaks the tests on {base} by itself: {run['html_url']}\n\n" if judged(run) == AUTHOR else
+                f"Its run was stopped {run['run_attempt']} times, so nobody knows whether it is good: {run['html_url']}\n\n") +
+               'It is on `hold`, so everyone else can land. Fix it, then take the label off, and the next train picks it up.')
+        gh('pr', 'close', n, '--repo', repo, '--comment', f"Still {run['conclusion']} after {run['run_attempt']} goes. " + (
+            f"Trying half of it: {', '.join('#' + r for r in half)}." if half else 'Its one change is on hold.'))
+        return leave('--only', *half, closed=t['number']) if half else 0
+    except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as e:  # the next repo still gets its step
+        print(f'omarchy-land: {name}: {e}', file=sys.stderr)
+        WHY[repo] = str(e)
+        return 2
+
+
+def main(argv):
+    if argv[:1] == ['train']:
+        return train(argv[1:])
+    if argv[:1] == ['go']:
+        return go(*argv[1:])
+    if argv[:1] == ['tick']:
+        return tick(argv[1:])
+    ap = argparse.ArgumentParser(prog='omarchy-land', description=__doc__.split('\n')[0])
+    ap.add_argument('pr')
+    ap.add_argument('--repo', default=REPO)
+    ap.add_argument('--require', action='append', help="a check name that must be green (default: the repo's own)")
+    ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--now', action='store_true', help='land it even though it rides an open train')
+    a = ap.parse_args(argv)
+    if by := own_tool(a.repo):
+        print(by, file=sys.stderr)
+        return 1
+    try:
+        conf = enter(a.repo)
+        pr = json.loads(gh('pr', 'view', a.pr, '--repo', a.repo, '--json',
+                           'state,isDraft,headRefOid,headRefName,body,isCrossRepository'))
+        page = json.loads(gh('api', f"repos/{a.repo}/commits/{pr['headRefOid']}/check-runs?per_page=100"))
+        runs = page['check_runs']
+    except (RuntimeError, ValueError, KeyError) as e:
+        print(f'omarchy-land: cannot read GitHub: {e}', file=sys.stderr)
+        return 2
+    need = conf['check']
+    if 'docs' in conf and need not in {r['name'] for r in runs}:  # the repo's own lander reads whether it is documents only
+        need = conf['docs'][1]
+    ok, why = verdict(pr, runs, tuple(a.require or [need]))
+    if pr['isCrossRepository']:
+        why.append('it comes from a fork: a person reads and lands it')
+    if page.get('total_count', 0) > len(runs):  # the check that matters could be on the page nobody read
+        why.append(f"only {len(runs)} of its {page['total_count']} checks were read")
+    ok = not why
+    how, riders = '--squash', []
+    if ours(pr):
+        how, riders = '--merge', MEMBER.findall(pr['body'])  # a squash would leave every member open
+        tested = dict(TESTED.findall(pr['body']))
+        for n in riders:
+            member = json.loads(gh('pr', 'view', n, '--repo', a.repo, '--json', 'state,isDraft,labels,headRefOid'))
+            # One that landed by itself meanwhile, at the commit this train tested, is in main already: nothing is untested.
+            if member['state'] == 'MERGED' and n in tested and member['headRefOid'].startswith(tested[n]):
+                continue
+            if reason := off(member):
+                ok = False
+                why.append(f'#{n} wants off: {reason}. Close this train and run `omarchy-land train --open` again')
+    elif not a.now:
+        try:
+            trains = json.loads(gh('pr', 'list', '--repo', a.repo, '--limit', '200', '--json',
+                                   'number,headRefName,body,isCrossRepository'))
+        except (RuntimeError, ValueError) as e:
+            print(f'omarchy-land: cannot read GitHub: {e}', file=sys.stderr)
+            return 2
+        for t in trains:
+            if ours(t) and a.pr.lstrip('#') in MEMBER.findall(t['body']):
+                ok = False
+                why.append(f"it rides train #{t['number']} and lands with it (--now lands it alone, for a fix main needs at once)")
+    sha = pr['headRefOid']
+    if not ok:
+        print(f'omarchy-land: REFUSED #{a.pr} at {sha[:7]}:', file=sys.stderr)
+        for w in why:
+            print(f'  - {w}', file=sys.stderr)
+        WHY[a.repo] = ', '.join(sorted({m[1] for w in why if (m := LATE.match(w))}))
+        return 4 if all(map(LATE.match, why)) else 1  # 4: nothing against it, only a check that has not finished
+    if a.dry_run:
+        by = ' '.join(conf['land']) if 'land' in conf else f'{how[2:]}-merge'
+        print(f'omarchy-land: #{a.pr} at {sha[:7]} is green; would {by}')
+        return 0
+    if 'land' in conf:  # it lands on the head it reads itself, by its own rules; its last lines say what it did
+        try:
+            if not (said := sh(*conf['land'], a.pr).strip()):
+                raise RuntimeError(f"{' '.join(conf['land'])} said nothing")
+        except RuntimeError as e:  # it broke before it could judge, which is no verdict on the PR: the next step asks again
+            print(f"omarchy-land: #{a.pr} was not looked at: {e}", file=sys.stderr)
+            return 2
+        print(said[-1500:])
+        if re.search(r'^auto-land: landed [1-9]', said, re.M):
+            print(f'omarchy-land: merged #{a.pr} at {sha[:7]} (green)' + ''.join(f' #{n}' for n in riders))
+            return 0
+        return 0 if re.search('the next run tries again|its head moved on', said) else 3
+    try:
+        gh('pr', 'merge', a.pr, '--repo', a.repo, how, '--match-head-commit', sha)
+    except RuntimeError as e:
+        print(f'omarchy-land: merge refused by GitHub: {e}', file=sys.stderr)
+        return 1
+    print(f'omarchy-land: merged #{a.pr} at {sha[:7]} (green)' + ''.join(f' #{n}' for n in riders))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,10 @@
+namespace ghkey
+
+test "the same keys as Python" {
+    let lines = "{\"method\": \"get\", \"path\": \"/repos/a/b\", \"query\": \"y=2&x=1&&x=0\", \"scope\": \"scope\", \"variant\": \"accept=application/json\", \"etag\": \"\\\"e1\\\"\"}\n{\"method\": \"GET\", \"path\": \"/repos/\\u00e9/b\", \"query\": \"\", \"scope\": \"\", \"variant\": \"\", \"etag\": \"W/\\\"e2\\\"\"}\n"
+    assert index_lines(lines)? == "ecc39d1578c40499c347c0c438ba7650d6ca10151f671ce3bb16fbbae9dec334\t\"e1\"\n8aa549408a94650e28a59f27bacd0bf9cf834c8a4ac7f7ed8d7506c90f492fc9\tW/\"e2\"\n"
+}
+
+test "repeats of a parameter keep their order" {
+    assert canonical_query("b=1&a=2&a=1&&c") == "a=2&a=1&b=1&c"
+}

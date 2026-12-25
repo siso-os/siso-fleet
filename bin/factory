@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# The factory's one command, so no agent spends tokens working these out again.
+# siso-runtime-sync: link (reads factory/ and runs pr-brief.py, audit-merges.py beside it in the checkout)
+# Usage: factory lanes | needs | row <decisions|dumb> "<cells>" | pulse | fleet [--json] [--check] | stopped | restart [--dry-run] | daily [--no-measure] [--no-publish] | last <lane|thread|title> [n] | mail [hours] [--html out.html] [--json] [--lead words] | tasks [lead] [--html out.html] [--check] | links [--check] [--dry-run] [--json] | pr <owner/repo#N|url> | audit-merges <owner/repo> [--limit N] [--json] | room | tools | measure | board [out.html] | page <lanes|goal|decisions> <out.html>
+set -euo pipefail
+B="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"; R="$(dirname "$B")"
+case "${1:-}" in
+  lanes)    grep -H -m5 -E '^(Owner|Number|Status|Next|Needs): ' "$R"/factory/lanes/*.md | sed "s|$R/factory/lanes/||; s|\.md:|: |" ;;
+  needs)    # what each lane waits on; the owner's own four things first. Empty means nobody is waiting.
+            O="$(PYTHONPATH="$B" python3 -c 'import fleet_overlay; print(fleet_overlay.load("fleet_overlay").get("owner", "Owner"))')"
+            grep -H -E '^Needs: ' "$R"/factory/lanes/*.md | sed "s|$R/factory/lanes/||; s|\.md:Needs: |: |" | sort -t: -k2,2 | awk -v o=": $O:" '{print (index($0, o) ? "0 " : "1 ") $0}' | sort -s -k1,1 | cut -c3- ;;
+  row)      python3 "$B/row.py" "${@:2}" ;;
+  tools)    cat "$R/factory/TOOLS.md" ;;
+  pulse)    python3 "$B/pulse.py" "${@:2}" ;;
+  fleet)    python3 "$B/fleet.py" "${@:2}" ;;   # who is doing what on every machine; --check exits 1 on flags, 2 if a machine can't be read
+  stopped)  python3 "$B/pulse.py" --stopped ;;   # lanes stopped with work they can do; exit 1 if any
+  pr)       python3 "$B/pr-brief.py" "${@:2}" ;;   # a PR in 6 lines and what it waits on
+  audit-merges) python3 "$B/audit-merges.py" "${@:2}" ;;   # merged PRs whose required checks were red or missing
+  tasks)    python3 "$B/tasks.py" "${@:2}" ;;   # each lead's task record beside its team's live state; --check exits 1 on flags
+  daily)    python3 "$B/daily.py" "${@:2}" ;;   # the morning page; 06:30Z from factory-daily.timer
+  room)     python3 "$B/room.py" "${@:2}" ;;
+  links)    # every tailnet device (online, T3 each way, ssh), then the T3 links; renews links under 10 days
+            case " ${*:2} " in *" --json "*) ;; *) python3 "$B/tailnet.py" || true ;; esac
+            python3 "$B/t3-link-renew" "${@:2}" ;;
+  measure)  # each measure runs on its own: one house or source that can't be read never stops the others
+            rc=0; for s in "ship-times.py ${2:-14}" "releases.py 30" "fixed-twice.py 30" "asks.py 14" "agent-ready.py" "ci-profile.py 3"; do
+              python3 "$B/"$s || rc=1; done; exit $rc ;;
+  board)    python3 "$R/kit/score/score.py" --no-classify --html "${2:-$HOME/.local/state/siso-learn/index.html}" ;;
+  page)     python3 "$R/kit/score/score.py" --no-classify --html "${3:-$HOME/.local/state/siso-learn/index.html}" ;;
+  score)    python3 "$R/kit/score/score.py" "${@:2}" ;;
+  *)        sed -n 2,3p "$0"; exit 2 ;;
+esac

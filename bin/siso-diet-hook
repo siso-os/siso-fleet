@@ -1,0 +1,107 @@
+#!/bin/sh
+""":"
+if [ "${SISO_NATIVE_DISABLE:-0}" != "1" ]; then
+  _n="${SISO_NATIVE_BIN_DIR:-$HOME/.siso/native/bin}/siso-diet-hook"
+  if [ -x "$_n" ]; then
+    SISO_DIET_SELF="$0" exec "$_n" "$@"
+  fi
+fi
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -S "$0" "$@"
+fi
+exec /usr/bin/python3 -S "$0" "$@"
+"""
+# This per-tool hook uses only the standard library and its sibling router. Skip site initialization.
+DOC = """siso-diet-hook: Claude Code PreToolUse context-diet router (stdin JSON -> stdout JSON, always exit 0).
+
+  Bash : a single plain test/lint/build command (pytest, python3 -m unittest, node --test, npm test, npm run verify,
+         cargo test, go test, tsc, oxlint, ...) is rewritten to `quiet-pass -- <cmd>`: one line on PASS; on FAIL the
+         file:line lines, the tail, `log: <path>` and the exact exit code. Pipes, redirects, heredocs, subshells,
+         chains and background jobs are never touched.
+  Grep : suggest codegraph for symbol lookups. Bash PR views get a factory pr hint.
+  Read : a whole-file Read of a code file over 300 lines / 16 KB gets a non-blocking slice hint. Never blocks.
+  Raw  : SISO_DIET_RAW=1 (env or in the command) bypasses diet rules. Repository creation still requires registration or an R1–R5 override.
+
+Usage: siso-diet-hook            (hook mode, reads the PreToolUse payload on stdin)
+       siso-diet-hook --snippet  (print the opt-in ~/.claude/settings.json hook block)
+       siso-diet-hook --bench [N](measure hook startup + decision latency in ms)
+       siso-diet-hook --version  (print version)
+Never logs or stores commands, paths or file contents. Fails open on any error.
+"""
+__doc__ = DOC
+import json, os, sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools"))
+
+
+def snippet():
+    hook = {"type": "command", "command": "siso-diet-hook", "timeout": 5}
+    block = {"hooks": {"PreToolUse": [
+        {"matcher": "Bash", "hooks": ["<your security guards stay FIRST, e.g. bash-guard>", hook]},
+        {"matcher": "Grep", "hooks": [hook]},
+        {"matcher": "Read", "hooks": ["<your read guards stay FIRST>", hook]},
+    ]}}
+    print("# Opt-in: merge into ~/.claude/settings.json. Keep every security/deny hook BEFORE siso-diet-hook,")
+    print("# so a guard sees (and can deny) the raw command first. Remove the placeholder strings.")
+    print(json.dumps(block, indent=2))
+    return 0
+
+
+def bench(n=30):
+    import subprocess, time
+    payloads = [
+        {"tool_name": "Bash", "tool_input": {"command": "pytest -q tests"}},
+        {"tool_name": "Bash", "tool_input": {"command": "git status | head"}},
+        {"tool_name": "Read", "tool_input": {"file_path": os.path.join(HERE, "..", "tools", "context_diet", "router.py")}},
+    ]
+    from context_diet import router
+    t0 = time.perf_counter()
+    for _ in range(n):
+        for p in payloads:
+            router.decide(p, here=HERE)
+    decide_ms = (time.perf_counter() - t0) * 1000 / (n * len(payloads))
+    walls = []
+    me = os.path.realpath(__file__)
+    for p in payloads:  # warm the bytecode cache and the OS file cache
+        subprocess.run([me], input=json.dumps(p).encode(), capture_output=True, check=False)
+    for i in range(n):
+        data = json.dumps(payloads[i % len(payloads)]).encode()
+        t = time.perf_counter()
+        subprocess.run([me], input=data, capture_output=True, check=False)
+        walls.append((time.perf_counter() - t) * 1000)
+    walls.sort()
+    p50, p95 = walls[len(walls) // 2], walls[min(len(walls) - 1, int(len(walls) * 0.95))]
+    print(f"decision {decide_ms:.3f} ms/call; hook wall (spawn+decide) min {walls[0]:.1f} p50 {p50:.1f} "
+          f"p95 {p95:.1f} ms over {n} runs")
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ["--version"]:
+        print("siso-diet-hook 1.0")
+        return 0
+    if argv[:1] == ["--snippet"]:
+        return snippet()
+    if argv[:1] == ["--bench"]:
+        return bench(int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 30)
+    if argv[:1] in (["-h"], ["--help"]):
+        print(DOC.strip())
+        return 0
+    out = {}
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        from context_diet import router
+        env = dict(os.environ)
+        if "--no-spill" in argv:
+            env["SISO_DIET_SPILL"] = "0"
+        out = router.decide(payload, env=env, here=HERE)
+    except Exception:
+        out = {}
+    sys.stdout.write(json.dumps(out, sort_keys=True))
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

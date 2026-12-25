@@ -1,0 +1,1 @@
+{ "name": "siso-warm", "version": "0.1.0", "description": "Keeps a waiting chat in Claude's 5-minute cache, so the next message does not pay for the whole chat again.", "author": { "name": "SISO" }, "license": "UNLICENSED" }

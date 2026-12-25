@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# siso-runtime-sync: copy
+"""siso-parity: does the new version of a command answer real calls the way the old one did? Run it before a rewrite lands.
+
+  siso-parity <command> [...] [--old origin/main] [--new HEAD] [--repo .] [--limit 12] [--days 14]
+  siso-parity --gone         [--old origin/main] [--new HEAD] [--repo .]     no logs, no sandbox: CI runs this one on every change
+
+The calls are the ones agents really made, read from the Claude and Codex logs on this Mac. Each runs three times: old, new, old
+again. What the two old runs disagree on is noise. A call runs in a sandbox that cannot save a file, use the network or signal
+another process, so replaying `release` or `kill` does nothing; calls that need those are counted as not compared.
+Exit 0 nothing changed, 1 an answer changed or a command is gone, 2 could not run. The output quotes agent logs: never commit it."""
+import argparse
+import collections
+import glob
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+SANDBOX = "/usr/bin/sandbox-exec"
+EXT = re.compile(r"\.(?:ts|mjs|js|py|sh)$")
+WALL = """(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath "%s"))
+(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/"))(deny signal)(allow signal (target self) (target children))
+(deny process-exec (literal "/bin/launchctl") (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/usr/bin/pbcopy"))"""
+WALLED = re.compile(r"Operation not permitted|[Pp]ermission ?[Dd]enied|PermissionError|readonly database|unable to open database|EPERM")
+USAGE = re.compile(r"unrecognized arguments|invalid choice|unknown (?:command|option|subcommand)|arguments are required|^usage:", re.M | re.I)
+CODE = (".", ":!*.md", ":!*.jsonl", ":!*.tsv", ":!research", ":!leverage", ":!docs", ":!factory", ":!*/tests/*", ":!tests/*")  # not notes, records or tests
+BROKE = "not understood any more"
+
+
+def shell_calls(path):
+    """(command text, folder) of every shell call in one agent log."""
+    with open(path, errors="replace") as log:
+        for line in log:
+            if len(line) > 2_000_000 or not ('"tool_use"' in line or "function_call" in line):
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            said = row.get("message")
+            for b in said["content"] if isinstance(said, dict) and isinstance(said.get("content"), list) else [row.get("payload")]:
+                if not isinstance(b, dict) or b.get("type") not in ("tool_use", "function_call"):
+                    continue
+                args = b.get("input", b.get("arguments"))
+                try:
+                    args = json.loads(args) if isinstance(args, str) else args
+                except ValueError:
+                    continue
+                text = (args.get("command") or args.get("cmd")) if isinstance(args, dict) else None
+                if text:
+                    yield " ".join(map(str, text)) if isinstance(text, list) else str(text), args.get("workdir") or row.get("cwd") or HOME
+
+
+def plain_calls(text, names):
+    """(command, arguments) for calls that mean the same when replayed: no variables, globs or piped input."""
+    for line in text.splitlines():
+        if len(line) > 2000 or not any(EXT.sub("", w) in names for w in re.findall(r"[\w.-]+", line)):
+            continue
+        lex = shlex.shlex(line, posix=True, punctuation_chars="();<>|&")
+        lex.whitespace_split = True
+        try:
+            tokens = [*lex, ";"]
+        except ValueError:
+            continue
+        call, piped = [], False
+        for t in tokens:
+            if "<" in t or ">" in t or not (set(t) <= set("();|&") or t in ("then", "do", "else")):
+                call.append(t)
+                continue
+            cut = next((i for i, x in enumerate(call) if "<" in x or ">" in x), len(call))
+            args = call[:cut - 1 if cut < len(call) and cut and call[cut - 1].isdigit() else cut]
+            while args and (re.match(r"[A-Z_]+=", args[0]) or args[0] in ("time", "python3", "node", "bash", "sh")):
+                args = args[1:]
+            name = EXT.sub("", os.path.basename(args[0])) if args else ""
+            if name in names and not piped and not any(re.search(r"[$`*{}~]", a) for a in args[1:]):
+                yield name, tuple(args[1:])
+            call, piped = [], t == "|"
+
+
+def real_calls(names, days):
+    """{command: {arguments: times}} and a folder each call was made in."""
+    found, where, seen, since = collections.defaultdict(collections.Counter), {}, set(), time.time() - days * 86400
+    seats = f"{HOME}/.config/siso-seat-hub/*/"
+    for root in [*glob.glob(seats + "projects"), *glob.glob(seats + "sessions"), f"{HOME}/.claude/projects", f"{HOME}/.codex/sessions"]:
+        for folder, _, files in os.walk(os.path.realpath(root)):
+            for path in (os.path.join(folder, f) for f in files if f.endswith(".jsonl")):
+                st = os.stat(path)
+                if st.st_mtime < since or st.st_ino in seen:
+                    continue
+                seen.add(st.st_ino)
+                for text, cwd in shell_calls(path):
+                    for name, args in plain_calls(text, names):
+                        found[name][args] += 1
+                        where[name, args] = cwd if os.path.isdir(cwd) else HOME
+    return found, where
+
+
+def pick(calls, limit):
+    """The most used calls, at most two of a kind (same first word, same options), so one habit does not fill the list."""
+    kinds, out = collections.Counter(), []
+    for args, _ in calls.most_common():
+        kind = args[:1] if args and args[0][0:1] != "-" else (), tuple(sorted({a.split("=")[0] for a in args if a.startswith("-")}))
+        kinds[kind] += 1
+        if kinds[kind] <= 2:
+            out.append(args)
+    return out[:limit]
+
+
+def still_called(repo, old, new):
+    """[(command, file:line of code that calls it)] for each command in old's bin/ that new has dropped."""
+    def git(*args):
+        done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, errors="replace")
+        if done.returncode > (args[0] == "grep"):  # grep: 1 is no match
+            raise RuntimeError(done.stderr.strip()[:300])
+        return done.stdout.splitlines()
+
+    was, now = ({p for p in git("ls-tree", "--name-only", ref, "bin/")} for ref in (old, new))
+    calls = []
+    for path in sorted(was - now):
+        named = re.compile(rf"(?<![\w.-]){re.escape(path)}(?![\w-]|\.\w)")
+        for hit in git("grep", "-nIF", "-e", path, new, "--", *CODE):
+            where, line, text = hit.removeprefix(new + ":").split(":", 2)
+            if named.search(text):
+                calls.append((path, f"{where}:{line}"))
+    return calls
+
+
+def tool_path(tree, name):
+    return next((p for e in ("", ".py", ".ts", ".mjs", ".js", ".sh") if os.access(p := f"{tree}/bin/{name}{e}", os.X_OK)), None)
+
+
+def answer(tree, name, args, cwd, tmp):
+    """(exit code, output), or None when it takes over 25 seconds."""
+    env = {**os.environ, "TMPDIR": tmp, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1", "PATH": f"{tree}/bin:{os.environ['PATH']}"}
+    p = subprocess.Popen([SANDBOX, "-p", WALL % tmp, tool_path(tree, name), *args], cwd=cwd, env=env, text=True, errors="replace",
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=25)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return None
+    return p.returncode, f"{out}\n--stderr--\n{err}".replace(tree, "<repo>").replace(tmp, "<tmp>")
+
+
+def judge(old, new, again):
+    if None in (old, new, again):
+        return "too slow"
+    if new[0] and USAGE.search(new[1]) and not (old[0] and USAGE.search(old[1])):
+        return BROKE
+    if WALLED.search(old[1]):
+        return "not compared: needs to save or the network"
+    if old[0] != again[0]:
+        return "not compared: varies by itself"
+    if new[0] != old[0]:
+        return f"exit {old[0]} became {new[0]}"
+    a, b, c = old[1], again[1], new[1]
+    if a != b:  # numbers move by themselves (times, counts, load); a line that moves in any other way is ignored
+        a, b, c = (re.sub(r"\d+", "#", x).splitlines() for x in (a, b, c))
+        steady = set(a) & set(b)
+        if len(steady) <= len(set(a)) / 2:
+            return "not compared: varies by itself"
+        return "same" if steady <= set(c) else "changed"
+    return "same" if c == a else "changed"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("commands", nargs="*")
+    ap.add_argument("--gone", action="store_true", help="only: does the new version still call a command it drops?")
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--old", default="origin/main")
+    ap.add_argument("--new", default="HEAD")
+    ap.add_argument("--limit", type=int, default=12)
+    ap.add_argument("--days", type=int, default=14)
+    o = ap.parse_args(argv)
+    if o.gone == bool(o.commands):
+        ap.error("name the commands to replay, or --gone by itself")
+    if o.gone:
+        try:
+            calls = still_called(o.repo, o.old, o.new)
+        except RuntimeError as e:
+            print(f"siso-parity: {e}", file=sys.stderr)
+            return 2
+        print("\n".join(f"{path}: GONE in {o.new}, and {where} still calls it" for path, where in calls) or f"siso-parity: {o.new} calls no command that it drops from {o.old}")
+        return int(bool(calls))
+    if not os.path.exists(SANDBOX):
+        print("siso-parity: only a Mac has the sandbox this needs; nothing was run", file=sys.stderr)
+        return 2
+    os.nice(10)
+    names = [EXT.sub("", os.path.basename(c)) for c in o.commands]
+    found, where = real_calls(set(names), o.days)
+    differs = False
+    with tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp")) as top:
+        trees = {"old": f"{top}/old", "new": f"{top}/new"}
+        os.mkdir(tmp := f"{top}/tmp")
+        for side, ref in (("old", o.old), ("new", o.new)):
+            os.mkdir(trees[side])
+            tar = subprocess.run(["git", "-C", o.repo, "archive", ref], stdout=subprocess.PIPE)
+            if tar.returncode or subprocess.run(["tar", "-x", "-C", trees[side]], input=tar.stdout).returncode:
+                return 2
+        for name in names:
+            times = found[name].total()
+            if not tool_path(trees["old"], name):
+                print(f"{name}: not a command in {o.old}")
+            elif not tool_path(trees["new"], name):
+                differs = True
+                print(f"{name}: GONE in {o.new}; agents called it {times} times in {o.days} days")
+            else:
+                verdicts, notes = collections.Counter(), []
+                for args in pick(found[name], o.limit):
+                    old, new, again = (answer(trees[s], name, args, where[name, args], tmp) for s in ("old", "new", "old"))
+                    verdict = judge(old, new, again)
+                    verdicts[verdict] += 1
+                    if verdict in ("changed", BROKE) or verdict.startswith("exit"):
+                        differs = True
+                        was, now = old[1].splitlines(), new[1].splitlines()
+                        notes += [f"  {verdict}: {name} {shlex.join(args)[:150]}", *(f"    - {x[:170]}" for x in was if x not in now)][:4]
+                        notes += [f"    + {x[:170]}" for x in now if x not in was][:3]
+                print(f"{name}: {times} real calls, {len(found[name])} different; " + (", ".join(f"{n} {v}" for v, n in verdicts.most_common()) or "none to replay"))
+                print("\n".join(notes), end="\n" if notes else "")
+    return int(differs)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

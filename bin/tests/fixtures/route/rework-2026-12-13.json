@@ -1,0 +1,261 @@
+{
+ "schema": "siso-route-sim/1",
+ "_note": "Sanitized replay of the five 13 Dec 2026 rework cases: #158-#161 each red on CI for a bin/siso-* missing from SISO_OS_TOOLS (caught by test_runtime_sync), and six research return.json files of which the ingest dry run rejected 51 of 52 rows (one case). Fake thread ids, commits and trees. Measured: CI median 2.2 min creation to green. Estimates (labelled est): 30-60 min per rework cycle from the owner's 13 Dec account (the research case is assumed to cost the same), 1-5 min for the worker to fix a failed accept locally. Receipts have the shape `siso-route accept` printed on the known-bad controls (exit=1), with fake trees.",
+ "params": {
+  "ready_at": 0,
+  "lead_min_per_message": 0
+ },
+ "trees": {
+  "3333333333333333333333333333333333333333": "e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3",
+  "4444444444444444444444444444444444444444": "e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4",
+  "5555555555555555555555555555555555555555": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+  "6666666666666666666666666666666666666666": "e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6",
+  "7777777777777777777777777777777777777777": "e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7"
+ },
+ "route": {
+  "schema": "siso-route/1",
+  "plans": {
+   "mini": {
+    "claudeAgent": "plan-a"
+   },
+   "laptop": {
+    "claudeOne": "plan-a"
+   }
+  },
+  "rooms": {
+   "mini": {
+    "host": "mini",
+    "verdict": "available"
+   },
+   "laptop": {
+    "host": "laptop",
+    "verdict": "available"
+   }
+  },
+  "roles": [
+   {
+    "role": "lead",
+    "who": "thread:t-lead-01",
+    "allowed_plans": [
+     "plan-a"
+    ],
+    "allowed_machines": [
+     "mini",
+     "laptop"
+    ],
+    "machine": "mini",
+    "executed": null,
+    "consumer": {
+     "who": "thread:t-ci-01",
+     "check": "gh pr checks 1 --repo example/os"
+    },
+    "ongoing": "lead rework replay",
+    "resume": "return from thread:t-impl-01"
+   },
+   {
+    "role": "implementer",
+    "who": "thread:t-impl-01",
+    "allowed_plans": [
+     "plan-a"
+    ],
+    "allowed_machines": [
+     "mini",
+     "laptop"
+    ],
+    "machine": "mini",
+    "executed": null,
+    "consumer": {
+     "who": "thread:t-ci-01",
+     "check": "python3 -m unittest bin/tests/test_runtime_sync.py"
+    },
+    "ongoing": "implementer rework replay",
+    "resume": {
+     "kind": "room_go",
+     "host": "mini"
+    }
+   }
+  ]
+ },
+ "events": [
+  {
+   "t": 0,
+   "id": "C1-pr158",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "result",
+    "status": "ready",
+    "work_id": "wk-c1-pr158",
+    "attempt": 1,
+    "artifact": {
+     "kind": "commit",
+     "repo": "example/os",
+     "sha": "3333333333333333333333333333333333333333"
+    },
+    "acceptance": "ACCEPT tree=e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3 dirty=0 check=58da8d29b8f7cd619eec6bbaf9e69bbd1cfd54ed43719ae96ba318b2dbd341d4 exit=1 secs=0.4 head=3333333333333333333333333333333333333333"
+   }
+  },
+  {
+   "t": 60,
+   "id": "C2-pr159",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "result",
+    "status": "ready",
+    "work_id": "wk-c2-pr159",
+    "attempt": 1,
+    "artifact": {
+     "kind": "commit",
+     "repo": "example/os",
+     "sha": "4444444444444444444444444444444444444444"
+    },
+    "acceptance": "ACCEPT tree=e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4 dirty=0 check=58da8d29b8f7cd619eec6bbaf9e69bbd1cfd54ed43719ae96ba318b2dbd341d4 exit=1 secs=0.4 head=4444444444444444444444444444444444444444"
+   }
+  },
+  {
+   "t": 120,
+   "id": "C3-pr160",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "result",
+    "status": "ready",
+    "work_id": "wk-c3-pr160",
+    "attempt": 1,
+    "artifact": {
+     "kind": "commit",
+     "repo": "example/os",
+     "sha": "5555555555555555555555555555555555555555"
+    },
+    "acceptance": "ACCEPT tree=e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5 dirty=0 check=58da8d29b8f7cd619eec6bbaf9e69bbd1cfd54ed43719ae96ba318b2dbd341d4 exit=1 secs=0.4 head=5555555555555555555555555555555555555555"
+   }
+  },
+  {
+   "t": 180,
+   "id": "C4-pr161",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "result",
+    "status": "ready",
+    "work_id": "wk-c4-pr161",
+    "attempt": 1,
+    "artifact": {
+     "kind": "commit",
+     "repo": "example/os",
+     "sha": "6666666666666666666666666666666666666666"
+    },
+    "acceptance": "ACCEPT tree=e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6 dirty=0 check=58da8d29b8f7cd619eec6bbaf9e69bbd1cfd54ed43719ae96ba318b2dbd341d4 exit=1 secs=0.4 head=6666666666666666666666666666666666666666"
+   }
+  },
+  {
+   "t": 240,
+   "id": "C5-research",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "result",
+    "status": "ready",
+    "work_id": "wk-c5-research",
+    "attempt": 1,
+    "artifact": {
+     "kind": "commit",
+     "repo": "example/os",
+     "sha": "7777777777777777777777777777777777777777"
+    },
+    "acceptance": "ACCEPT tree=e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7 dirty=0 check=32f89e73595100913129c6b07877fd69c4a1a016384f5395bf6e4a1b91b3ee2c exit=1 secs=0.4 head=7777777777777777777777777777777777777777"
+   },
+   "route_patch": {
+    "thread:t-impl-01": {
+     "consumer": {
+      "who": "thread:t-atlas-01",
+      "check": "siso-leverage-ingest ingest --dry-run return.json"
+     }
+    }
+   }
+  }
+ ],
+ "faults": [
+  {
+   "id": "C1-pr158",
+   "code": "CHECK_FAILED",
+   "event": "C1-pr158",
+   "t": 0,
+   "baseline_caught_at": 2.2,
+   "cycle_min_est": [
+    30,
+    60
+   ],
+   "local_min_est": [
+    1,
+    5
+   ]
+  },
+  {
+   "id": "C2-pr159",
+   "code": "CHECK_FAILED",
+   "event": "C2-pr159",
+   "t": 60,
+   "baseline_caught_at": 62.2,
+   "cycle_min_est": [
+    30,
+    60
+   ],
+   "local_min_est": [
+    1,
+    5
+   ]
+  },
+  {
+   "id": "C3-pr160",
+   "code": "CHECK_FAILED",
+   "event": "C3-pr160",
+   "t": 120,
+   "baseline_caught_at": 122.2,
+   "cycle_min_est": [
+    30,
+    60
+   ],
+   "local_min_est": [
+    1,
+    5
+   ]
+  },
+  {
+   "id": "C4-pr161",
+   "code": "CHECK_FAILED",
+   "event": "C4-pr161",
+   "t": 180,
+   "baseline_caught_at": 182.2,
+   "cycle_min_est": [
+    30,
+    60
+   ],
+   "local_min_est": [
+    1,
+    5
+   ]
+  },
+  {
+   "id": "C5-research",
+   "code": "CHECK_FAILED",
+   "event": "C5-research",
+   "t": 240,
+   "baseline_caught_at": 240,
+   "cycle_min_est": [
+    30,
+    60
+   ],
+   "local_min_est": [
+    1,
+    5
+   ]
+  }
+ ]
+}

@@ -1,0 +1,65 @@
+#!/bin/sh
+# timeout: GNU `timeout [-s SIG] [-k DUR] [--preserve-status] [--foreground] [-v] DUR CMD [ARG]...` on every SISO
+# host. macOS ships none: 274 agent calls in one week got "command not found" (trim audit BT-07, 17 Dec 2026).
+# Runs the first compiled gtimeout or timeout on PATH, then Homebrew's GNU coreutils even when unlinked. Scripts are
+# skipped: this shim, and stubs such as the Mini's 18-line perl /opt/homebrew/bin/gtimeout (no -s, no fractions).
+# Else the perl below: exit 124 on timeout, 137 once it had to KILL, 125 on a bad call, 126/127 if CMD can't run,
+# else CMD's own status.
+# siso-runtime-sync: copy
+IFS=:; set -f
+for d in $PATH; do
+  for t in "$d/gtimeout" "$d/timeout"; do
+    [ -x "$t" ] && [ -f "$t" ] && ! [ "$t" -ef "$0" ] && [ "$(head -c 2 "$t")" != '#!' ] && exec "$t" "$@"
+  done
+done
+for t in /opt/homebrew/opt/coreutils/bin/gtimeout /usr/local/opt/coreutils/bin/gtimeout; do
+  [ -x "$t" ] && exec "$t" "$@"
+done
+exec perl -x "$0" "$@"
+#!perl
+use strict; use POSIX (); use Time::HiRes (); use Config;
+my ($sig, $kill, $keep, $fg, $verbose, $timed_out) = ('TERM', 0, 0, 0, 0, 0);
+sub fail { print STDERR "timeout: $_[0]\n"; exit 125 }
+sub dur {
+    my $d = shift // '';
+    $d =~ /^(\d+\.?\d*|\.\d+)([smhd]?)$/ or fail("invalid time interval '$d'");
+    $1 * {'' => 1, s => 1, m => 60, h => 3600, d => 86400}->{$2};
+}
+sub signame {
+    my $s = shift // ''; (my $n = uc $s) =~ s/^SIG//;
+    $n = (split ' ', $Config{sig_name})[$n] // '' if $n =~ /^\d+$/;
+    exists $SIG{$n} && $n ne 'ZERO' ? $n : fail("invalid signal '$s'");
+}
+while (@ARGV && $ARGV[0] =~ /^-./) {
+    my $o = shift @ARGV;
+    last if $o eq '--';
+    if    ($o =~ /^(?:-s|--signal=?)(.*)$/)     { $sig = signame(length $1 ? $1 : shift @ARGV) }
+    elsif ($o =~ /^(?:-k|--kill-after=?)(.*)$/) { $kill = dur(length $1 ? $1 : shift @ARGV) }
+    elsif ($o eq '--preserve-status') { $keep = 1 }
+    elsif ($o eq '--foreground')      { $fg = 1 }
+    elsif ($o eq '-v' || $o eq '--verbose') { $verbose = 1 }
+    else  { fail("invalid option '$o'") }
+}
+my $secs = dur(shift @ARGV);
+@ARGV or fail('missing operand');
+setpgrp(0, 0) unless $fg;  # like GNU: timeout and CMD share a new process group, so CMD's children are timed out too
+my $pid = fork // fail("fork failed: $!");
+unless ($pid) {
+    exec { $ARGV[0] } @ARGV;
+    print STDERR "timeout: failed to run command '$ARGV[0]': $!\n";
+    POSIX::_exit($!{ENOENT} ? 127 : 126);
+}
+sub arm { Time::HiRes::alarm($_[0] < 1e8 ? $_[0] : 1e8) }
+sub relay {  # on the timeout (ALRM) or a signal sent to timeout itself: pass it to CMD, then arm -k's KILL once
+    my $s = $_[0] eq 'ALRM' ? do { $timed_out = 1; $sig } : $_[0];
+    if ($kill) { $sig = 'KILL'; arm($kill); $kill = 0 }
+    print STDERR "timeout: sending signal $s to command '$ARGV[0]'\n" if $verbose;
+    kill $s, $pid;
+    unless ($fg) { $SIG{$s} = 'IGNORE' unless $s eq 'KILL'; kill $s, 0 }  # the group KILL ends this process too: 137
+    kill 'CONT', ($fg ? $pid : 0) unless $s eq 'KILL' || $s eq 'CONT';
+}
+$SIG{$_} = \&relay for qw(ALRM INT TERM HUP QUIT);
+arm($secs) if $secs > 0;
+waitpid($pid, 0);  # perl retries it after each signal handler runs
+my $st = $?;
+exit($timed_out && !$keep && ($st & 127) != 9 ? 124 : $st & 127 ? 128 + ($st & 127) : $st >> 8);

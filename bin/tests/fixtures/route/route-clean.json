@@ -1,0 +1,134 @@
+{
+ "schema": "siso-route/1",
+ "model_policy": "governed",
+ "work_id": "wk-042",
+ "plans": {
+  "mini": {
+   "claudeAgent": "plan-a",
+   "claudeTwo": "plan-b"
+  },
+  "laptop": {
+   "claudeAgent": "plan-b",
+   "claudeOne": "plan-a"
+  }
+ },
+ "rooms": {
+  "mini": {
+   "host": "mini",
+   "verdict": "available"
+  },
+  "laptop": {
+   "host": "laptop",
+   "verdict": "available"
+  }
+ },
+ "roles": [
+  {
+   "role": "lead",
+   "who": "thread:t-lead-01",
+   "allowed_plans": [
+    "plan-a"
+   ],
+   "allowed_machines": [
+    "mini",
+    "laptop"
+   ],
+   "machine": "mini",
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "claudeAgent",
+    "plan": null
+   },
+   "consumer": {
+    "who": "thread:t-int-01",
+    "check": "gh pr checks 12 --repo example/app"
+   },
+   "ongoing": "own wk-042 to an accepted result",
+   "resume": "PR #12 CI conclusion on 222222222222"
+  },
+  {
+   "role": "implementer",
+   "who": "thread:t-impl-01",
+   "allowed_plans": [
+    "plan-a"
+   ],
+   "allowed_machines": [
+    "mini",
+    "laptop"
+   ],
+   "machine": "mini",
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "claudeAgent",
+    "plan": null
+   },
+   "consumer": {
+    "who": "thread:t-ver-01",
+    "check": "npm test -- --filter wk-042"
+   },
+   "ongoing": "implement wk-042",
+   "resume": {
+    "kind": "room_go",
+    "host": "mini"
+   }
+  },
+  {
+   "role": "verifier",
+   "who": "thread:t-ver-01",
+   "allowed_plans": [
+    "plan-a",
+    "plan-b"
+   ],
+   "allowed_machines": [
+    "laptop",
+    "mini"
+   ],
+   "machine": "laptop",
+   "executed": null,
+   "consumer": {
+    "who": "thread:t-int-01",
+    "check": "siso-route check route.json"
+   },
+   "ongoing": "verify wk-042 on the PR head",
+   "resume": {
+    "kind": "return",
+    "who": "thread:t-impl-01"
+   }
+  },
+  {
+   "role": "integration",
+   "who": "thread:t-int-01",
+   "allowed_plans": [
+    "plan-a"
+   ],
+   "allowed_machines": [
+    "laptop"
+   ],
+   "machine": "laptop",
+   "executed": null,
+   "consumer": {
+    "who": "thread:t-cons-01",
+    "check": "npm run verify"
+   },
+   "ongoing": "merge wk-042 on green",
+   "resume": {
+    "kind": "return",
+    "who": "thread:t-ver-01"
+   }
+  },
+  {
+   "role": "consumer",
+   "who": "thread:t-cons-01",
+   "allowed_plans": [
+    "plan-b"
+   ],
+   "allowed_machines": [
+    "laptop"
+   ],
+   "machine": "laptop",
+   "executed": null,
+   "ongoing": "use wk-042",
+   "resume": "return from thread:t-int-01"
+  }
+ ]
+}

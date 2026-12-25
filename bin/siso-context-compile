@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""siso-context-compile: one deterministic, byte-budgeted Turn-0 context bundle. Local only, 0 network, 0 LLM tokens.
+
+  siso-context-compile <repo-path-or-name> [<path-or-symbol...>] [--auto] [--recent-hours 48] [--goal TEXT]
+                       [--budget-bytes 8000] [--json] [--json-full] [--codegraph-db PATH] [--lease-db PATH]
+
+For each symbol: definition(s) with a short code frame, 1-hop callers and callees, the tests that exercise it. For each
+path: what it defines. Then the last 5 commits on those paths, the exact targeted test invocation and the nearest
+AGENTS.md / module.json check command. Uses the siso-codegraph
+index read-only when the repo is indexed (lines re-validated against the working tree), else a `git grep` slice.
+
+repo: a path, or a codegraph registry name (siso-os, siso-omarchy, ...). A frozen LIVE checkout is refused; secrets,
+.credentials/, .env*, key files and client/private paths never appear in the output.
+--json prints the bundle plus compact metadata; --json-full adds every structured slice (not budget-capped).
+Exit codes: 0 ok, 1 bad input. Module: tools/control_plane/context_compiler.py; tests:
+bin/tests/test_context_compiler.py.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+
+from control_plane import context_compiler as CC  # noqa: E402
+
+COMPACT = ("schema", "repo", "targets", "index", "tests", "invocations", "checks", "leases", "refused", "dropped",
+           "budget_bytes", "bundle_bytes", "ms", "bundle")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="siso-context-compile", description=__doc__.split("\n")[0])
+    ap.add_argument("repo")
+    ap.add_argument("targets", nargs="*")
+    ap.add_argument("--auto", action="store_true", help="Turn-0 discovery from dirty + recent commits")
+    ap.add_argument("--recent-hours", type=int, default=CC.DEFAULT_RECENT_HOURS)
+    ap.add_argument("--goal", help="Optional goal text for semantic overlap against active leases")
+    ap.add_argument("--budget-bytes", type=int, default=CC.DEFAULT_BUDGET)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--json-full", action="store_true")
+    ap.add_argument("--codegraph-db")
+    ap.add_argument("--lease-db")
+    a = ap.parse_args(argv)
+    if not a.auto and not a.targets:
+        print("siso-context-compile: pass at least one target path/symbol, or --auto", file=sys.stderr)
+        return 1
+    try:
+        res = CC.compile_bundle(
+            a.repo, a.targets, a.budget_bytes, a.codegraph_db,
+            lease_db=a.lease_db, goal=a.goal, auto=a.auto, recent_hours=a.recent_hours,
+        )
+    except ValueError as e:
+        print(f"siso-context-compile: {e}", file=sys.stderr)
+        return 1
+    if a.json_full:
+        print(json.dumps(res, indent=1))
+    elif a.json:
+        print(json.dumps({k: res[k] for k in COMPACT}, indent=1))
+    else:
+        print(res["bundle"])
+        print(f"-- {res['bundle_bytes']} B, {res['ms']} ms, {res['index']}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

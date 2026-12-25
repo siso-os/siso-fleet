@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Save or read one private checkpoint in this Git worktree."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+RESULTS = ("untested", "pass", "fail")
+
+
+def checkout(repo):
+    # Git hooks can export a different checkout. Never consult a remote.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel", "--absolute-git-dir", "HEAD", "--abbrev-ref", "HEAD"],
+        cwd=repo, env=dict(env, GIT_NO_LAZY_FETCH="1"), capture_output=True, text=True,
+    )
+    if git.returncode or len(git.stdout.splitlines()) != 4:
+        raise ValueError("Select a Git worktree with a commit.")
+    root, gitdir, head, branch = git.stdout.splitlines()
+    return Path(root), Path(gitdir) / "siso-resume.json", head, branch
+
+
+def short(value):
+    if not isinstance(value, str) or not value.strip() or not value.isprintable() or len(value) > 240:
+        raise ValueError("Use a short, nonempty line (up to 240 characters).")
+    return value
+
+
+def fingerprint(root, name):
+    rel = Path(name)
+    path = root / rel
+    if (rel.is_absolute() or ".." in rel.parts or ".git" in name.lower().split("/")
+            or not name.isprintable() or path.resolve() != path or not path.is_file()):
+        raise ValueError("Use regular, repo-relative files without symlinks or Git metadata.")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        mode = stat.S_IMODE(os.fstat(stream.fileno()).st_mode)
+        for chunk in iter(lambda: stream.read(131072), b""):
+            digest.update(chunk)
+    return f"{mode:o}-{digest.hexdigest()}"
+
+
+def save(target, record):
+    # Same directory for atomic replacement. NamedTemporaryFile creates mode 0600.
+    stream = tempfile.NamedTemporaryFile(dir=target.parent, mode="w", delete=False)
+    try:
+        with stream:
+            json.dump(record, stream)
+        os.replace(stream.name, target)
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
+
+
+def show(root, target, head, branch):
+    if not target.exists():
+        print("No checkpoint in this worktree.")
+        return 1
+    if target.is_symlink() or not target.is_file():
+        raise ValueError("Invalid checkpoint file.")
+    saved = json.loads(target.read_bytes())
+    files = saved["files"]
+    if not isinstance(files, dict) or not files or saved["status"] not in RESULTS:
+        raise ValueError("Invalid checkpoint.")
+    changes = []
+    if saved["root"] != str(root):
+        changes.append("worktree")
+    if saved["head"] != head:
+        changes.append("HEAD")
+    if saved["branch"] != branch:
+        changes.append("branch")
+    for name, previous in files.items():
+        try:
+            if fingerprint(root, name) == previous:
+                continue
+        except (OSError, ValueError, RuntimeError):
+            pass  # Missing, unreadable or replaced with a symlink.
+        changes.append(name if name.isprintable() else "invalid path")
+
+    summary = ("STALE — recheck changes in " + ", ".join(changes) if changes
+               else "HEAD, branch and listed files unchanged")
+    print(f"{summary}\nSaved {short(saved['time'])} on {short(saved['branch'])} @ {short(saved['head'])[:12]}")
+    print(f"Goal  {short(saved['goal'])}\nNext  {short(saved['next'])}")
+    print("Files " + ", ".join(map(ascii, files)))
+    label = "Previous check (rerun)" if changes else "Recorded check"
+    print(f"{label}  {saved['status']}  {short(saved['check'])}")
+    return 1 if changes else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", default=".", help="select checkout (default: current directory)")
+    commands = parser.add_subparsers(dest="command")
+    write = commands.add_parser("save", help="replace this worktree's checkpoint")
+    write.add_argument("--goal", required=True)
+    write.add_argument("--next", required=True)
+    write.add_argument("--file", action="append", required=True, help="repo-relative input, repeat for each file")
+    write.add_argument("--status", choices=RESULTS, default="untested")
+    write.add_argument("--check", help="short check name or command, never executed")
+    commands.add_parser("show", help="compare the checkpoint to this worktree (default)")
+    commands.add_parser("clear", help="forget this worktree's checkpoint")
+    args = parser.parse_args()
+    root, target, head, branch = checkout(args.repo)
+    if args.command == "save":
+        if args.status != "untested" and args.check is None:
+            parser.error("--check is required for pass or fail")
+        record = dict(root=str(root), head=head, branch=short(branch),
+                      time=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%MZ"),
+                      goal=short(args.goal), next=short(args.next), status=args.status,
+                      check=short(args.check) if args.check is not None else "-",
+                      files={name: fingerprint(root, name) for name in args.file})
+        save(target, record)
+        print(f"Saved {branch} @ {head[:12]}.")
+    elif args.command == "clear":
+        target.unlink(missing_ok=True)
+        print("Checkpoint cleared.")
+    else:
+        return show(root, target, head, branch)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        print("siso-resume:", error if type(error) is ValueError else "Cannot read or write checkpoint or inputs.",
+              file=sys.stderr)
+        sys.exit(2)

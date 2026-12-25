@@ -1,0 +1,7 @@
+#!/bin/sh
+# siso-find is now `siso have`: everything we own, on one screen. On 19 real requests where an agent had missed existing
+# work, a small model reading that list named the right thing for 17; this command's own search led it there for 4 (22 Dec
+# 2026). The old name stays while agents still type it: `siso-unused` says when nobody does, and then this file goes.
+echo 'siso-find is now `siso have` (what we own), `siso-codegraph find <name>` (our code), `siso how` (working as an agent) and `siso ask "<question>"` (a software problem).' >&2
+command -v siso >/dev/null || { echo 'siso-find: no `siso` on this machine; run `siso-runtime-sync apply`' >&2; exit 1; }
+exec siso have

@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Wait for a transition. Exit 0 on completion, 124 on timeout, 1 on errors."""
+import argparse
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, closing
+from pathlib import Path
+
+
+def remaining(end):
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def wait_pid(pid, end):
+    try:
+        if hasattr(select, 'kqueue'):
+            with closing(select.kqueue()) as queue:
+                event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                                      flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+                if not queue.control([event], 1, remaining(end)):
+                    raise TimeoutError
+                return
+        if hasattr(os, 'pidfd_open'):
+            with ExitStack() as stack:
+                fd = os.pidfd_open(pid)
+                stack.callback(os.close, fd)
+                poll = stack.enter_context(select.epoll())
+                poll.register(fd, select.EPOLLIN)
+                if not poll.poll(remaining(end)):
+                    raise TimeoutError
+                return
+    except ProcessLookupError:
+        return
+    except TimeoutError:
+        raise
+    except OSError:
+        pass
+    while alive(pid):
+        time.sleep(min(.2, remaining(end)))
+
+
+def stamp(path):
+    try:
+        s = path.lstat()
+        return s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size
+    except FileNotFoundError:
+        return None
+
+
+def watcher(stack, path):
+    import ctypes
+    parent = path.parent
+    while not parent.exists():
+        parent = parent.parent
+    targets = [parent]
+    if not path.is_symlink() and path.exists():
+        targets.append(path)
+    if hasattr(select, 'kqueue'):
+        queue = stack.enter_context(closing(select.kqueue()))
+        for target in targets:
+            fd = os.open(target, getattr(os, 'O_EVTONLY', os.O_RDONLY) | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            mask = (select.KQ_NOTE_WRITE | select.KQ_NOTE_DELETE | select.KQ_NOTE_ATTRIB
+                    | select.KQ_NOTE_RENAME | select.KQ_NOTE_EXTEND)
+            queue.control([select.kevent(fd, filter=select.KQ_FILTER_VNODE,
+                                         flags=select.KQ_EV_ADD, fflags=mask)], 0)
+        return lambda delay: queue.control(None, 1, delay)
+    if sys.platform.startswith('linux'):
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), 'inotify_init1')
+        stack.callback(os.close, fd)
+        # MODIFY, ATTRIB, MOVED_FROM/TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF
+        for target in targets:
+            if libc.inotify_add_watch(fd, os.fsencode(target), 0xfc6) < 0:
+                raise OSError(ctypes.get_errno(), 'inotify_add_watch')
+        poll = stack.enter_context(select.epoll())
+        poll.register(fd, select.EPOLLIN)
+        return poll.poll
+    raise NotImplementedError
+
+
+def wait_path(path, event, end):
+    initial = stamp(path)
+    while True:
+        with ExitStack() as stack:
+            try:
+                block = watcher(stack, path)
+            except (OSError, AttributeError, NotImplementedError):
+                block = lambda delay: time.sleep(min(.2, delay))
+            # Recheck after registration to close the stat-to-watch race.
+            current = stamp(path)
+            if ((event == 'create' and current is not None)
+                    or (event == 'delete' and current is None)
+                    or (event == 'modify' and current is not None and current != initial)):
+                return
+            block(remaining(end))
+
+
+def request(route, cache, token, end):
+    import json
+    import urllib.error
+    import urllib.request
+    headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'siso-wait'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    if route in cache:
+        headers['If-None-Match'] = cache[route][0]
+    req = urllib.request.Request('https://api.github.com/repos/' + route, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=remaining(end)) as response:
+            data = json.load(response)
+            cache.pop(route, None)
+            if response.headers.get('ETag'):
+                cache[route] = response.headers['ETag'], data
+            return data
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and route in cache:
+            return cache[route][1]
+        raise
+
+
+def github(args, end):
+    import json
+    token = os.getenv('GH_TOKEN') or os.getenv('GITHUB_TOKEN')
+    if not token:
+        try:
+            token = subprocess.check_output(['gh', 'auth', 'token', '--hostname', 'github.com'],
+                                            stderr=subprocess.DEVNULL, text=True,
+                                            timeout=remaining(end)).strip()
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    cache = {}
+    delay = 1
+    previous = None
+
+    def get(route):
+        return request(args.repo + '/' + route, cache, token, end)
+
+    while True:
+        if args.command == 'gh-run':
+            run = get(f'actions/runs/{args.number}')
+            result = {k: run.get(k) for k in ('id', 'status', 'conclusion', 'html_url')}
+            done = run['status'] == 'completed'
+        else:
+            pr = get(f'pulls/{args.number}')
+            sha = pr['head']['sha']
+            result = dict(sha=sha, merged=pr['merged'], url=pr['html_url'])
+            done = pr['merged']
+            if args.until == 'checks':
+                checks = []
+                page = 1
+                while True:
+                    batch = get(f'commits/{sha}/check-runs?per_page=100&page={page}')
+                    checks.extend(batch['check_runs'])
+                    if len(checks) >= batch['total_count'] or not batch['check_runs']:
+                        break
+                    page += 1
+                status = get(f'commits/{sha}/status?per_page=100')
+                statuses = list(status.get('statuses', []))
+                page = 1
+                while statuses and len(statuses) < status['total_count']:
+                    page += 1
+                    more = get(f'commits/{sha}/status?per_page=100&page={page}')['statuses']
+                    if not more:
+                        break
+                    statuses.extend(more)
+                pending = sum(c['status'] != 'completed' for c in checks)
+                pending += sum(s['state'] == 'pending' for s in statuses)
+                result.update(checks=len(checks), pending=pending,
+                              status=status['state'] if status['total_count'] else None,
+                              conclusions=[c['conclusion'] for c in checks])
+                done = (bool(checks or status['total_count']) and not pending
+                        and len(checks) >= batch['total_count']
+                        and len(statuses) >= status['total_count'])
+            elif not done and pr['state'] == 'closed':
+                raise ValueError('PR closed without merge')
+        if done:
+            print(json.dumps(result))
+            return
+        delay = min(15, delay * 1.5) if result == previous else 1
+        previous = result
+        time.sleep(min(delay, remaining(end)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('pid', 'path', 'gh-pr', 'gh-run'):
+        cmd = commands.add_parser(name)
+        cmd.add_argument('--timeout', type=float, default=3600, help='seconds (default 3600)')
+        if name == 'pid':
+            cmd.add_argument('pid', type=int)
+        elif name == 'path':
+            cmd.add_argument('path', type=Path)
+            cmd.add_argument('--event', choices=['create', 'modify', 'delete'], default='create')
+        else:
+            cmd.add_argument('repo')
+            cmd.add_argument('number', type=int)
+            if name == 'gh-pr':
+                cmd.add_argument('--until', choices=['checks', 'merged'], default='checks')
+    args = parser.parse_args()
+    if not 0 < args.timeout <= 2000000:
+        parser.error('timeout must be positive and at most 2000000 seconds')
+    end = time.monotonic() + args.timeout
+    try:
+        if args.command == 'pid':
+            if not 0 < args.pid < 2**31:
+                parser.error('invalid pid')
+            wait_pid(args.pid, end)
+        elif args.command == 'path':
+            wait_path(args.path.absolute(), args.event, end)
+        else:
+            if not re.fullmatch(r'[\w.-]+/[\w.-]+', args.repo) or args.number <= 0:
+                parser.error('invalid repository or number')
+            github(args, end)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return 124
+    except (OSError, ValueError, KeyError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

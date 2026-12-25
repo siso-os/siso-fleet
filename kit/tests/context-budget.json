@@ -1,0 +1,17 @@
+{
+  "schema": "siso.context-budget/1",
+  "max_bytes": {
+    "seat.md (largest machine)": 3860,
+    "owner.md (standing threads)": 2800,
+    "skill names and descriptions": 6200,
+    "subagent descriptions": 1600,
+    "mcp siso-control tools/list": 3700,
+    "mcp siso-codegraph tools/list": 8500
+  },
+  "why_larger": {
+    "seat.md (largest machine)": {
+      "to": 3860,
+      "why": "Where to get in, which AI plan has room, and which merge command works in which repo. Opus 5.6, one run each on 23 Dec, before and with `siso access` and these lines: count our Cloudflare projects 13 steps, then 3; give a deploy command 17, then 5; name the plan with most room 17 and wrong (it chose the empty one), then 1 and right. The old merge line named a command GitHub refuses in siso and in a partner's repo. Then `siso data find`: three questions about our own documents, 24 Dec, a fresh Haiku 5.5 each time. Without the line none of three found the document in 10 steps; with it all three did, in 2 to 7."
+    }
+  }
+}

@@ -1,0 +1,373 @@
+{
+ "schema": "siso-route-sim/1",
+ "_note": "Sanitized replay of the 2026-12-13 failure pattern. Fake thread ids, fake plan labels, fake SHAs. Minutes on a simulated clock.",
+ "params": {
+  "ready_at": 140,
+  "lead_min_per_message": 2
+ },
+ "route": {
+  "schema": "siso-route/1",
+  "work_id": "wk-042",
+  "plans": {
+   "mini": {
+    "claudeAgent": "plan-a",
+    "claudeTwo": "plan-b"
+   },
+   "laptop": {
+    "claudeAgent": "plan-b",
+    "claudeOne": "plan-a"
+   }
+  },
+  "rooms": {
+   "mini": {
+    "host": "mini",
+    "verdict": "available"
+   },
+   "laptop": {
+    "host": "laptop",
+    "verdict": "available"
+   }
+  },
+  "roles": [
+   {
+    "role": "lead",
+    "who": "thread:t-lead-01",
+    "allowed_plans": [
+     "plan-a"
+    ],
+    "allowed_machines": [
+     "mini",
+     "laptop"
+    ],
+    "machine": "mini",
+    "executed": {
+     "machine": "mini",
+     "provider_instance": "claudeAgent",
+     "plan": null
+    },
+    "consumer": {
+     "who": "thread:t-int-01",
+     "check": "gh pr checks 12 --repo example/app"
+    },
+    "ongoing": "own wk-042 to an accepted result",
+    "resume": "PR #12 CI conclusion on 222222222222"
+   },
+   {
+    "role": "implementer",
+    "who": "thread:t-impl-01",
+    "allowed_plans": [
+     "plan-a"
+    ],
+    "allowed_machines": [
+     "mini",
+     "laptop"
+    ],
+    "machine": "mini",
+    "executed": {
+     "machine": "mini",
+     "provider_instance": "claudeAgent",
+     "plan": null
+    },
+    "consumer": {
+     "who": "thread:t-ver-01",
+     "check": "npm test -- --filter wk-042"
+    },
+    "ongoing": "implement wk-042",
+    "resume": {
+     "kind": "room_go",
+     "host": "mini"
+    }
+   },
+   {
+    "role": "verifier",
+    "who": "thread:t-ver-01",
+    "allowed_plans": [
+     "plan-a",
+     "plan-b"
+    ],
+    "allowed_machines": [
+     "laptop",
+     "mini"
+    ],
+    "machine": "laptop",
+    "executed": null,
+    "consumer": {
+     "who": "thread:t-int-01",
+     "check": "siso-route check route.json"
+    },
+    "ongoing": "verify wk-042 on the PR head",
+    "resume": {
+     "kind": "return",
+     "who": "thread:t-impl-01"
+    }
+   },
+   {
+    "role": "integration",
+    "who": "thread:t-int-01",
+    "allowed_plans": [
+     "plan-a"
+    ],
+    "allowed_machines": [
+     "laptop"
+    ],
+    "machine": "laptop",
+    "executed": null,
+    "consumer": {
+     "who": "thread:t-cons-01",
+     "check": "npm run verify"
+    },
+    "ongoing": "merge wk-042 on green",
+    "resume": {
+     "kind": "return",
+     "who": "thread:t-ver-01"
+    }
+   },
+   {
+    "role": "consumer",
+    "who": "thread:t-cons-01",
+    "allowed_plans": [
+     "plan-b"
+    ],
+    "allowed_machines": [
+     "laptop"
+    ],
+    "machine": "laptop",
+    "executed": null,
+    "ongoing": "use wk-042",
+    "resume": "return from thread:t-int-01"
+   }
+  ]
+ },
+ "events": [
+  {
+   "t": 0,
+   "id": "E00-assign",
+   "type": "assign",
+   "route_patch": {
+    "rooms": {
+     "mini": {
+      "host": "mini",
+      "verdict": "wait",
+      "reasons": [
+       "disk floor"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "t": 10,
+   "id": "E01-status",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "status",
+    "status": "working",
+    "detail": "step 2 of 4"
+   }
+  },
+  {
+   "t": 20,
+   "id": "E02-status-dup",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "status",
+    "status": "working",
+    "detail": "step 2 of 4"
+   }
+  },
+  {
+   "t": 25,
+   "id": "E03-quota-fallback",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "status",
+    "status": "working",
+    "detail": "step 3 of 4",
+    "executed": {
+     "machine": "mini",
+     "provider_instance": "claudeTwo",
+     "plan": null
+    }
+   }
+  },
+  {
+   "t": 30,
+   "id": "E04-status-dup",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "status",
+    "status": "working",
+    "detail": "step 2 of 4"
+   }
+  },
+  {
+   "t": 60,
+   "id": "E05-scratch-handoff",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "result",
+    "status": "ready-for-verify",
+    "artifact": {
+     "kind": "file",
+     "path": "/Users/user/SISO_Workspace/_data/scratch/wk-042-handoff.md",
+     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   }
+  },
+  {
+   "t": 65,
+   "id": "E06-pr-head",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "result",
+    "status": "ready-for-verify",
+    "artifact": {
+     "kind": "pr_head",
+     "repo": "example/app",
+     "pr": 12,
+     "sha": "1111111111111111111111111111111111111111"
+    }
+   }
+  },
+  {
+   "t": 80,
+   "id": "E07-decision",
+   "type": "return",
+   "return": {
+    "from": "thread:t-impl-01",
+    "role": "implementer",
+    "kind": "decision",
+    "status": "schema-v1-or-v2"
+   }
+  },
+  {
+   "t": 100,
+   "id": "E08-stale-proof",
+   "type": "return",
+   "return": {
+    "from": "thread:t-ver-01",
+    "role": "verifier",
+    "kind": "result",
+    "status": "verified",
+    "artifact": {
+     "kind": "pr_head",
+     "repo": "example/app",
+     "pr": 12,
+     "sha": "1111111111111111111111111111111111111111",
+     "observed_head": "2222222222222222222222222222222222222222"
+    },
+    "proof": {
+     "sha": "1111111111111111111111111111111111111111"
+    }
+   }
+  },
+  {
+   "t": 105,
+   "id": "E09-ver-status",
+   "type": "return",
+   "return": {
+    "from": "thread:t-ver-01",
+    "role": "verifier",
+    "kind": "status",
+    "status": "re-verifying"
+   }
+  },
+  {
+   "t": 110,
+   "id": "E10-failure",
+   "type": "return",
+   "return": {
+    "from": "thread:t-ver-01",
+    "role": "verifier",
+    "kind": "failure",
+    "status": "flaky-test-wk042-retry"
+   }
+  },
+  {
+   "t": 130,
+   "id": "E11-verified",
+   "type": "return",
+   "return": {
+    "from": "thread:t-ver-01",
+    "role": "verifier",
+    "kind": "result",
+    "status": "verified",
+    "artifact": {
+     "kind": "pr_head",
+     "repo": "example/app",
+     "pr": 12,
+     "sha": "2222222222222222222222222222222222222222"
+    },
+    "proof": {
+     "sha": "2222222222222222222222222222222222222222"
+    }
+   }
+  },
+  {
+   "t": 140,
+   "id": "E12-integrated",
+   "type": "return",
+   "return": {
+    "from": "thread:t-int-01",
+    "role": "integration",
+    "kind": "result",
+    "status": "merged",
+    "artifact": {
+     "kind": "commit",
+     "repo": "example/app",
+     "sha": "3333333333333333333333333333333333333333"
+    }
+   }
+  }
+ ],
+ "faults": [
+  {
+   "id": "F1-parked",
+   "code": "PARKED_WITH_CAPACITY",
+   "t": 0,
+   "blocking": true,
+   "fix_min": 4,
+   "baseline_caught_at": 90,
+   "_baseline": "owner waited for the Mini to say go (t=90) while the laptop had room; move = 4 min"
+  },
+  {
+   "id": "F2-wrong-plan",
+   "code": "WRONG_PLAN",
+   "t": 25,
+   "blocking": false,
+   "reroute_min": 3,
+   "baseline_caught_at": null,
+   "_baseline": "quota fallback onto plan-b was never noticed before acceptance"
+  },
+  {
+   "id": "F3-dropped-handoff",
+   "code": "LOCAL_ONLY_HANDOFF",
+   "t": 60,
+   "blocking": true,
+   "fix_min": 5,
+   "baseline_caught_at": 180,
+   "_baseline": "laptop verifier could not see Mini scratch; noticed on a ping 2 h later; republish = 5 min"
+  },
+  {
+   "id": "F4-stale-proof",
+   "code": "STALE_PROOF",
+   "t": 100,
+   "blocking": true,
+   "fix_min": 15,
+   "baseline_caught_at": 150,
+   "_baseline": "proof on the old head was accepted; integration CI on the new head failed at t=150; re-verify = 15 min"
+  }
+ ]
+}

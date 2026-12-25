@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""siso-leverage: Git-backed SISO Leverage Atlas CLI.
+
+Commands:
+  siso-leverage map [--domain D] [--json]
+  siso-leverage pool [--domain D] [--status S] [--limit N] [--json]
+  siso-leverage graveyard [--query Q] [--domain D] [--json]
+  siso-leverage next [--limit N] [--json]
+  siso-leverage propose --title T --domain D --target BM --mechanism M (--mult X | --unmeasured) [--effort S|M|L] [--stacks-on ID,...] [--scout S] [--repo R] [--paths P,...] [--evidence E] [--boundary B] [--status S] [--resurrect-reason R]
+  siso-leverage promote --id ID --before N --after N --receipt R [--note N] [--no-update-benchmark]
+  siso-leverage kill (--id ID | --title T --domain D) --reason R --resurrect-if C [--target BM] [--mechanism M] [--scout S]
+  siso-leverage scout-log --model M --domain D [--ideas ID,...] [--graveyard ID,...] [--benchmarks ID,...] [--summary S]
+  siso-leverage render [--write]
+  siso-leverage check [--no-render-check] [--json]
+  siso-leverage outcomes [--month YYYY-MM] [--json]   (exit 1 unless every product has a complete row)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(os.path.realpath(__file__)).parent.parent
+sys.path.insert(0, os.path.join(str(ROOT), "tools"))
+
+from control_plane import leverage as LV  # noqa: E402
+
+
+def _csv(val: str | None) -> list[str]:
+    if not val:
+        return []
+    return [x.strip() for x in val.split(",") if x.strip()]
+
+
+def _um(v):
+    return "unmeasured" if v is None else v
+
+
+def _um_x(b, key):
+    if b.get("band") == "unmeasured" and b.get(key) is None:
+        return "unmeasured"
+    return _fmt_x(b[key])
+
+
+def _fmt_x(val) -> str:
+    return "∞" if val is None else f"{val:g}x"
+
+
+def _print_map(res: dict) -> None:
+    s = res["summary"]
+    print(f"SISO Leverage Map · {s['total']} benchmarks ({s['untapped']} untapped · {s['partial']} partial · {s['harvested']} harvested)")
+    for b in res["benchmarks"]:
+        print(
+            f"  [{b['band']:<9}] {b['id']:<24} {b['domain']:<20} "
+            f"{b['baseline']} -> {_um(b['current'])} (ceil {_um(b['physics_ceiling'])} {b['unit']}) | "
+            f"achieved {_um_x(b, 'achieved_x'):<6} headroom {_um_x(b, 'headroom_x'):<6} "
+            f"max_stack {_fmt_x(b['max_stack_x'])}"
+            + (" | ESTIMATED, nobody measured it" if b.get("evidence", "").startswith("[ESTIMATED]") else "")
+        )
+
+
+def _print_pool(res: dict) -> None:
+    c = res["counts"]
+    print(f"SISO Idea Pool · shipped={c['shipped']} benchmarking={c['benchmarking']} queued={c['queued']} proposed={c['proposed']} graveyard={c['graveyard']}")
+    for i in res["ideas"]:
+        chain = " -> ".join(i["stack_chain"])
+        if i["combined_tag"] == "UNMEASURED":
+            mult = "solo=unmeasured stacked=-(UNMEASURED)"
+        else:
+            mult = (f"solo={i.get('est_multiplier_x', i.get('measured_x', '?'))}x "
+                    f"stacked={i['combined_x']}x({i['combined_tag']})")
+        print(
+            f"  [{i['status']:<12}] {i['id']} ({i['domain']}/{i['target_benchmark']}) "
+            f"{mult} effort={i.get('effort', '-')} | {i['title']} [{chain}]"
+        )
+    if res.get("unmeasured"):
+        print(f"Unmeasured (excluded from ranking and stacking): {res['unmeasured']['count']} "
+              f"[{', '.join(res['unmeasured']['ids'])}]")
+
+
+def _print_graveyard(res: dict) -> None:
+    status = "BLOCKED" if res["blocked"] else "CLEAR"
+    print(f"SISO Graveyard · {status} ({res['count']} entries)")
+    for m in res["matches"]:
+        sc = f" score={m['match_score']}" if "match_score" in m else ""
+        print(f"  {m['id']}{sc} [{m['domain']}] {m['title']}")
+        print(f"    killed: {m.get('killed_reason')}")
+        print(f"    resurrect_if: {m.get('resurrect_if')}")
+
+
+def _print_next(res: dict) -> None:
+    print("Top Untapped Benchmarks:")
+    for b in res["untapped_benchmarks"]:
+        print(f"  {b['id']:<24} [{b['domain']}] {b['current']} -> {b['physics_ceiling']} (headroom {_fmt_x(b['headroom_x'])}, active_ideas={b['active_ideas']})")
+    print("\nTop Stackable Ideas:")
+    for i in res["top_stackable_ideas"]:
+        print(f"  {i['id']} [{i['status']}] roi={i['roi_score']} stacked={i['combined_x']}x ({' -> '.join(i['stack_chain'])}) {i['title']}")
+    if res.get("unmeasured_ideas"):
+        print(f"\nUnmeasured Ideas (no forecast; excluded from ranking and stacking; {res['unmeasured_total']} total):")
+        for i in res["unmeasured_ideas"]:
+            print(f"  {i['id']} [{i['status']}] {i['target_benchmark']} {i['title']}")
+    print("\nScout Iteration Queue:")
+    for s in res["scout_iteration_queue"]:
+        flag = "NEEDS_SCOUT" if s["needs_scout"] else "ok"
+        print(f"  {s['domain']:<21} {flag:<11} unharvested={s['unharvested_benchmarks']} active_ideas={s['active_ideas']} last={s['last_scouted_at'] or 'never'}")
+
+
+def _print_outcomes(res: dict) -> None:
+    print(f"SISO Outcome Record · {res['month']} · {res['complete']}/{res['products']} products complete")
+    print(f"  {'product':<14} " + " ".join(f"{f:<15}" for f in LV.OUTCOME_FIELDS))
+    for o in res["rows"]:
+        print(f"  {o['product']:<14} " + " ".join(f"{'?' if f in o['missing'] else o['cells'][f]['value']:<15}"
+                                                   for f in LV.OUTCOME_FIELDS))
+    for o in res["rows"]:
+        for f in o["missing"]:
+            print(f"  MISSING {o['product']} {f}: {o['cells'][f].get('evidence') or 'no row for ' + res['month']}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="siso-leverage")
+    ap.add_argument("--dir", dest="root", help="Override leverage/ directory")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("map")
+    p.add_argument("--domain", choices=LV.DOMAINS)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("pool")
+    p.add_argument("--domain", choices=LV.DOMAINS)
+    p.add_argument("--status", choices=LV.IDEA_STATUSES)
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("graveyard")
+    p.add_argument("--query", default="")
+    p.add_argument("--domain", choices=LV.DOMAINS)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("next")
+    p.add_argument("--limit", type=int, default=8)
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("propose")
+    p.add_argument("--id")
+    p.add_argument("--title", required=True)
+    p.add_argument("--domain", required=True, choices=LV.DOMAINS)
+    p.add_argument("--target", required=True)
+    p.add_argument("--mechanism", required=True)
+    est = p.add_mutually_exclusive_group(required=True)
+    est.add_argument("--mult", type=float, help="estimated multiplier, must be > 1.0")
+    est.add_argument("--unmeasured", action="store_true",
+                     help="no measured or forecast multiplier: est_multiplier_x null, estimate_status unmeasured")
+    p.add_argument("--effort", default="M", choices=LV.EFFORTS)
+    p.add_argument("--stacks-on", default="")
+    p.add_argument("--scout", default="manual")
+    p.add_argument("--repo", default="siso-omarchy")
+    p.add_argument("--paths", default="*")
+    p.add_argument("--evidence", default="")
+    p.add_argument("--boundary", default="")
+    p.add_argument("--status", default="proposed", choices=("proposed", "queued", "benchmarking"))
+    p.add_argument("--resurrect-reason")
+
+    p = sub.add_parser("promote")
+    p.add_argument("--id", required=True)
+    p.add_argument("--before", type=float, required=True)
+    p.add_argument("--after", type=float, required=True)
+    p.add_argument("--receipt", required=True)
+    p.add_argument("--note", default="")
+    p.add_argument("--no-update-benchmark", action="store_true")
+
+    p = sub.add_parser("kill")
+    p.add_argument("--id")
+    p.add_argument("--title", default="")
+    p.add_argument("--domain", default="")
+    p.add_argument("--target", default="")
+    p.add_argument("--mechanism", default="")
+    p.add_argument("--reason", required=True)
+    p.add_argument("--resurrect-if", required=True)
+    p.add_argument("--scout", default="manual")
+
+    p = sub.add_parser("scout-log")
+    p.add_argument("--model", required=True)
+    p.add_argument("--domain", required=True, choices=LV.DOMAINS)
+    p.add_argument("--ideas", default="")
+    p.add_argument("--graveyard", default="")
+    p.add_argument("--benchmarks", default="")
+    p.add_argument("--summary", default="")
+
+    p = sub.add_parser("render")
+    p.add_argument("--write", action="store_true")
+
+    p = sub.add_parser("check")
+    p.add_argument("--no-render-check", action="store_true")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("outcomes")
+    p.add_argument("--month", help="YYYY-MM (default: last full calendar month)")
+    p.add_argument("--json", action="store_true")
+
+    a = ap.parse_args(argv)
+    root = Path(a.root) if a.root else LV.default_root()
+
+    try:
+        if a.cmd == "map":
+            res = LV.benchmark_map(domain=a.domain, root=root)
+            print(json.dumps(res, indent=2)) if a.json else _print_map(res)
+            return 0
+        if a.cmd == "pool":
+            res = LV.idea_pool(domain=a.domain, status=a.status, limit=a.limit, root=root)
+            print(json.dumps(res, indent=2)) if a.json else _print_pool(res)
+            return 0
+        if a.cmd == "graveyard":
+            res = LV.check_graveyard(query=a.query, domain=a.domain, root=root)
+            print(json.dumps(res, indent=2)) if a.json else _print_graveyard(res)
+            return 2 if (a.query and res["blocked"]) else 0
+        if a.cmd == "next":
+            res = LV.next_actions(limit=a.limit, root=root)
+            print(json.dumps(res, indent=2)) if a.json else _print_next(res)
+            return 0
+        if a.cmd == "outcomes":
+            res = LV.outcome_table(month=a.month, root=root)
+            print(json.dumps(res, indent=2)) if a.json else _print_outcomes(res)
+            return 0 if res["status"] == "ok" else 1
+        if a.cmd == "propose":
+            res = LV.propose_idea(
+                idea_id=a.id, title=a.title, domain=a.domain, target_benchmark=a.target,
+                mechanism=a.mechanism, est_multiplier_x=None if a.unmeasured else a.mult,
+                estimate_status=LV.ESTIMATE_UNMEASURED if a.unmeasured else None, effort=a.effort,
+                stacks_on=_csv(a.stacks_on), scout=a.scout, repo=a.repo, paths=_csv(a.paths),
+                evidence=a.evidence, boundary_risk=a.boundary, status=a.status,
+                resurrect_reason=a.resurrect_reason, root=root,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        if a.cmd == "promote":
+            res = LV.promote_idea(
+                idea_id=a.id, measured_before=a.before, measured_after=a.after,
+                receipt=a.receipt, note=a.note, update_benchmark=not a.no_update_benchmark, root=root,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        if a.cmd == "kill":
+            res = LV.kill_idea(
+                idea_id=a.id, title=a.title, domain=a.domain, target_benchmark=a.target,
+                mechanism=a.mechanism, killed_reason=a.reason, resurrect_if=a.resurrect_if,
+                scout=a.scout, root=root,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        if a.cmd == "scout-log":
+            res = LV.record_scout(
+                model=a.model, domain=a.domain, ideas_added=_csv(a.ideas),
+                graveyard_added=_csv(a.graveyard), benchmarks_added=_csv(a.benchmarks),
+                summary=a.summary, root=root,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        if a.cmd == "render":
+            md = LV.render_atlas(root=root)
+            if a.write:
+                dest = root / "ATLAS.md"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(md, encoding="utf-8")
+                print(f"wrote {dest}")
+            else:
+                sys.stdout.write(md)
+            return 0
+        if a.cmd == "check":
+            res = LV.validate_atlas(root=root, check_rendered=not a.no_render_check)
+            if a.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"siso-leverage check: {res['status'].upper()} ({res['benchmarks']} benchmarks, {res['ideas']} ideas, {res['scouts']} scouts, {len(res['errors'])} errors)")
+                for e in res["errors"]:
+                    print(f"  ERROR: {e}")
+            return 0 if res["status"] == "ok" else 1
+    except LV.LeverageError as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

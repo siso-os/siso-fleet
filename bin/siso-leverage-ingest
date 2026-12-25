@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""siso-leverage-ingest: fold a scout's JSON finish into the Leverage Atlas and hand ideas to owners.
+
+Commands:
+  siso-leverage-ingest ingest PAYLOAD.json|- [--wave] [--root DIR] [--dry-run] [--no-render] [--json]
+  siso-leverage-ingest normalize-wave RETURN.json|- [--report]
+      map a scout wave's return.json onto siso-leverage-scout/1 by renaming fields and relabelling enums only;
+      numbers are copied, never synthesized (missing current / ceiling -> null + estimate_status "unmeasured").
+      `ingest --wave` does the same in one step.
+  siso-leverage-ingest handoff --id IDEA-NNN --owner NAME [--root DIR]
+                               [--capacity probe|allow|wait|defer] [--lease-db PATH] [--json]
+  siso-leverage-ingest check-handoff PACKET.json|- [--root DIR] [--capacity ...] [--lease-db PATH] [--json]
+
+Exit codes: 0 ok · 1 some items rejected / handoff not ready / check failed · 2 bad input or privacy violation.
+Re-running `ingest` on the same payload is a safe retry (added=0, already_ingested=N, exit 0).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools"))
+
+from control_plane import leverage as LV  # noqa: E402
+from control_plane import leverage_ingest as LI  # noqa: E402
+
+
+def _load(path: str):
+    try:
+        text = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
+        return json.loads(text)
+    except (OSError, ValueError) as exc:
+        raise LI.IngestError(f"cannot read JSON from {path}: {exc}") from exc
+
+
+def _lease_store(db: str | None):
+    from control_plane import leases as L
+    return L.get_store(db=db)
+
+
+def _capacity(mode: str):
+    if mode == "probe":
+        from control_plane import capacity as B
+        return B.assess_capacity()
+    return mode
+
+
+def _render(root) -> None:
+    r = root or LV.default_root()
+    path = os.path.join(str(r), "ATLAS.md")
+    tmp = path + f".tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(LV.render_atlas(r))
+    os.replace(tmp, path)
+
+
+def cmd_normalize(a) -> int:
+    payload, report = LI.normalize_wave(_load(a.payload))
+    print(json.dumps({"payload": payload, "report": report} if a.report else payload, indent=2))
+    return 0
+
+
+def cmd_ingest(a) -> int:
+    payload = _load(a.payload)
+    if a.wave:
+        payload, _ = LI.normalize_wave(payload)
+    res = LI.ingest_scout(payload, root=a.root, dry_run=a.dry_run)
+    if res["status"] != "rejected" and not a.dry_run and not a.no_render and (res["added"] or res.get("scout_recorded")):
+        _render(a.root)
+        res["rendered"] = True
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if res["status"] == "rejected":
+            print(f"REJECTED: {res['rejection_reason']} ({len(res['privacy_findings'])} finding(s))")
+            for f in res["privacy_findings"]:
+                print(f"  {f['kind']} at {f['where']}")
+        else:
+            print(f"{res['scout_id'] or '-'}: added={res['added']} already_ingested={res['already_ingested']} "
+                  f"rejected={res['rejected']}{' (dry run)' if a.dry_run else ''}")
+            for it in res["items"]:
+                tail = f" -> {it['assigned_id']}" if it.get("assigned_id") else ""
+                why = f" [{it['reason']}]" if it["reason"] else ""
+                print(f"  {it['outcome']:<27} {it['kind']:<9} {it['title'][:70]}{tail}{why}")
+    if res["status"] == "rejected":
+        return 2
+    return 0 if res["rejected"] == 0 else 1
+
+
+def cmd_handoff(a) -> int:
+    store = _lease_store(a.lease_db)
+    pkt = LI.build_handoff(a.id, a.owner, root=a.root, lease_store=store, capacity_status=_capacity(a.capacity))
+    print(json.dumps(pkt, indent=2 if a.json else None))
+    if not a.json:
+        print(("READY" if pkt["ready"] else "BLOCKED: " + ", ".join(pkt["blocked_reasons"])), file=sys.stderr)
+    return 0 if pkt["ready"] else 1
+
+
+def cmd_check_handoff(a) -> int:
+    store = _lease_store(a.lease_db)
+    res = LI.check_handoff(_load(a.packet), root=a.root, lease_store=store, capacity_status=_capacity(a.capacity))
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(("OK " + res.get("handoff_id", "")) if res["ok"] else "FAIL: " + "; ".join(res["problems"]))
+    return 0 if res["ok"] else 1
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="siso-leverage-ingest", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("ingest")
+    s.add_argument("payload")
+    s.add_argument("--root")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--no-render", action="store_true")
+    s.add_argument("--wave", action="store_true", help="normalize a scout wave return.json first")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ingest)
+
+    s = sub.add_parser("normalize-wave")
+    s.add_argument("payload")
+    s.add_argument("--report", action="store_true", help="wrap as {payload, report} with the rules applied")
+    s.set_defaults(fn=cmd_normalize)
+
+    for name, fn in (("handoff", cmd_handoff), ("check-handoff", cmd_check_handoff)):
+        s = sub.add_parser(name)
+        if name == "handoff":
+            s.add_argument("--id", required=True)
+            s.add_argument("--owner", required=True)
+        else:
+            s.add_argument("packet")
+        s.add_argument("--root")
+        s.add_argument("--capacity", default="probe", help="probe (siso-room) | allow | wait | defer")
+        s.add_argument("--lease-db")
+        s.add_argument("--json", action="store_true")
+        s.set_defaults(fn=fn)
+
+    a = p.parse_args(argv)
+    try:
+        return a.fn(a)
+    except (LI.IngestError, LV.LeverageError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

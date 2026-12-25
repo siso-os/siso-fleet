@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Keep this laptop's T3 links with its other machines renewed, from a timer, so no agent is woken to do it.
+
+Usage: t3-link-renew [--dry-run | --check | --renew <machine>|all] [--json]
+  --renew    use the named link (or every one) now, whatever its days left; prints days left before and after
+  (none)     renew every outgoing link with under 10 days left whose machine answers; leave the rest
+  --dry-run  say what it would do, renew nothing
+  --check    renew nothing; last line PASS (every link > 3 days), FAIL: <machine> has N days left (exit 1),
+             or BLOCKED: <reason> (exit 2) when the t3 CLI can't be read
+  --json     print the result as JSON instead of lines
+Every run writes the same JSON to ~/.local/state/t3-link-renew/last.json and ends with the PASS/FAIL/BLOCKED line;
+the exit code (0/1/2) is the systemd unit's result. From `t3-link-renew.timer`: daily and 5 minutes after boot.
+
+The `t3` commands (the CLI at ~/.local/bin/t3; $T3_BIN overrides it; every call is cut at 60 s):
+  (a) links and expiry   `t3 environment list --json`  -> [{environmentId, label, expiresAt, status, ...}] (outgoing)
+                         `t3 auth session list --json` -> sessions here; "T3 Code · <machine>" mcp-client rows are
+                                                         the other machines' links to this one (incoming)
+  (b) reachable          the same list: status "reachable" | "unreachable" | "expired" (it probes each address)
+  (c) renew              T3 has no renew command. Its server slides a peer link to 30 days whenever the linking side
+                         uses it (EnvironmentAuth.renewPeerLinkSession on the far side; PeerMcpClient.recordLinkExpiry
+                         here). So the renewal is one use, read-only:
+                           `t3 auth session issue --subject mcp-client --scope orchestration:read --ttl 5m --json`
+                           -> POST <local server origin>/mcp: initialize, then tools/call t3_environment_read
+                              {environmentId}; the local server forwards it over the link
+                           `t3 auth session revoke <sessionId>` (always)
+                         then `t3 environment list --json` again to see the new expiry. The bearer stays in memory only.
+                         Incoming links renew the same way when the other machine next uses them; nothing here can.
+  Proof it slides (2 Dec): a Mac mini was linked 2026-11-15T15:26Z and expires 2027-01-01T02:05Z, 47 days on;
+  a re-link would have reset linked_at, so only use moved it. A link within a day of 30 days is "not due".
+  A machine whose T3 is too old to slide links (Worker's Mac mini ran 0.1.11 on 2 Dec) keeps its expiry: that link is
+  "failed" and needs a new pairing code minted there (`t3 pair`) - which this script never does.
+The old way (Nov 2026): an Opus thread re-paired both directions with `t3 auth pairing create` +
+`t3 environment link <url> --pairing-code ... --access full-access`; DUMB-THINGS row 53.
+"""
+import json, os, re, shutil, subprocess, sys, urllib.request
+from datetime import datetime, timezone
+
+RENEW_UNDER_DAYS = 10
+LINK_DAYS = 30        # T3's MCP_CLIENT_SESSION_TTL: a use slides a peer link to now + 30 days ...
+STEP_DAYS = 1         # ... but only once it is PEER_LINK_RENEWAL_STEP (1 day) or more short of that
+CHECK_OVER_DAYS = 3
+TIMEOUT = 60
+STATE = os.path.expanduser('~/.local/state/t3-link-renew/last.json')
+INCOMING_PREFIX = 'T3 Code · '
+SECRETISH = re.compile(r'[A-Za-z0-9_\-.~+/=]{24,}')
+
+
+class Blocked(Exception):
+    pass
+
+
+def scrub(text, n=80):
+    """One line, at most n characters, with anything token-shaped cut out."""
+    return SECRETISH.sub('<redacted>', re.sub(r'\s+', ' ', str(text))).strip()[:n]
+
+
+def t3_bin():
+    path = os.environ.get('T3_BIN') or shutil.which('t3')
+    if not path or not os.access(path, os.X_OK):
+        raise Blocked('t3 CLI not found (set T3_BIN or put t3 on PATH)')
+    return path
+
+
+def t3(*args):
+    """Run the t3 CLI and parse its JSON. Never echoes stdout (it can hold a bearer)."""
+    try:
+        out = subprocess.run([t3_bin(), *args], capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Blocked(f't3 {args[0]} {args[1]} did not answer in {TIMEOUT} s')
+    except OSError as e:
+        raise Blocked(f't3 could not run: {scrub(e)}')
+    if out.returncode != 0:
+        raise Blocked(f't3 {args[0]} {args[1]} exit {out.returncode}: {scrub(out.stderr or out.stdout)}')
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        raise Blocked(f't3 {args[0]} {args[1]} did not print JSON')
+
+
+def days_left(expires, now):
+    try:
+        t = datetime.fromisoformat(str(expires).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return round((t - now).total_seconds() / 86400, 1)
+
+
+def outgoing():
+    rows = t3('environment', 'list', '--json')
+    if not isinstance(rows, list):
+        raise Blocked('t3 environment list --json: unexpected shape')
+    return rows
+
+
+def incoming():
+    """The other machines' links to this one: their newest live session each."""
+    rows = t3('auth', 'session', 'list', '--json')
+    rows = rows if isinstance(rows, list) else rows.get('sessions', [])
+    best = {}
+    for s in rows:
+        label = ((s.get('client') or {}).get('label') or '')
+        if s.get('subject') != 'mcp-client' or not label.startswith(INCOMING_PREFIX):
+            continue
+        name = label[len(INCOMING_PREFIX):]
+        if name not in best or str(s.get('expiresAt')) > str(best[name]):
+            best[name] = s.get('expiresAt')
+    return best
+
+
+def server_origin():
+    home = os.environ.get('T3CODE_HOME') or os.path.expanduser('~/.t3')
+    try:
+        with open(os.path.join(home, 'userdata', 'server-runtime.json')) as f:
+            return json.load(f)['origin']
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def use_link(environment_id):
+    """One read-only use of the link through the local T3 server, which is what slides it. None, or why it failed."""
+    origin = server_origin()
+    if not origin:
+        return 'local T3 server not running'
+    issued = t3('auth', 'session', 'issue', '--subject', 'mcp-client', '--scope', 'orchestration:read',
+                '--ttl', '5m', '--label', 't3-link-renew', '--json')
+    token, sid = issued.pop('token', None), issued.get('sessionId')
+    try:
+        if not token:
+            return 't3 auth session issue gave no token'
+        url = origin.rstrip('/') + '/mcp'
+
+        def post(body, session=None):
+            h = {'content-type': 'application/json', 'accept': 'application/json, text/event-stream',
+                 'authorization': 'Bearer ' + token}
+            if session:
+                h.update({'mcp-session-id': session, 'mcp-protocol-version': '2025-06-18'})
+            r = urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), h), timeout=TIMEOUT)
+            text = r.read().decode()
+            if 'text/event-stream' in (r.headers.get('content-type') or ''):
+                text = ''.join(l[5:].strip() for l in text.split('\n') if l.startswith('data:'))
+            return r.headers.get('mcp-session-id'), (json.loads(text) if text.strip() else {})
+
+        session, _ = post({'jsonrpc': '2.0', 'id': 0, 'method': 'initialize', 'params': {
+            'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't3-link-renew', 'version': '1'}}})
+        post({'jsonrpc': '2.0', 'method': 'notifications/initialized'}, session)
+        _, reply = post({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+            'name': 't3_environment_read', 'arguments': {'environmentId': environment_id}}}, session)
+        result = reply.get('result') or {}
+        if reply.get('error') or result.get('isError'):
+            msg = reply.get('error') or ' '.join(c.get('text', '') for c in result.get('content') or [])
+            return f'the link refused a read: {scrub(msg, 60)}'
+        return None
+    except Exception as e:  # noqa: BLE001 - any transport failure is a reason, never a crash
+        return f'local server call failed: {scrub(e, 50)}'
+    finally:
+        if sid:
+            try:
+                subprocess.run([t3_bin(), 'auth', 'session', 'revoke', sid], capture_output=True, timeout=TIMEOUT)
+            except (subprocess.TimeoutExpired, OSError, Blocked):
+                pass
+
+
+def far_version(row):
+    """The far side's T3 version from its public descriptor at the link's own address, or None."""
+    for url in (row.get('urls') or []) * 2:   # twice: a tunnelled address can drop the read just after a use
+        try:
+            with urllib.request.urlopen(url.rstrip('/') + '/.well-known/t3/environment', timeout=10) as r:
+                d = json.loads(r.read().decode())
+            v = str(d.get('serverVersion') or d.get('version') or '')
+            if re.fullmatch(r'\d+\.\d+\.\d+[0-9A-Za-z.+-]{0,40}', v):
+                return v
+        except Exception as e:  # noqa: BLE001 - a version we can't read is just unknown
+            if os.environ.get('T3_LINK_RENEW_DEBUG'):
+                print(f'version read {url}: {type(e).__name__} {scrub(e, 60)}', file=sys.stderr)
+            continue
+    return None
+
+
+def renew_one(row, now):
+    """Use the link once and measure it: (days before, days after, action)."""
+    before = days_left(row.get('expiresAt'), now)
+    why = use_link(row.get('environmentId'))
+    after_row = next((r for r in outgoing() if r.get('environmentId') == row.get('environmentId')), {})
+    after = days_left(after_row.get('expiresAt'), datetime.now(timezone.utc))
+    if why is not None:
+        return before, after, 'failed: ' + scrub(why, 72)
+    if after is not None and before is not None and after > before + 0.05:
+        return before, after, 'renewed'
+    if before is not None and LINK_DAYS - before < STEP_DAYS:
+        return before, after, f'not due: T3 extends a link once it is {STEP_DAYS:g}+ day short of {LINK_DAYS} days'
+    ver = far_version(row)
+    return before, after, (f"not extended on use (T3 {ver or 'version unread'}): needs a new pairing code"
+                           ' there')[:100]
+
+
+def same_name(a, b):
+    norm = lambda x: re.sub(r"[\u2018\u2019`]", "'", str(x or '')).casefold().strip()
+    return norm(a) == norm(b)
+
+
+def run(mode, only=None):
+    """Every link, with what this run did to it. mode: renew | dry-run | check | force (--renew: use it now)."""
+    now = datetime.now(timezone.utc)
+    links = []
+    for row in outgoing():
+        name = row.get('label') or row.get('environmentId')
+        if only not in (None, 'all') and not same_name(name, only):
+            continue
+        left = days_left(row.get('expiresAt'), now)
+        link = {'machine': name, 'direction': 'out', 'environmentId': row.get('environmentId'),
+                'expiresAt': row.get('expiresAt'), 'status': row.get('status'), 'days': left}
+        due = mode == 'force' or left is None or left < RENEW_UNDER_DAYS
+        if not due:
+            link['action'] = 'fine'
+        elif row.get('status') != 'reachable':
+            link['action'] = f"skipped: {row.get('status') or 'unreachable'}"
+        elif mode not in ('renew', 'force'):
+            link['action'] = 'would renew'
+        else:
+            before, after, action = renew_one(row, now)
+            link.update(before=before, days=after if after is not None else left, action=action)
+        links.append(link)
+    if only not in (None, 'all'):
+        if not links:
+            raise Blocked(f'no linked machine named {scrub(only, 60)}')
+        return links
+    for name, expires in sorted(incoming().items()):
+        left = days_left(expires, now)
+        links.append({'machine': name, 'direction': 'in', 'expiresAt': expires, 'days': left,
+                      'action': 'fine' if left is not None and left >= RENEW_UNDER_DAYS
+                      else 'low: renews when that machine next uses it'})
+    return links
+
+
+TROUBLE = ('failed', 'not extended', 'low', 'skipped')
+
+
+def summary(links=None):
+    """One line for the morning page: `links: N fine, soonest <machine> in D days`, or the link in trouble.
+    Reads live (no renewal); a link whose last renewal attempt (within 8 days) was not extended or failed still shows."""
+    try:
+        links = run('check') if links is None else links
+    except Blocked as e:
+        return f'links: could not look ({scrub(e, 80)})'
+    if not links:
+        return 'links: could not look (no links listed)'
+    for key, f in last_attempts().items():
+        if f.get('action', '').startswith(('failed', 'not extended')):
+            for l in links:
+                if f"{l['direction']} {l['machine']}" == key:
+                    l['action'] = f['action']
+    arrow = lambda l: '→' if l['direction'] == 'out' else '←'
+    known = [l for l in links if l['days'] is not None]
+    bad = [l for l in links if l['days'] is None or l['days'] <= CHECK_OVER_DAYS
+           or l['action'].startswith(TROUBLE)]
+    if bad:
+        l = min(bad, key=lambda l: l['days'] if l['days'] is not None else -1)
+        days = 'unknown' if l['days'] is None else l['days']
+        return f"links: {arrow(l)} {l['machine']} has {days} days left, {l['action']}" + \
+            (f' (+{len(bad) - 1} more)' if len(bad) > 1 else '')
+    soon = min(known, key=lambda l: l['days'])
+    return f"links: {len(links)} fine, soonest {arrow(soon)} {soon['machine']} in {soon['days']} days"
+
+
+def is_already_expired(l):
+    return l.get('direction') == 'out' and l.get('status') == 'expired' and l.get('action') == 'skipped: expired'
+
+
+def verdict(links, mode='check'):
+    bad = [l for l in links if l['action'].startswith(('failed', 'not extended'))]
+    if bad:
+        return 1, f"FAIL: {bad[0]['machine']} has {bad[0]['days']} days left ({bad[0]['action']})"
+    expired = [l for l in links if is_already_expired(l)]
+    active_low = sorted(
+        (l for l in links if (l['days'] is None or l['days'] <= CHECK_OVER_DAYS)
+         and not (mode != 'check' and is_already_expired(l))),
+        key=lambda l: l['days'] if l['days'] is not None else -1,
+    )
+    if active_low:
+        l = active_low[0]
+        return 1, f"FAIL: {l['machine']} has {l['days']} days left"
+    if expired and mode != 'check':
+        names = ', '.join(l['machine'] for l in expired)
+        return 0, f"WARN: {names} expired (needs manual re-pairing); renewable links healthy"
+    return 0, 'PASS'
+
+
+def line(l):
+    arrow = '→' if l['direction'] == 'out' else '←'
+    if 'before' in l:
+        return f"{arrow} {l['machine']}: {l['before']} days left before, {l['days']} after, {l['action']}"
+    return f"{arrow} {l['machine']}: {l['days']} days left, {l['action']}"
+
+
+def last_attempts():
+    """Each link's last renewal attempt within 8 days, kept across runs: {"out <machine>": {at, action, ...}}."""
+    try:
+        with open(STATE) as f:
+            found = json.load(f).get('attempts') or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    now = datetime.now(timezone.utc)
+    keep = {}
+    for k, v in found.items():
+        try:
+            if (now - datetime.fromisoformat(v['at'].replace('Z', '+00:00'))).days < 8:
+                keep[k] = v
+        except (KeyError, ValueError, AttributeError, TypeError):
+            continue
+    return keep
+
+
+def save(doc):
+    attempts = last_attempts()
+    for l in doc['links']:
+        if 'before' in l:   # this run used the link: its result replaces the last one
+            attempts[f"{l['direction']} {l['machine']}"] = {'at': doc['at'], 'action': l['action'],
+                                                          'before': l['before'], 'after': l['days']}
+    doc['attempts'] = attempts
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        tmp = STATE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(doc, f, indent=1, ensure_ascii=False)
+        os.replace(tmp, STATE)
+    except OSError as e:
+        print(f'could not write {STATE}: {scrub(e)}', file=sys.stderr)
+
+
+def main(argv):
+    argv, only = list(argv), None
+    if '--renew' in argv:
+        i = argv.index('--renew')
+        if i + 1 >= len(argv):
+            print('--renew needs a machine name or all'); return 2
+        only = argv.pop(i + 1); argv.pop(i)
+    args = set(argv)
+    unknown = args - {'--dry-run', '--check', '--json'}
+    if unknown or (only and args & {'--dry-run', '--check'}):
+        print(__doc__.split('\n')[2]); return 2
+    mode = 'force' if only else 'check' if '--check' in args else 'dry-run' if '--dry-run' in args else 'renew'
+    at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    try:
+        links = run(mode, only)
+        code, last = verdict(links, mode)
+    except Blocked as e:
+        links, code, last = [], 2, f'BLOCKED: {scrub(e, 120)}'
+    expired_peers = [l['machine'] for l in links if is_already_expired(l)]
+    doc = {'at': at, 'mode': mode, 'links': links, 'expiredPeers': expired_peers, 'verdict': last, 'exit': code}
+    save(doc)
+    if '--json' in args:
+        print(json.dumps(doc, indent=1, ensure_ascii=False))
+    else:
+        for l in links:
+            print(line(l))
+        print(last)
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,1077 @@
+#!/usr/bin/env python3
+"""Reconcile personal SISO software independently of checkout movement. See agents/FLEET-UPDATE.md."""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import resource
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path.home().resolve()
+STATE = HOME / ".local/state/siso-fleet-update"
+APP = HOME / ".local/share/siso-fleet-update"
+OS = HOME / "Projects/siso-os"
+WT = HOME / "SISO_Workspace/_data/worktrees"
+REPO = os.environ.get("SISO_FLEET_REPO", "https://github.com/sisodias/siso.git")
+LABEL = "com.siso.fleet-update"
+SHA = re.compile("[0-9a-f]{40}")
+CRED_URL = re.compile(r"(https?://)[^\s/@]+@")
+DISK_OS_KEYS = ("disk_os_tree", "disk_os_house")  # what is installed: the engine, and our own names for it
+RECEIPT_SCHEMA = "siso-fleet-outcome-receipt/1"
+PATH = f"{HOME}/.local/bin:{HOME}/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+class Hold(Exception):
+    pass
+
+
+class NoClientList(Hold):
+    """The private overlay is here, but its list of client projects cannot be used."""
+
+
+def require(test, reason):
+    if not test:
+        raise Hold(reason)
+
+
+def command_label(args):
+    cmd = Path(args[0]).name
+    if cmd == "git":
+        i = 1
+        while i < len(args):
+            a = str(args[i])
+            if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+                i += 2
+            elif a.startswith("-"):
+                i += 1
+            else:
+                return f"git {a[:24]}"
+        return "git"
+    return f"{cmd} {str(args[1])[:24]}" if len(args) > 1 else cmd
+
+
+def error_tail(result):
+    for stream in (result.stderr, result.stdout):
+        lines = [ln.strip() for ln in (stream or "").splitlines() if ln.strip()]
+        if lines:
+            return CRED_URL.sub(r"\1<redacted>@", lines[-1])[:160]
+    return ""
+
+
+def run(*args, timeout=120, fail_ok=False, detach=False):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat", PAGER="cat", LESS="-FRX", LC_ALL="C")
+    if detach:  # in its own session, so it outlives this process (and the launchd job it belongs to)
+        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         env=env, start_new_session=True)
+        return ""
+    r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       env=env, timeout=timeout)
+    if not fail_ok and r.returncode:
+        label = command_label(args)
+        tail = error_tail(r)
+        raise Hold(f"{label} exit {r.returncode}: {tail}" if tail else f"{label} exit {r.returncode}")
+    return (r.stdout + r.stderr if fail_ok else r.stdout).strip()
+
+
+def git(path, *args):
+    return run("git", "-C", str(path), *args)
+
+
+def lock_held(lock: Path) -> bool:
+    """Return True if any process holds lock open (fail closed when unable to inspect)."""
+    try:
+        target = os.stat(lock)
+    except OSError:
+        return False
+    if Path("/proc").is_dir():
+        for fd_dir in Path("/proc").glob("[0-9]*/fd"):
+            try:
+                for entry in fd_dir.iterdir():
+                    try:
+                        st = os.stat(entry)
+                    except OSError:
+                        continue
+                    if st.st_dev == target.st_dev and st.st_ino == target.st_ino:
+                        return True
+            except OSError:
+                continue
+        return False
+    lsof = shutil.which("lsof") or ("/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else None)
+    if not lsof:
+        return True
+    try:
+        r = subprocess.run([lsof, "-t", "--", str(lock)], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if r.returncode == 0:
+        return bool(r.stdout.strip())
+    if r.returncode == 1 and not r.stderr.strip():
+        return False
+    return True
+
+
+def checkout_git_dir(path) -> Path | None:
+    dot = Path(path) / ".git"
+    if dot.is_symlink():
+        return None
+    if dot.is_dir():
+        return dot
+    if dot.is_file():
+        try:
+            first = dot.read_text(errors="replace").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return None
+        if first.startswith("gitdir:"):
+            target = Path(first.split(":", 1)[1].strip())
+            return target if target.is_absolute() else (Path(path) / target).resolve()
+    return None
+
+
+def git_at_work(*folders) -> bool:
+    """Does any git process stand in one of these folders? True too when nobody can say. A commit whose editor or hook is
+    open has closed its lock already, so nobody holds the file and the work goes on all the same."""
+    places = []
+    if Path("/proc").is_dir():
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                if (proc / "comm").read_text().startswith("git"):
+                    places.append(os.readlink(proc / "cwd"))
+            except OSError:  # it ended, or it is another user's
+                continue
+    else:
+        try:
+            r = subprocess.run([shutil.which("lsof") or "/usr/sbin/lsof", "-a", "-c", "git", "-d", "cwd", "-Fn"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if r.returncode and r.stderr.strip():
+            return True
+        places = [line[1:] for line in r.stdout.splitlines() if line.startswith("n")]
+    return any(Path(place).is_relative_to(folder) for place in places for folder in folders)
+
+
+def clear_stale_index_lock(path, *, min_age_s: int = 600) -> str:
+    """Move a dead .git/index.lock to the backups folder. Returns '' when no lock is in the way, else why it stays.
+    Dead: older than min_age_s, nobody holds it, no git works in this checkout, and it is empty or lists exactly what the
+    index lists. (24 Dec 2026: a full one stood on the Mini's serving checkout for three and a half hours.)"""
+    git_dir = checkout_git_dir(path)
+    lock = git_dir and git_dir.resolve() / "index.lock"
+    try:
+        seen = lock.lstat() if lock else None
+    except OSError:
+        seen = None
+    if not seen:
+        return ""
+    if lock.is_symlink() or not lock.is_file():
+        return "it is not a plain file"
+    if time.time() - seen.st_mtime < min_age_s:
+        return "it is new"
+    if lock_held(lock):
+        return "a process holds it"
+    if git_at_work(Path(path).resolve(), lock.parent):
+        return "git is at work here"
+    if seen.st_size:
+        def entries(index):
+            return run("env", f"GIT_INDEX_FILE={index}", "git", "-C", str(path), "ls-files", "--stage", "-v", "-z")
+        try:
+            if entries(lock) != entries(lock.with_name("index")):
+                return "its entries are not those of the index"
+        except Hold:
+            return "it cannot be read"
+    when = datetime.datetime.fromtimestamp(seen.st_mtime, datetime.timezone.utc)
+    kept = STATE / "backups" / f"{'-'.join(Path(path).resolve().parts[-2:])}.index.lock.{when:%Y-%m-%dT%H%M%SZ}.{seen.st_ino}"
+    try:
+        plain(kept)
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        now = lock.lstat()
+        if (now.st_ino, now.st_size, now.st_mtime_ns) != (seen.st_ino, seen.st_size, seen.st_mtime_ns):
+            return "it changed just now"
+        shutil.move(lock, kept)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"it could not be moved ({type(exc).__name__})"
+    print(f"moved a dead {lock} to {kept}", file=sys.stderr)
+    return ""
+
+
+def checkout(path, names):
+    require((path / ".git").exists(), "missing checkout")
+    url = git(path, "remote", "get-url", "origin")
+    require(any(url.rstrip("/").removesuffix(".git") == prefix + (name if "/" in name else "sisodias/" + name)
+                for name in names for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/")),
+            "unexpected origin")
+    status = git(path, "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-uno").splitlines()
+    require(all(line.startswith("# ") for line in status), "tracked changes")
+    fields = dict(line[2:].split(" ", 1) for line in status)
+    branch, head = fields.get("branch.head"), fields.get("branch.oid", "")
+    require(SHA.fullmatch(head), "unknown checkout HEAD")
+    return ("HEAD" if branch == "(detached)" else branch), head
+
+
+def main_tip(rows):
+    tips = [line.split()[0] for line in rows.splitlines() if line.endswith("\trefs/heads/main")]
+    require(len(tips) == 1 and SHA.fullmatch(tips[0]), "missing remote main")
+    return tips[0]
+
+
+def advance(path, names, tips=None, *, advertised=None, gated=None, behind=None):
+    """Fast-forward a clean main checkout to origin's tip. `behind` (a dict) lets a gated checkout whose tip is running
+    or red take the newest earlier commit that passed, and is given the reason it stopped short of the tip."""
+    clear_stale_index_lock(path)
+    branch, head = checkout(path, names)
+    require(branch in ("main", "HEAD"), "non-serving branch")
+    # Keep the cache local to this run. A secondary worktree can share a remote check
+    # with its primary, but each gets its own cleanliness and branch checks.
+    if advertised is not None:
+        target = main_tip(advertised)
+    else:
+        if tips is None:
+            tips = {}
+        common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if common not in tips:
+            tips[common] = main_tip(git(path, "ls-remote", "--refs", "origin", "refs/heads/main"))
+        target = tips[common]
+    if head == target:
+        return head
+    tip, held = target, None
+    if gated:  # a serving checkout moves only to a commit whose checks passed (the release rule)
+        try:
+            gate(gated, tip)
+        except Hold as exc:
+            if behind is None:
+                raise
+            held = exc
+    # The tracking ref mirrors origin even when its history was replaced; the checks below decide what moves.
+    try:
+        git(path, "fetch", "-q", "--no-tags", "--no-auto-maintenance", "--no-recurse-submodules",
+            "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    except Hold:  # every worktree shares that ref, and another fetch moved it first: the commit is what counts
+        git(path, "cat-file", "-e", tip + "^{commit}")
+    # Main may be further by now, and the next run takes that. It may not have left this commit out.
+    require(git(path, "merge-base", tip, "origin/main") == tip, "remote changed during update")
+    try:
+        base = git(path, "merge-base", head, tip)
+    except Hold:  # exit 1: no shared history
+        base = ""
+    require(base, "remote rewritten")  # main's history was replaced: this checkout needs a fresh clone
+    require(base == head, "diverged")  # local commits on main that origin does not have
+    if held:
+        target = newest_green(path, gated, head, tip)
+        if not target:
+            raise held
+        behind[gated] = str(held)
+    require(checkout(path, names) == (branch, head), "checkout changed")
+    stays = clear_stale_index_lock(path)
+    require(not stays, f"index.lock stays: {stays}")
+    git(path, "merge", "--ff-only", "--no-overwrite-ignore", target)
+    require(checkout(path, names) == (branch, target), "checkout moved")
+    return target
+
+
+PROJECT = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                     r"(sisodias/siso-[\w.-]+?|siso-os/[\w.-]+?)(?:\.git)?/?")
+
+
+def private_settings():
+    """This script's own file in the private overlay, or None without an overlay. The installed copy of this file stands alone,
+    so it reads the overlay of the OS tree. In a private tree, a missing file is {} and a broken one is an error."""
+    trees = (Path(__file__).resolve().parents[1], OS)
+    code = next((t for t in trees if (t / "tools/control_plane/overlay.py").is_file()), None)
+    try:
+        if code:
+            sys.path.append(str(code / "tools"))
+        from control_plane.overlay import load_overlay_json, overlay_root
+    except ImportError:
+        if any((t / "factory").is_dir() for t in trees):
+            raise NoClientList("the private overlay's reader is missing")
+        return None
+    root = overlay_root(code)
+    if root is None or not (os.environ.get("SISO_OVERLAY") or (root / "factory").is_dir()):
+        return None
+    return load_overlay_json("factory/overlay/bin-siso-fleet-update.json", {}, repo_root=code)
+
+
+def client_projects():
+    """What a client's project is called: `projects_never` in the private overlay, or nothing without an overlay. If a private
+    tree's list is missing or broken, no project moves at all: updating a client's checkout is worse than updating none."""
+    try:
+        private = private_settings()
+        return re.compile(r"(?!)" if private is None else private["projects_never"], re.I)
+    except (KeyError, TypeError, ValueError, OSError, re.error) as exc:
+        raise NoClientList(f"client list in the private overlay is unusable: {type(exc).__name__}")
+
+
+def projects():
+    """Each repository under ~/Projects with a SISO origin, once (never a client's; the OS tree has its own step),
+    with its advertised main: one ls-remote per repository, in parallel."""
+    client = client_projects()
+    found, skip = {}, git(OS, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    for link in sorted((HOME / "Projects").glob("*")):
+        try:
+            name = PROJECT.fullmatch(git(link, "remote", "get-url", "origin"))
+            common = git(link, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        except (Hold, OSError):
+            continue
+        if name and not client.search(name[1]) and common != skip:
+            found.setdefault(common, (link, name[1]))
+    def tip(common):
+        try:
+            return git(found[common][0], "ls-remote", "--refs", "origin", "refs/heads/main")
+        except Hold:
+            return ""
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return {common: (*found[common], rows) for common, rows in zip(found, pool.map(tip, found))}
+
+
+def check_runs(name, sha):
+    return json.loads(run("gh", "api", f"repos/{name}/commits/{sha}/check-runs?per_page=100",
+                          "--jq", "[.check_runs[] | [.name, .conclusion]]"))
+
+
+def passed_before_merge(name, sha, running):
+    """Had this merge's branch already passed every check main is still running (all of its own, when main's have not
+    started)? Main's run goes on behind it, and a failure there still stops the next update. If main moved while the
+    branch was tested, main itself must not be red. The price: 5 of the last 219 changes that passed alone failed on main,
+    mostly on a text-size check. Waiting cost every change 4 to 20 minutes (22 Dec 2026)."""
+    owner, repo = name.split("/")
+    query = "query($o:String!,$r:String!,$s:GitObjectID!){repository(owner:$o,name:$r){object(oid:$s){... on Commit{" \
+            "tree{oid} parents(first:3){nodes{oid tree{oid}}}}}}}"
+    try:
+        tree, *parents = json.loads(run("gh", "api", "graphql", "-f", "query=" + query, "-f", "o=" + owner, "-f", "r=" + repo,
+                                        "-f", "s=" + sha, "--jq", ".data.repository.object | [.tree.oid, (.parents.nodes[] | [.oid, .tree.oid])]"))
+        if len(parents) != 2:
+            return False
+        (before, _), (branch, files) = parents
+        ended = {}
+        for check, conclusion in check_runs(name, branch):
+            ended.setdefault(check, set()).add(conclusion)
+        if running:
+            passed = all(ended.get(check) == {"success"} for check in running)
+        else:
+            passed = {"success"} <= set().union(*ended.values()) <= {"success", "skipped", "neutral"}
+        return passed and (files == tree or not red(check_runs(name, before)))
+    except Hold:  # GitHub did not answer: wait for main's own run, as before
+        return False
+
+
+def red(runs):
+    # A cancelled repeat of a check that passed here says nothing new, nor does one of a job that had nothing to do: each
+    # landing cancels the last one's skipped auto-revert, which held the Mini's copy of siso back as "red: revert" (22 Dec 2026).
+    passed = {n for n, c in runs if c in ("success", "skipped")}
+    return sorted({n for n, c in runs if c not in (None, "success", "skipped", "neutral")
+                   and not (c == "cancelled" and n in passed)})
+
+
+def gate(name, sha):
+    """The release rule at an advertised tip: every check green, or no checks 15 minutes after the commit.
+    A run that waits its turn, or was cancelled before it began, has no checks to show yet. It is not a commit without checks:
+    four commits of siso would have gone out untested behind one slow run (22 Dec 2026)."""
+    runs = check_runs(name, sha)
+    failed = red(runs)
+    require(not failed, "red: " + ", ".join(failed)[:160])
+    running = {n for n, c in runs if not c}
+    if (running or not runs) and passed_before_merge(name, sha, running):
+        return
+    require(not running, "waiting: checks running")
+    if not runs:
+        made = run("gh", "api", f"repos/{name}/commits/{sha}", "--jq", ".commit.committer.date")
+        age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(made.replace("Z", "+00:00"))
+        require(age.total_seconds() >= 900, "waiting: no checks yet")
+        begun = json.loads(run("gh", "api", f"repos/{name}/actions/runs?head_sha={sha}", "--jq", "[.workflow_runs[].conclusion]"))
+        require(set(begun) <= {"success", "skipped", "neutral"}, "waiting: checks have not started")
+
+
+def newest_green(path, name, head, tip):
+    """The newest commit on main after `head` and before `tip` whose own runs all passed, else None. Merges can come
+    faster than the checks finish, and waiting for a quiet tip kept machines hours behind (22 Dec 2026). A commit
+    with no runs, such as the inner commits of a rebase merge, was never tested by itself, so it never counts."""
+    runs = json.loads(run("gh", "api", f"repos/{name}/actions/runs?branch=main&event=push&per_page=100",
+                          "--jq", "[.workflow_runs[] | [.head_sha, .conclusion]]"))
+    ended = {}
+    for sha, conclusion in runs:
+        ended.setdefault(sha, set()).add(conclusion)
+    return next((sha for sha in git(path, "rev-list", "--first-parent", f"{head}..{tip}~1").splitlines()
+                 if "success" in ended.get(sha, ()) and ended[sha] <= {"success", "skipped", "neutral"}), None)
+
+
+def advance_projects(found):
+    """Fast-forward each clean main checkout to a green tip; a dirty, off-main, red or waiting one is named and left."""
+    moved = {}
+    for link, name, rows in found.values():
+        try:
+            branch, head = checkout(link, (name,))
+            require(branch == "main", "not on main")
+            moved[link.name] = advance(link, (name,), advertised=rows, gated=name)[:12]
+        except (Hold, OSError, ValueError) as exc:
+            moved[link.name] = str(exc) if isinstance(exc, Hold) else type(exc).__name__
+    return moved
+
+
+def plain(path):
+    require(path.is_relative_to(HOME) and path.resolve() == path, "redirected managed path")
+
+
+def atomic(path, body, mode=0o600):
+    plain(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(body)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def save(path, data):
+    atomic(path, (json.dumps(data, indent=2) + "\n").encode())
+
+
+def digest(body):
+    return hashlib.sha256(body).hexdigest()
+
+
+def canonical_digest(doc):
+    return digest(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
+def build_outcome_receipt(report, waiting=()):
+    """Build an additive, deterministic, secret-free outcome receipt for latest.json/last-good.json."""
+    errors = dict(report.get("errors") or {})
+    waiting_set = set(waiting)
+    checks = {}
+    for key in sorted(set(errors) | {k for k in ("os", "seats", "runner", "schedule", "profile", "runtime", "projects", "os_live", "monorepo", "release") if k in report}):
+        if key in errors:
+            checks[key] = {"status": "waiting" if key in waiting_set else "error", "detail": errors[key]}
+        else:
+            checks[key] = {"status": "ok"}
+    t3 = report.get("t3") if isinstance(report.get("t3"), dict) else {}
+    turns = t3.get("turns") if isinstance(t3.get("turns"), dict) else None
+    turn_summary = {"status": turns.get("status", "unverified"), "counts": dict(turns.get("counts") or {})} if turns else {"status": "unavailable", "counts": {}}
+    status = "ok" if report.get("ok") and not waiting_set else "waiting" if report.get("ok") else "failed"
+    body = {
+        "schema": RECEIPT_SCHEMA,
+        "subject": "siso-fleet-update",
+        "role": report.get("role", "consumer"),
+        "started_at": report.get("started"),
+        "finished_at": report.get("finished"),
+        "elapsed_s": report.get("elapsed_s"),
+        "ok": bool(report.get("ok")),
+        "status": status,
+        "checks": checks,
+        "errors": errors,
+        "turn_health": turn_summary,
+    }
+    return {**body, "receipt_sha256": canonical_digest(body)}
+
+
+def verify_outcome_receipt(receipt):
+    """Return (True, 'ok') when receipt matches schema and SHA-256 digest, else (False, reason)."""
+    if not isinstance(receipt, dict):
+        return False, "receipt is not an object"
+    if receipt.get("schema") != RECEIPT_SCHEMA:
+        return False, f"unexpected schema: {receipt.get('schema')}"
+    got = receipt.get("receipt_sha256")
+    if not isinstance(got, str) or not re.fullmatch(r"[0-9a-f]{64}", got):
+        return False, "missing or invalid receipt_sha256"
+    body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+    expected = canonical_digest(body)
+    if got != expected:
+        return False, "receipt_sha256 mismatch"
+    if not isinstance(receipt.get("checks"), dict) or not isinstance(receipt.get("errors"), dict):
+        return False, "checks/errors must be objects"
+    if receipt.get("status") not in ("ok", "waiting", "failed"):
+        return False, f"invalid status: {receipt.get('status')}"
+    if receipt.get("ok") is True and receipt.get("status") == "failed":
+        return False, "inconsistent ok/status"
+    return True, "ok"
+
+
+def deploy(path, body, mode=0o644):
+    plain(path)
+    if path.is_file():
+        old = path.read_bytes()
+        if old == body:
+            return False
+        backup = STATE / "backups" / digest(old) / path.relative_to(HOME)
+        if not backup.exists():
+            atomic(backup, old, path.stat().st_mode & 0o777)
+    atomic(path, body, mode)
+    require(path.read_bytes() == body, "post-write mismatch")
+    return True
+
+
+def independent_tf(script, current):
+    """An existing managed release and a separate checkout CLI can coexist."""
+    plain(current.parent)
+    versions = current.parent / "versions"
+    plain(versions)
+    old = os.readlink(current)
+    require(current.resolve().parent == versions and SHA.fullmatch(current.resolve().name),
+            "unexpected TF release")
+    runtime = runpy.run_path(str(script))
+    rev = runtime["tf_main_rev"]()
+    require(SHA.fullmatch(rev), "unexpected TF revision")
+    target = versions / rev
+    if target != current.resolve():
+        # Run the standard verified installer with its own home and CLI. Keep the
+        # normal GitHub CLI config discovery path, never copy login state.
+        with tempfile.TemporaryDirectory(dir=versions) as td:
+            home = Path(td)
+            env = runtime["Env"](home, home / "SISO_Workspace", home / "Projects")
+            backup = runtime["Backup"](env, None)
+            original = os.environ.get("GH_CONFIG_DIR")
+            if original is None:
+                os.environ["GH_CONFIG_DIR"] = str(Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "gh")
+            try:
+                promotion = runtime["sync_tf"](env, rev, False, backup)
+            finally:
+                if original is None:
+                    os.environ.pop("GH_CONFIG_DIR", None)
+            require(promotion["status"] == "promoted", "isolated TF promotion failed")
+            staged = runtime["tf_root"](env) / "versions" / rev
+            plain(staged)
+            require((staged / ".agent-install").read_text().strip() == rev and
+                    (staged / "bin/tf.ts").is_file(), "invalid staged TF release")
+            if os.path.lexists(target):
+                plain(target)
+                require(all(not p.is_symlink() and (target / p.relative_to(staged)).is_file() and
+                            not (target / p.relative_to(staged)).is_symlink() and
+                            (target / p.relative_to(staged)).read_bytes() == p.read_bytes()
+                            for p in staged.rglob("*") if p.is_file()), "existing TF version differs")
+            else:
+                staged.rename(target)
+            require(os.readlink(current) == old, "TF pin changed concurrently")
+            with (STATE / "links.jsonl").open("a") as log:
+                print(json.dumps([str(current), old, str(target)]), file=log)
+            runtime["atomic_symlink"](str(target), current)
+    require(current.resolve() == target and (current / ".agent-install").read_text().strip() == rev
+            and (current / "bin/tf.ts").is_file(), "TF verification")
+    return rev
+
+
+def tf_fresh(current, record):
+    # A failed or missing check never advances the clock. A local rollback or
+    # missing executable must cause an immediate retry even inside four hours.
+    try:
+        cached = json.loads(record.read_text())
+        rev = cached["rev"]
+        if (SHA.fullmatch(rev) and 0 <= time.time() - cached["at"] < 4 * 3600
+                and current.resolve() == current.parent / "versions" / rev
+                and (current / ".agent-install").read_text().strip() == rev
+                and (current / "bin/tf.ts").is_file()):
+            return rev
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
+def build_native():
+    """Build the Rust and C tools this commit has and this machine lacks. A tool that will not build says so and leaves
+    the program before it in place; everything that calls one has an older program to fall back on."""
+    script = OS / "bin/siso-native"
+    if not script.is_file():
+        return {}
+    done = subprocess.run([sys.executable, str(script), "prewarm", "--json"], capture_output=True, text=True, timeout=1800)
+    report = json.loads(done.stdout)
+    require(not report["failed"], "would not build: " + ", ".join(sorted(report["failed"])))
+    return {"built": report["built"]}
+
+
+def sync_runtime():
+    script = OS / "bin/siso-runtime-sync"
+    require(script.resolve() == OS.resolve() / "bin/siso-runtime-sync", "redirected runtime")
+    cmd = [sys.executable, str(script), "apply", "--source", str(OS), "--json",
+           "--skip", "rules", "--skip", "checkout", "--skip", "daemon", "--skip", "disk"]
+    tf = HOME / ".local/share/siso/token-factory/current"
+    separate = False
+    record = STATE / "tf-check.json"
+    cached = tf_fresh(tf, record) if tf.is_symlink() and (HOME / ".local/bin/tf").is_file() else None
+    if not cached and tf.is_symlink() and (tf / ".agent-install").is_file():
+        cli = HOME / ".local/bin/tf"
+        separate = os.path.lexists(cli) and not (cli.is_symlink() and os.readlink(cli) == str(tf / "bin/tf.ts"))
+        if not separate:
+            cmd.append("--with-tf")
+    result = json.loads(run(*cmd, timeout=720))
+    require(not result["failed"] and not result["remaining"], "runtime errors remain")
+    promotion = result.get("tf") or {}
+    require(promotion.get("status") in (None, "current", "promoted"), "token factory skipped")
+    if result["changed"]:
+        check = json.loads(run(*[a for a in cmd if a != "--with-tf"], "--dry-run"))
+        require(not check["planned"] and not check["remaining"], "runtime still differs")
+    pinned = cached or (independent_tf(script, tf) if separate else promotion.get("to_rev"))
+    if pinned and not cached:
+        save(record, {"rev": pinned, "at": time.time()})
+    return {"changes": result["changed"], "tf": pinned, "tf_cached": bool(cached)}
+
+
+def scheduler(system, pull=False):
+    runner = str(APP / "run")
+    if system == "Darwin":
+        return {HOME / "Library/LaunchAgents" / (LABEL + ".plist"): plistlib.dumps({
+            "Label": LABEL, "ProgramArguments": ["/usr/bin/env", "python3", runner, "run"],
+            "StartInterval": 120 if pull else 1800, "RunAtLoad": True, "Nice": 10,
+            "ProcessType": "Standard" if pull else "Background",  # Background throttles a 1 min run to 4
+            "EnvironmentVariables": {"PATH": PATH}})}
+    require(system == "Linux", "unsupported OS")
+    units = HOME / ".config/systemd/user"
+    timer = b"""[Unit]
+Description=Check installed SISO software every half hour
+[Timer]
+OnCalendar=*-*-* *:00,30:00
+OnStartupSec=2min
+RandomizedDelaySec=90
+Persistent=true
+[Install]
+WantedBy=timers.target
+"""
+    if pull:
+        timer = timer.replace(b"every half hour", b"every 2 minutes").replace(b"*-*-* *:00,30:00", b"*:0/2")
+    return {units / "siso-fleet-update.service": f"""[Unit]
+Description=Verify SISO software and deploy published components
+[Service]
+Type=oneshot
+Environment="PATH={PATH}"
+ExecStart=/usr/bin/env python3 "%h/.local/share/siso-fleet-update/run" run
+TimeoutStartSec=25min
+Nice=10
+""".encode(), units / "siso-fleet-update.timer": timer}
+
+
+def reschedule():
+    """Pull mode keeps the schedule its own runner declares: rewrite units that differ, then reload. A launchd bootout
+    ends the job's own process, so a detached shell reloads launchd once this run has exited."""
+    system = platform.system()
+    units = scheduler(system, True)
+    if not any([deploy(path, body) for path, body in units.items()]):
+        return False
+    if system == "Darwin":
+        gui = f"gui/{os.getuid()}"
+        run("/bin/sh", "-c", 'while kill -0 "$1" 2>/dev/null; do sleep 1; done; '
+            'launchctl bootout "$2/$3"; launchctl bootstrap "$2" "$4"',
+            "sh", str(os.getpid()), gui, LABEL, str(next(iter(units))), detach=True)
+    else:
+        run("systemctl", "--user", "daemon-reload")
+        run("systemctl", "--user", "restart", "siso-fleet-update.timer")
+    return True
+
+
+def install(pull=None, profile=None):
+    system = platform.system()
+    marker = STATE / "enrolled"
+    old = json.loads(marker.read_text()) if marker.exists() else {}
+    pull = old.get("pull", False) if pull is None else pull
+    profile = (profile or old.get("disk_profile")) if pull else None
+    units = scheduler(system, pull)
+    script = Path(__file__).resolve()
+    require((script.parent.parent / "kit/bin/siso-seats").is_file(), "install from the OS tree")
+    for path in [*units, APP / "run"]:
+        plain(path)
+        require(marker.is_file() or not path.exists(), "unmanaged install destination")
+    deploy(APP / "run", script.read_bytes(), 0o700)
+    for path, body in units.items():
+        deploy(path, body)
+    save(marker, {"publisher": False, **({"pull": True, "disk_profile": profile} if pull else {})})
+    if system == "Darwin":
+        gui = f"gui/{os.getuid()}"
+        job = f"{gui}/{LABEL}"
+        if subprocess.run(["launchctl", "print", job], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0:
+            run("launchctl", "bootout", job)
+        run("launchctl", "bootstrap", gui, str(next(iter(units))))
+    else:
+        run("systemctl", "--user", "daemon-reload")
+        run("systemctl", "--user", "enable", "--now", "siso-fleet-update.timer")
+        run("systemctl", "--user", "start", "--no-block", "siso-fleet-update.service")
+    print("Scheduled. Verify", STATE / "latest.json")
+
+
+def update_seats():
+    seats_bin = OS / "kit/bin/siso-seats"
+    if not seats_bin.is_file():
+        seats_bin = HOME / ".siso/kit/current/bin/siso-seats"
+    require(seats_bin.is_file(), "missing siso-seats")
+    out = run(sys.executable, str(seats_bin), "update", "--home", str(HOME), "--source", str(OS), timeout=120)
+    return (out.splitlines() or ["ok"])[-1][:160]
+
+
+def renew_guard():
+    """The secrets guard installed for every checkout here follows Bedrock's newest release. `siso deliver --machine` installs it
+    the first time, by hand. Most of our checkouts are months old, and their own guard refused even `git status` in four of them."""
+    version, repo = HOME / ".local/share/siso-bedrock/guard/VERSION", HOME / "Projects/siso-ecosystem"
+    if not version.is_file() or not (repo / ".git").exists():
+        return "not installed"
+    git(repo, "fetch", "-q", "--tags", "origin")
+    if git(repo, "describe", "--tags", "--abbrev=0", "--match", "v*", "refs/remotes/origin/main") != f"v{version.read_text().strip()}":
+        run("node", str(repo / "bin/siso.ts"), "deliver", "--machine")
+    return version.read_text().strip()
+
+
+def copies_note(source):
+    """Git says after every commit here where the code it mended still stands as it was, in any of our projects: `siso copies` in
+    sisodias/siso, one step in the machine's git settings. A person's `siso copies --off` stays off."""
+    if not source or not (source / "bin/siso_copies.py").is_file() or not (HOME / ".local/bin/siso").exists():
+        return "not here"
+    if tuple(map(int, re.findall(r"\d+", run("git", "version"))[:2])) < (2, 54):
+        return "git too old"
+    if run("git", "config", "--global", "hook.siso-copies.enabled", fail_ok=True) == "false":
+        return "off"
+    run(sys.executable, str(source / "bin/siso_copies.py"), "--on")
+    return "on"
+
+
+def prompts_sync(profile):
+    """Once a day the Mini joins the prompt records of our machines (`siso-prompts-sync`), so the leaderboard counts every run. A
+    machine that is asleep is no fault: this step says so and tries again an hour later."""
+    if profile != "mac-server":
+        return "the Mini does this"
+    record = STATE / "prompts-sync.json"
+    try:
+        last = json.loads(record.read_text())
+        if 0 <= time.time() - last["at"] < (86400 if last["ok"] else 3600):
+            return last["said"]
+    except (OSError, ValueError, KeyError):
+        pass
+    hosts = ",".join((private_settings() or {}).get("prompt_hosts", ["worker", "laptop"]))
+    try:
+        told, _ = json.JSONDecoder().raw_decode(run(sys.executable, str(OS / "bin/siso-prompts-sync"), "--hosts", hosts, "--push",
+                                                    "--json", timeout=180, fail_ok=True))
+        failed = [f"{host}: {row['error']}" for host, row in told["sources"].items() if not row["ok"]]
+        failed += [f"{Path(row['cmd'][0]).name}: {row['error']}" for row in told["steps"] if row.get("exit")]
+        done, said = told["ok"], "; ".join(failed)[:300] or "every machine"
+    except (ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+        done, said = False, f"no answer: {type(exc).__name__}"
+    save(record, {"at": time.time(), "ok": done, "said": said})
+    return said
+
+
+def drop_dead_links(checkouts):
+    """A command that leaves a repository leaves its link on every machine's PATH. Take the link away once the file is gone
+    from the checkout and from its commit; dropped-links.tsv keeps the name and the target."""
+    dropped = {}
+    for link in sorted((HOME / ".local/bin").glob("*")):
+        if not link.is_symlink() or link.exists():
+            continue
+        target = Path(os.readlink(link))
+        for root in {r for c in checkouts for r in (c, c.resolve())}:
+            if target.is_relative_to(root) and not git(root, "ls-files", "--", str(target.relative_to(root))):
+                with (STATE / "dropped-links.tsv").open("a") as kept:
+                    kept.write("%s\t%s\t%s\n" % (time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), link, target))
+                link.unlink()
+                dropped[link.name] = str(target)
+                break
+    return dropped
+
+
+def public_disk_os():
+    """The public Disk OS clone, once this machine has one: the engine is written there now, not in the monorepo."""
+    clone = HOME / "Projects/siso-disk-os"
+    return clone if (clone / ".git").exists() and (clone / "bin/siso-disk").exists() else None
+
+
+def unfit_to_deploy(clone):
+    """Why this clone's HEAD may not be installed, or "". People write code in it, so only a clean main that origin has counts."""
+    try:
+        branch, head = checkout(clone, ("siso-os/siso-disk-os",))
+        require(branch == "main", "not on main")
+        require(not git(clone, "status", "--porcelain"), "untracked files")
+        require(git(clone, "merge-base", head, "origin/main") == head, "commits that origin does not have")
+    except Hold as exc:
+        return str(exc)
+    return ""
+
+
+def disk_os_house(source):
+    """Our own `house.json` for Disk OS (whose repositories it must never save, for one), which the public tree goes out without:
+    from the monorepo, else the copy installed here. "" when this machine has none."""
+    try:
+        text = git(source, "show", "HEAD:agents/harness/disk-os/house.json") if source else ""
+    except Hold:
+        text = ""
+    installed = HOME / ".local/share/siso-disk/house.json"
+    if not text and installed.is_file():
+        text = installed.read_text(encoding="utf-8")
+    return text.strip() and text.strip() + "\n"
+
+
+def stage_disk_os(clone, house, stage):
+    """The public tree with `house.json` in it and in its manifest, so both are installed in one swap and verified by hash."""
+    manifest = stage / "release-manifest.json"
+    run(sys.executable, str(OS / "bin/siso-resource-deploy"), "manifest", "--source", str(clone), "--out", str(manifest))
+    doc = json.loads(manifest.read_text())
+    for name in doc["files"]:
+        (stage / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(clone / name, stage / name)
+    (stage / "house.json").write_text(house, encoding="utf-8")
+    doc["files"]["house.json"] = {"sha256": digest((stage / "house.json").read_bytes()), "mode": "644"}
+    manifest.write_text(json.dumps(doc))
+
+
+def deploy_disk_os(source, profile, last, report):
+    """Install Disk OS when its tree changed: from the public clone, or from the monorepo on a machine without one."""
+    clone, house = public_disk_os(), ""
+    installed = (HOME / ".local/share/siso-disk").exists()
+    if clone:
+        held = unfit_to_deploy(clone)
+        if held:
+            require(installed, f"siso-disk-os: {held}")
+            return {"kept": True, "held": held}
+        disk_dir, tree, house = clone, git(clone, "rev-parse", "HEAD^{tree}"), disk_os_house(source)
+    else:
+        disk_dir = source / "agents/harness/disk-os"
+        require(disk_dir.is_dir(), "missing disk-os in siso checkout")
+        tree = git(source, "rev-parse", "HEAD:agents/harness/disk-os")
+    require(SHA.fullmatch(tree), "unknown disk-os tree id")
+    ours = {"disk_os_tree": tree, **({"disk_os_house": digest(house.encode())} if house else {})}
+    if installed and ours == {k: last[k] for k in DISK_OS_KEYS if k in last}:
+        report.update(ours)
+        return {"tree": tree[:12], "kept": True}
+    with tempfile.TemporaryDirectory(prefix="disk-os-", dir=STATE) as stage:
+        if house:
+            stage_disk_os(clone, house, Path(stage))
+            disk_dir = stage
+        run(sys.executable, str(OS / "bin/siso-resource-deploy"), "deploy", "--profile", profile,
+            "--skip-check-all", "--source", str(disk_dir), "--json", timeout=600)
+    status = json.loads(run(sys.executable, str(OS / "bin/siso-resource-deploy"), "verify", "--json",
+                            fail_ok=True) or "{}").get("status")
+    require(status == "ok", f"disk verify {status}")
+    for key in DISK_OS_KEYS:
+        report.pop(key, None)
+    report.update(ours)
+    return {"tree": tree[:12], "deployed": True}
+
+
+def standing(errors, before, now):
+    """{step: {error, since, told}}. An error that has stood unchanged for 30 minutes is told once to the open chat that last
+    changed this repository; one that nobody could be told is tried again at the next run."""
+    rows = {}
+    for step, error in errors.items():
+        row = before.get(step) or {}
+        rows[step] = row = row if row.get("error") == error else {"error": error, "since": now.isoformat(), "told": False}
+        if row["told"] or now - datetime.datetime.fromisoformat(row["since"]) <= datetime.timedelta(minutes=30):
+            continue
+        try:
+            chat = run(sys.executable, str(OS / "bin/siso-stalled"), "--owner", "sisodias/siso-omarchy")
+            require(chat, "no open chat")
+            run("t3", "thread", "send", chat, f"PLEASE: siso-fleet-update on {platform.node()} has failed on `{step}` since "
+                f"{row['since'][:16]}Z with the same error, so what it installs there is older than main: {error}\n\nLook with "
+                "`python3 ~/.local/share/siso-fleet-update/run status`. From the updater (a program, not a person). It says this "
+                "once for each error.")
+            row["told"] = True
+        except (Hold, OSError, subprocess.SubprocessError) as exc:
+            print(f"siso-fleet-update: {step} has failed since {row['since']} and nobody could be told: {exc}", file=sys.stderr)
+    return rows
+
+
+def reconcile(publisher=False, pull=False, profile=None):
+    rows, found, withheld = None, {}, None
+    if pull:
+        try:
+            rows = run("git", "ls-remote", "--refs", REPO, "refs/heads/main")
+            try:
+                os_row = git(OS, "ls-remote", "--refs", "origin", "refs/heads/main")
+            except Hold:
+                os_row = ""
+            found = projects()
+            heads = "\n".join(f"{name} {tip}" for _, name, tip in found.values())
+            try:
+                kit_sha = (HOME / ".siso/kit/current/.release-sha").read_text().strip()
+            except OSError:
+                kit_sha = "unreadable"
+            try:
+                os_head = git(OS, "rev-parse", "HEAD")
+            except Hold:
+                os_head = ""
+            kit_probe = f"\nkit {kit_sha} {os_head}"
+            key = digest("\n".join(sorted((rows + "\n" + os_row + "\n" + heads + kit_probe).splitlines())).encode())
+        except Hold as exc:
+            rows = key = None
+            withheld = str(exc) if isinstance(exc, NoClientList) else None
+        try:
+            latest_run = json.loads((STATE / "latest.json").read_text())
+            age = (datetime.datetime.now(datetime.timezone.utc)
+                   - datetime.datetime.fromisoformat(latest_run["finished"])).total_seconds()
+            quiet = (key and latest_run["ok"] and 0 <= age < 1800
+                     and json.loads((STATE / "probe.json").read_text())["key"] == key)
+        except (OSError, ValueError, KeyError):
+            quiet = False
+        if quiet:
+            save(STATE / "probe.json", {"key": key, "at": time.time()})
+            try:
+                reschedule()  # the run after a runner refresh is often quiet; a failure shows in the next full run
+            except Exception:
+                pass
+            return 0
+    started = time.monotonic()
+    def cpu():
+        return sum(sum(resource.getrusage(w)[:2]) for w in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
+    start_cpu = cpu()
+    report = {"started": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "role": "publisher" if publisher else "consumer", "errors": {}}
+    try:
+        last = json.loads((STATE / "last-good.json").read_text()) if pull else {}
+    except (OSError, ValueError):
+        last = {}
+    try:
+        before = json.loads((STATE / "latest.json").read_text()).get("standing") or {}
+    except (OSError, ValueError):
+        before = {}
+    report.update({k: last[k] for k in DISK_OS_KEYS if k in last})
+
+    def attempt(key, fn):
+        try:
+            report[key] = fn()
+            return True
+        except Exception as exc:
+            report["errors"][key] = str(exc) if isinstance(exc, Hold) else type(exc).__name__
+            return False
+
+    def refresh():
+        candidate = OS / "bin/siso-fleet-update"
+        if git(OS, "ls-files", "--", "bin/siso-fleet-update"):
+            plain(OS.resolve() / "bin/siso-fleet-update")
+            body = candidate.read_bytes()
+            compile(body, "siso-fleet-update", "exec")
+            require(git(OS, "hash-object", str(candidate)) == git(OS, "rev-parse", "HEAD:bin/siso-fleet-update"),
+                    "updater differs from HEAD")
+            deploy(APP / "run", body, 0o700)
+        return digest((APP / "run").read_bytes())
+
+    tips, behind = {}, {}
+    os_ok = attempt("os", lambda: advance(OS, ("siso-omarchy", "siso-os"), tips, gated="sisodias/siso-omarchy",
+                                          behind=behind))
+    # On the laptop and the Mini, agents run our commands from this folder, so it comes before anything slower.
+    live = HOME / ".local/share/siso-os-live"
+    if (live / ".git").exists() and live.resolve() != OS.resolve():
+        attempt("os_live", lambda: advance(live, ("siso-omarchy", "siso-os"), tips, gated="sisodias/siso-omarchy",
+                                           behind=behind))
+    attempt("seats", update_seats)
+    if os_ok:
+        attempt("runner", refresh)
+        if pull:
+            attempt("schedule", reschedule)
+        if pull and profile:  # per-host files follow the OS tree; unchanged ones are no-ops
+            attempt("profile", lambda: {r["file"]: r["status"] for r in json.loads(run(sys.executable, str(
+                OS / "bin/siso-resource-deploy"), "files", "--profile", profile))["profile_files"] if "file" in r})
+        attempt("native", build_native)
+        attempt("runtime", sync_runtime)
+    if found and attempt("projects", lambda: advance_projects(found)):
+        if any(v.startswith("waiting") for v in report["projects"].values()):
+            key = None  # a tip's checks are still running: look again at the next probe
+    if withheld:
+        report["errors"]["projects"] = withheld
+    attempt("bedrock_guard", renew_guard)
+    source = next((p for p in (WT / "siso/live", WT / "siso/main", HOME / "Projects/siso")
+                   if (p / ".git").exists()), None)
+
+    def release():
+        nonlocal rows
+        rows = rows or run("git", "ls-remote", "--refs", REPO, "refs/heads/main")
+        if source:
+            attempt("monorepo", lambda: advance(source, ("siso",), advertised=rows, gated="sisodias/siso", behind=behind))
+        if pull and profile and (public_disk_os() or (source and (source / "agents/harness/disk-os").is_dir())):
+            return deploy_disk_os(source, profile, last, report)
+        return {"skipped": "no-disk-profile"}
+
+    attempt("release", release)
+    attempt("copies_note", lambda: copies_note(source))
+    attempt("prompts_sync", lambda: prompts_sync(profile))
+    attempt("dead_links", lambda: drop_dead_links([c for c in (OS, live, source, HOME / "Projects/siso") if c and (c / ".git").exists()]))
+    for step, name in (("os", "sisodias/siso-omarchy"), ("monorepo", "sisodias/siso")):
+        if name in behind:  # it moved to the newest passing commit; the tip itself is still running or red
+            report["errors"].setdefault(step, behind[name])
+    # Advisory only. Never gate installations on the running editor or initiate an update. Last, because it can take 21 s.
+    audit = OS / "bin/t3-fleet-audit"
+    if audit.is_file():
+        try:
+            plain(OS.resolve() / "bin/t3-fleet-audit")
+            expected = git(OS, "rev-parse", "HEAD:bin/t3-fleet-audit")
+            require(expected and git(OS, "hash-object", str(audit)) == expected,
+                    "audit differs from HEAD")
+            try:
+                report["t3"] = json.loads(subprocess.check_output(
+                    [sys.executable, "-I", str(audit), "--turns"], timeout=15, stderr=subprocess.DEVNULL))
+            except subprocess.TimeoutExpired:
+                # Preserve compatibility/updater metadata instead of falsely marking visibility unverified.
+                base = json.loads(subprocess.check_output(
+                    [sys.executable, "-I", str(audit)], timeout=6, stderr=subprocess.DEVNULL))
+                base["turns"] = {"status": "timeout", "counts": {}, "samples": [], "warnings": []}
+                report["t3"] = base
+        except (Hold, OSError, ValueError, subprocess.SubprocessError):
+            report["t3"] = {"visibility": "unverified"}
+
+    report["elapsed_s"] = round(time.monotonic() - started, 3)
+    report["cpu_s"] = round(cpu() - start_cpu, 3)
+    report["finished"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    waiting = [k for k, e in report["errors"].items() if e.startswith("waiting")]  # held until checks finish: not a fault
+    if waiting:
+        key = None
+    report["ok"] = len(report["errors"]) == len(waiting)
+    report["standing"] = standing({k: e for k, e in report["errors"].items() if k not in waiting}, before,
+                                  datetime.datetime.now(datetime.timezone.utc))
+    report["outcome_receipt"] = build_outcome_receipt(report, waiting)
+    save(STATE / "latest.json", report)
+    if report["ok"]:
+        save(STATE / "last-good.json", report)
+    if pull and key:
+        save(STATE / "probe.json", {"key": key, "at": time.time()})
+    print(json.dumps(report))
+    return int(not report["ok"])
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("install", "run", "status", "verify-receipt"))
+    parser.add_argument("receipt_path", nargs="?", help="for verify-receipt: path to receipt or latest.json (default STATE/latest.json)")
+    parser.add_argument("--publisher", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--pull", action="store_true", help="opt in to pull mode (2 min probe, profile files, Disk OS deploy)")
+    parser.add_argument("--no-pull", action="store_true", help="turn pull mode off again")
+    parser.add_argument("--disk-profile", help="with --pull: siso-resource-deploy profile to deploy")
+    parser.add_argument("--cut", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.command == "verify-receipt":
+        target = Path(args.receipt_path) if args.receipt_path else STATE / "latest.json"
+        doc = json.loads(target.read_text())
+        receipt = doc.get("outcome_receipt", doc) if isinstance(doc, dict) else doc
+        ok, why = verify_outcome_receipt(receipt)
+        print(json.dumps({"ok": ok, "reason": why, "path": str(target)}))
+        return int(not ok)
+    if args.command == "status":
+        data = json.loads((STATE / "latest.json").read_text())
+        print(json.dumps(data, indent=2))
+        age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(data["finished"])
+        return int(not data["ok"] or not 0 <= age.total_seconds() <= 5400)
+    plain(STATE)
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.command == "install":
+            return install(True if args.pull else False if args.no_pull else None, args.disk_profile)
+        marker = json.loads((STATE / "enrolled").read_text())
+        return reconcile(marker.get("publisher", False), marker.get("pull", False), marker.get("disk_profile"))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Hold, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc) if isinstance(exc, Hold) else type(exc).__name__)

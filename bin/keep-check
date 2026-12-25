@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Is everything other people depend on still up? Read-only, about 10 seconds.
+
+Usage: keep-check [--json] [--file PATH]
+Reads factory/keep.json (the list a person edits): LIVE's public addresses, the clients' message line, a partner's demo,
+the checks that watch LIVE, CI, backups and the owner's own tools. One line per thing, then the verdict as the last line:
+PASS, FAIL: <N> down (exit 1) or BLOCKED: <machine> not read (exit 2); FAIL wins over BLOCKED.
+A timer is DOWN when the service it fires last failed; a `fresh` file is DOWN when it says exit != 0 or ok is false.
+A unit with `held` (the reason) is off on purpose, as under a freeze: it reads HELD while it is off and DOWN if found on.
+Run it before and after anything that stops, moves or deletes services: the cut is safe only when this still says
+PASS. The daily page (bin/daily.py) runs it and lists what is down.
+It only reads: a GET, `systemctl is-active`, one `launchctl list` and one `df` over ssh, a status file, `client-desk status`,
+and five lines of LIVE's slice on its box over ssh (the `floor` kind).
+"""
+import json, os, re, subprocess, sys
+from datetime import datetime, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def out(args, timeout, **kw):
+    env = dict(os.environ if kw.get('env') is None else kw['env'])
+    env.update(GIT_PAGER='cat', PAGER='cat', LESS='-FRX')
+    kw['env'] = env
+    kw.setdefault('stdin', subprocess.DEVNULL)
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kw)
+        return p.returncode, (p.stdout or '') + (p.stderr or '')
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return 124, str(e)
+
+
+def url(item):
+    seen = ''
+    for _ in range(2):  # one lost request is not an outage
+        code, text = out(['curl', '-s', '-o', '/dev/null', '-m', '12', '-A', 'keep-check', '-w', '%{http_code}', item['name']], 20)
+        seen = text.strip()[-3:] or 'no answer'
+        if seen.isdigit() and int(seen) in item.get('expect', [200]):
+            return True, seen
+    return False, seen
+
+
+def service_fault(timer):
+    """A timer being active only means it is scheduled. Read the service it fires: a last run that failed (Result not
+    success, or a non-zero exit) is a fault even while the timer ticks. Returns '' when fine or never run yet."""
+    svc = timer[:-len('.timer')] + '.service'
+    code, text = out(['systemctl', '--user', 'show', svc, '-p', 'Result', '-p', 'ExecMainStatus', '-p', 'ActiveState'], 15)
+    kv = dict(l.split('=', 1) for l in text.splitlines() if '=' in l)
+    if code or not kv:
+        return ''  # not readable here: the timer check stands on its own
+    state, result, status = kv.get('ActiveState', ''), kv.get('Result', 'success'), kv.get('ExecMainStatus', '0')
+    if state in ('activating', 'active', 'reloading'):
+        return ''  # running right now: judge it when it ends
+    if result != 'success':
+        return '%s failed: Result=%s, exit %s' % (svc, result, status)
+    if status not in ('0', ''):
+        return '%s failed: exit %s' % (svc, status)
+    return ''
+
+
+def unit(item):
+    code, text = out(['systemctl', '--user', 'is-active', item['name']], 15)
+    seen = text.strip().splitlines()[-1] if text.strip() else 'not read'
+    if item.get('held'):  # off on purpose (a freeze): the fault is finding it on
+        off = seen in ('inactive', 'failed')
+        return off, 'off, held' if off else '%s while held' % seen
+    if seen == 'active' and item['name'].endswith('.timer'):
+        bad = service_fault(item['name'])
+        if bad:
+            return False, bad
+    return seen == 'active', seen
+
+
+def fresh(item, spec=None):
+    """A status file and the time in it; with `machine`, the file on that machine, read over ssh (None: not reachable)."""
+    try:
+        if item.get('machine', 'laptop') == 'laptop':
+            text = open(os.path.expanduser(item['name'])).read()
+        else:
+            code, text = out(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', spec['ssh'][item['machine']],
+                              'export GIT_PAGER=cat PAGER=cat LESS=-FRX; cat ' + item['name']], 25)
+            if code in (124, 255):  # our own time limit, or ssh itself: the machine did not answer
+                return None, 'not read'
+        data = json.loads(text)
+        at = data[item['key']]
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(at.replace('Z', '+00:00'))).total_seconds() / 60
+    except Exception as e:
+        return False, 'not read: %s' % str(e)[:50]
+    # a fresh file that says it failed is still a failure: the time only proves the job ran, not that it worked
+    if isinstance(data, dict):
+        if data.get('exit') not in (None, 0):
+            return False, 'exit %s (%d min old)%s' % (data['exit'], age, ': ' + str(data['error'])[:60] if data.get('error') else '')
+        if data.get('ok') is False:
+            return False, 'ok=false (%d min old)%s' % (age, ': ' + str(data['error'])[:60] if data.get('error') else '')
+    return age <= item['minutes'], '%d min old' % age
+
+
+def desk(item):
+    code, text = out(['client-desk', 'status'], 45)
+    m = re.search(r'last poll ([\d.]+) ?(s|min|h|d)\b', text)
+    if code or not m:
+        return False, 'not read'
+    age = float(m.group(1)) * {'s': 1 / 60, 'min': 1, 'h': 60, 'd': 1440}[m.group(2)]
+    return age <= item['minutes'], 'polled %s %s ago' % (m.group(1), m.group(2))
+
+
+def disk(item, spec):
+    """Free space on the machine's main disk, against the item's floor in GiB."""
+    if item.get('machine', 'laptop') == 'laptop':
+        import shutil
+        free = shutil.disk_usage(os.path.expanduser('~')).free / 2 ** 30
+    else:
+        code, text = out(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', spec['ssh'][item['machine']],
+                          'export GIT_PAGER=cat PAGER=cat LESS=-FRX; df -k / | tail -1'], 25)
+        cols = text.split()
+        if code or len(cols) < 4 or not cols[3].isdigit():
+            return None, 'not read'
+        free = int(cols[3]) / 2 ** 20
+    return free >= item['min_gib'], '%.0f GiB free' % free
+
+
+def floor(item, spec):
+    """LIVE's own headroom on its box, read from its slice: 5-minute CPU and memory wait, the slice's memory against
+    its admission line, free memory on the box, and OOM kills against the count already known."""
+    d = '/sys/fs/cgroup/' + item['slice']
+    cmd = ("head -1 %s/cpu.pressure; head -1 %s/memory.pressure; cat %s/memory.current; grep '^oom_kill ' %s/memory.events; "
+           "grep MemAvailable /proc/meminfo" % (d, d, d, d))
+    code, text = out(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', spec['ssh'][item['machine']],
+                      'export GIT_PAGER=cat PAGER=cat LESS=-FRX; ' + cmd], 25)
+    m = re.search(r'avg300=([\d.]+)[^\n]*\n[^\n]*avg300=([\d.]+)[^\n]*\n(\d+)\noom_kill (\d+)\nMemAvailable:\s+(\d+)', text)
+    if code or not m:
+        return None, 'not read'
+    cpu, mem, used, ooms, free = float(m.group(1)), float(m.group(2)), int(m.group(3)) / 2 ** 20, int(m.group(4)), int(m.group(5)) / 2 ** 20
+    bad = [words for words, hit in (
+        ('CPU wait %.0f%%' % cpu, cpu >= item['cpu_wait_pct']), ('memory wait %.0f%%' % mem, mem >= item['mem_wait_pct']),
+        ('slice at %.0f MiB' % used, used >= item['max_slice_mib']), ('%.0f GiB free' % free, free < item['min_free_gib']),
+        ('%d new OOM kills' % (ooms - item['oom_kills']), ooms > item['oom_kills'])) if hit]
+    return not bad, ', '.join(bad) or 'CPU wait %.0f%%, slice %.0f MiB, %.0f GiB free' % (cpu, used, free)
+
+
+def launchd_rows(alias):
+    """{label: pid or None} from one `launchctl list` on that machine, or None when it can't be read."""
+    code, text = out(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', alias,
+                      'export GIT_PAGER=cat PAGER=cat LESS=-FRX; launchctl list'], 25)
+    if code:
+        return None
+    rows = {}
+    for line in text.splitlines()[1:]:
+        parts = line.split('\t')
+        if len(parts) == 3:
+            rows[parts[2]] = None if parts[0] == '-' else parts[0]
+    return rows or None
+
+
+def main():
+    path = os.path.join(ROOT, 'factory', 'keep.json')
+    if '--file' in sys.argv:
+        path = sys.argv[sys.argv.index('--file') + 1]
+    spec = json.load(open(path))
+    remote, blocked, items = {}, [], []
+    for item in spec['keep']:
+        kind, machine = item['kind'], item.get('machine', 'laptop')
+        if kind == 'launchd':
+            if machine not in remote:
+                remote[machine] = launchd_rows(spec['ssh'][machine])
+                if remote[machine] is None:
+                    blocked.append(machine)
+            rows = remote[machine]
+            if rows is None:
+                ok, seen = None, 'not read'
+            elif item['name'] not in rows:
+                ok, seen = False, 'not loaded'
+            elif item.get('running') and rows[item['name']] is None:
+                ok, seen = False, 'loaded, no process'
+            else:
+                ok, seen = True, 'running' if rows[item['name']] else 'loaded'
+        elif kind in ('disk', 'floor', 'fresh'):
+            ok, seen = {'disk': disk, 'floor': floor, 'fresh': fresh}[kind](item, spec)
+            if ok is None and machine not in blocked:
+                blocked.append(machine)
+        else:
+            ok, seen = {'url': url, 'unit': unit, 'desk': desk}[kind](item)
+        items.append({'kind': kind, 'machine': machine, 'name': item['name'], 'ok': ok, 'seen': seen, 'hurts': item['hurts'],
+                      'held': bool(kind == 'unit' and item.get('held'))})
+    down = [i for i in items if i['ok'] is False]
+    held = sum(i['held'] and i['ok'] is True for i in items)
+    up = sum(i['ok'] is True for i in items) - held
+    verdict = ('FAIL: %d of %d down: %s' % (len(down), len(items), ', '.join(i['name'] for i in down)) if down
+               else 'BLOCKED: %s not read (%d of %d up)' % (', '.join(blocked), up, len(items)) if blocked
+               else 'PASS: %d of %d kept things are up' % (up, len(items)) + (', %d held off on purpose' % held if held else ''))
+    if '--json' in sys.argv:
+        print(json.dumps({'at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%MZ'), 'items': items,
+                          'down': [i['name'] for i in down], 'blocked': blocked, 'verdict': verdict}))
+    else:
+        for i in items:
+            print('%-5s %-7s %-7s %-46s %-18s %s' % ('HELD' if i['held'] and i['ok'] else {True: 'OK', False: 'DOWN', None: '?'}[i['ok']], i['kind'], i['machine'],
+                                                   i['name'][-46:], i['seen'], i['hurts']))
+        print(verdict)
+    return 1 if down else 2 if blocked else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

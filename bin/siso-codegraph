@@ -1,0 +1,47 @@
+#!/bin/sh
+# siso-runtime-sync: link
+# siso-codegraph: where is this code, who calls it, what does a change reach? Every repo, one question.
+# find, callers, blast, slice, status and plain index are rust/siso-codegraphd. The other verbs, options it does not know
+# and --help are siso-codegraph.py, beside this file.
+# Build it: siso-native ensure --id siso-codegraphd. Back to Python for everyone here: touch ~/.siso/native/off/siso-codegraphd
+fast=siso-codegraphd
+here=$(readlink -f "$0" 2>/dev/null || echo "$0")
+python=${here%/*}/siso-codegraph.py
+
+verb='' value=no ours=yes
+for arg in "$@"; do
+  if [ $value = yes ]; then value=no; continue; fi
+  case $arg in
+    --json | --no-refresh | --limit=* | --kind=* | --repo=* | --cwd=* | --depth=* | --context=* | --with-callers=* | --full | --max-lines=*) ;;
+    --limit | --kind | --repo | --cwd | --depth | --context | --with-callers | --max-lines) value=yes ;;
+    --) break ;;
+    -*) ours=no ;;
+    *) [ -n "$verb" ] || verb=$arg ;;
+  esac
+done
+case $verb in
+  find | callers | blast | slice | status) ;;
+  index) [ $# -eq 1 ] || ours=no ;;
+  *) ours=no ;;
+esac
+
+if [ $ours = yes ]; then
+  off=${SISO_NATIVE_DISABLE:-}
+  case ",${SISO_NATIVE_DISABLE_IDS:-}," in *",$fast,"*) off=1 ;; esac
+  bin=${SISO_NATIVE_BIN_DIR:-$HOME/.siso/native/bin}/$fast
+  [ -e "${bin%/*/*}/off/$fast" ] && off=1
+  # an index in a place of its own is Python's
+  [ -n "${SISO_CODEGRAPH_DB:-}${SISO_CODEGRAPH_CONFIG:-}" ] && off=1
+  case $off in
+    1 | true | yes | on) ;;
+    *)
+      if [ -x "$bin" ]; then
+        export SISO_CODEGRAPH_PYTHON="$python"   # it says which repos there are
+        [ "$verb" = index ] && exec "$bin" index --every
+        exec "$bin" "$@"
+      fi
+      echo "siso-codegraph: no Rust build here, so Python answers (slower). Build it: siso-native ensure --id $fast" >&2
+      ;;
+  esac
+fi
+exec python3 "$python" "$@"

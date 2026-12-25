@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""Find decisions, reviewed papers, pinned Agent Kit skills and checks for a task. Local, read-only."""
+import argparse
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+MANIFEST = ".siso/agent-kit-manifest.json"
+DOCS = ("AGENTS.md", "EDGE-CASES.md", "DUMB-THINGS.md", "DECISIONS.md", "factory/DECISIONS.md",
+        "ARCHITECTURE.md", "REPO-MAP.md", "MAP.md", "README.md")
+ROOTS = {"codex": ".codex/skills", "claude": ".claude/skills", "antigravity": ".agents/skills"}
+SKILL = re.compile(r"[a-z0-9][a-z0-9-]{0,95}")
+WORD = re.compile(r"[a-z0-9]{2,}")
+STOP = set("""the and for with that this from how can our use siso global
+              an are as at be before by could did do does have in into is it me my of on or
+              please should to was we what when where which who why will would you your""".split())
+
+
+def git(root, *args, optional=False, data=None, binary=False):
+    # A calling Git hook can export a different index or worktree.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    result = subprocess.run(["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
+                             *args], cwd=root, env=env, input=data, capture_output=True, timeout=4)
+    if optional and result.returncode == 1:
+        return ""
+    if result.returncode:
+        raise ValueError(f"git {args[0]} failed. Select a Git checkout with --repo.")
+    return result.stdout if binary else os.fsdecode(result.stdout)
+
+
+def local(root, rel):
+    path = root / rel
+    if not path.is_relative_to(root) or path.resolve() != path:
+        raise ValueError("Expected a regular path inside the selected checkout")
+    return path
+
+
+def read(path, limit=1024 * 1024):
+    if not path.is_file() or path.stat().st_size > limit:
+        raise ValueError(f"Missing or oversized {path.name}")
+    return path.read_bytes()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
+def parse(data):
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def installed(root):
+    """Check the manifest against the local lock. The lock is a consistency check, not a signature."""
+    lock = parse(read(local(root, "agent-kit.lock")))
+    require(lock["schema"] == "siso.agent-kit-lock/1", "Unsupported Agent Kit lock")
+    pins = lock["files"]
+    pairs = "\n".join(f"{k} {v}" for k, v in sorted(pins.items()))
+    require(lock["ref"] == "sha256:" + digest(pairs.encode()), "Agent Kit lock checksum mismatch")
+    require(re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?", lock["kitVersion"]) and
+            isinstance(lock["harnessTargets"], list) and lock["harnessTargets"], "Inconsistent Agent Kit lock")
+    roots = [v for k, v in ROOTS.items() if k in lock["harnessTargets"]]
+    require(roots, "No supported skill harness target")
+    if "t3" in lock["harnessTargets"]:
+        payload = read(local(root, MANIFEST))
+        require(digest(payload) == pins[MANIFEST], "Agent Kit manifest differs from lock")
+        manifest = parse(payload)
+        require(manifest["schema"] == "siso.agent-kit-manifest/1" and
+                manifest["kitVersion"] == lock["kitVersion"] and
+                isinstance(manifest["harnessTargets"], list) and
+                manifest["harnessTargets"] == lock["harnessTargets"], "Inconsistent Agent Kit manifest")
+        rows = manifest["globalSkills"]
+        names = {r["name"]: r["sha256"] for r in rows}
+        require(len(names) == len(rows) and all(SKILL.fullmatch(n) and n.startswith("global-") for n in names),
+                "Invalid or duplicate skill name")
+    else:
+        names = {}
+        for k, v in sorted(pins.items()):
+            for base in roots:
+                prefix = base + "/"
+                if k.startswith(prefix) and k.endswith("/SKILL.md"):
+                    rest = k[len(prefix):-len("/SKILL.md")]
+                    require("/" not in rest and SKILL.fullmatch(rest) and rest.startswith("global-"),
+                            "Invalid or duplicate skill name")
+                    if rest in names:
+                        require(names[rest] == v, "Harness skill hashes disagree in lock")
+                    names[rest] = v
+        require(names, "No global skills in lock")
+    expected = {f"{base}/{name}/SKILL.md" for base in roots for name in names}
+    require(expected == {k for k in pins if k.endswith("/SKILL.md") and k.startswith(tuple(ROOTS.values()))},
+            "Skill inventory differs from lock")
+    return lock["kitVersion"], roots, names, pins
+
+
+def _semver_key(v):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", v or "")
+    return (int(m[1]), int(m[2]), int(m[3])) if m else (-1, -1, -1)
+
+
+def _iso_utc(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(dt.tzinfo is not None, "Expected UTC timestamp")
+    return dt.astimezone(timezone.utc)
+
+
+def check_generation(root, version, skills, gen_path, now_iso=None):
+    """Offline harness-agnostic freshness and withdrawal check against a siso.agent-gen/1 manifest."""
+    path = Path(gen_path).expanduser().resolve()
+    gen = parse(read(path))
+    require(isinstance(gen, dict) and gen.get("schema") == "siso.agent-gen/1", "Unsupported agent generation manifest")
+    now = _iso_utc(now_iso) if now_iso else datetime.now(timezone.utc)
+    exp = _iso_utc(gen["exp"])
+    if now > exp:
+        return {"status": "UNKNOWN", "reasons": ["MANIFEST_EXPIRED"], "stale": [], "withdrawn": []}, []
+    if _semver_key(gen.get("kit")) < _semver_key(version):
+        return {"status": "IGNORED_REPLAY", "reasons": ["OLDER_THAN_LOCAL_LOCK"], "stale": [], "withdrawn": []}, []
+
+    lock_pins = {}
+    lock_roots = []
+    lock_path = root / "agent-kit.lock"
+    if lock_path.is_file() and not lock_path.is_symlink():
+        lock_data = parse(read(lock_path))
+        lock_pins = lock_data.get("files", {})
+        lock_roots = [v for k, v in ROOTS.items() if k in lock_data.get("harnessTargets", [])]
+
+    gone_map = {g["n"]: g for g in gen.get("gone", []) if isinstance(g, dict) and isinstance(g.get("n"), str)}
+    pub_skills = gen.get("skills", {})
+    require(isinstance(pub_skills, dict), "Invalid skills table in generation manifest")
+
+    # Inspect every installed skill (including locally edited skills excluded by catalog pin checks).
+    installed_paths = {name: rel_path for name, (rel_path, _desc) in skills.items()}
+    for k in sorted(lock_pins):
+        for base in lock_roots:
+            prefix = base + "/"
+            if k.startswith(prefix) and k.endswith("/SKILL.md"):
+                name = k[len(prefix):-len("/SKILL.md")]
+                installed_paths.setdefault(name, k)
+
+    withdrawn, stale, drop = [], [], []
+    for name, rel_path in sorted(installed_paths.items()):
+        disk_path = local(root, rel_path)
+        disk_sha = digest(read(disk_path)) if disk_path.is_file() else None
+        pin_sha = lock_pins.get(rel_path, disk_sha)
+        if name in gone_map:
+            user_edited = disk_sha is not None and pin_sha is not None and disk_sha != pin_sha
+            withdrawn.append({
+                "skill": name,
+                "status": "edited-withdrawn" if user_edited else "withdrawn",
+                "preserve_user_bytes": user_edited,
+                "kit": gone_map[name].get("kit", gen.get("kit")),
+            })
+            drop.append(name)
+            continue
+        if name not in skills:
+            continue
+        pub = pub_skills.get(name)
+        if not isinstance(pub, dict):
+            stale.append({"skill": name, "reason": "ABSENT_IN_PUBLISHER"})
+            continue
+        if pub.get("sha256") != pin_sha:
+            stale.append({"skill": name, "reason": "SKILL_CONTENT_DRIFT"})
+            continue
+        meta_path = local(root, str(Path(rel_path).with_name("skill.json")))
+        local_vin = parse(read(meta_path)).get("validatorInputSha256") if meta_path.is_file() else None
+        if pub.get("vin") is not None and local_vin is not None and pub.get("vin") != local_vin:
+            stale.append({"skill": name, "reason": "VALIDATOR_INPUT_DRIFT"})
+
+    reasons = []
+    if withdrawn:
+        reasons.append("WITHDRAWN_SKILLS")
+    if stale:
+        reasons.append("STALE_SKILLS")
+    status = "WITHDRAWN" if withdrawn else "STALE" if stale else "OK"
+    return {"status": status, "kit": gen.get("kit"), "reasons": reasons, "stale": stale, "withdrawn": withdrawn}, drop
+
+
+def catalog(root):
+    locked = os.path.lexists(root / "agent-kit.lock") or os.path.lexists(local(root, MANIFEST))
+    if locked:
+        version, roots, names, pins = installed(root)
+    else:
+        # Source checkouts can have skill.json pins before the kit is distributed.
+        sources = root / "skills"
+        if not sources.is_dir() or sources.is_symlink():
+            return "absent", {}, []
+        names = {p.name: None for p in sources.iterdir() if SKILL.fullmatch(p.name)
+                 and not p.is_symlink() and os.path.lexists(p / "skill.json")}
+        version, roots, pins = "source" if names else "absent", ["skills"], {}
+    skills, errors = {}, []
+    for name, sha in sorted(names.items()):
+        try:
+            for base in roots:
+                folder = f"{base}/{name}"
+                md, meta = f"{folder}/SKILL.md", f"{folder}/skill.json"
+                content = read(local(root, md))
+                info = read(local(root, meta))
+                actual = digest(content)
+                if locked:
+                    require(actual == sha == pins.get(md) and digest(info) == pins.get(meta), "lock drift")
+                require(parse(info)["skillSha256"] == actual, "skill.json drift")
+            path = f"{roots[0]}/{name}/SKILL.md"
+            desc = re.search(rb"(?m)^description:[ \t]*(.*)$", content[:4096])
+            skills[name] = (path, desc[1].decode(errors="replace") if desc else "")
+        except (KeyError, OSError, TypeError, ValueError):
+            errors.append(f"{folder} failed skill pin checks")
+    return version, skills, errors
+
+
+def words(text):
+    return set(WORD.findall(text.lower())) - STOP
+
+
+# Topic and file hints for the Bedrock bottlenecks and the two cross-cutting queues.
+# A task with competing clues needs an explicit choice. Do not send task text to the collector.
+PAPER_ROUTES = {
+    "B01": (r"type[ -]?check\w*|static (?:analysis|checks?)|lint(?:ing)?", r"packages/lint/"),
+    "B02": (r"ci|continuous integration|build latency|test selection", r"\.github/workflows/|packages/gates/"),
+    "B03": (r"postgres(?:ql)?|database (?:harness|tests?)", r"packages/db/"),
+    "B04": (r"browser (?:agents?|verification|automation)|aria|ui verification", r"packages/ui-verify/"),
+    "B05": (r"mutants?|mutation testing|test quality|false green", r"packages/truth/|bin/siso-diff-mutants\."),
+    "B06": (r"flaky tests?|flakiness|deterministic simulation|streaming (?:replay|reliability)", r"packages/dst/"),
+    "B07": (r"capabilit(?:y|ies)|access control|contract checks?|permission checks?", r"packages/contract/"),
+    "B08": (r"retrieval|agent (?:context|memory)|citation verification|world graph", r"packages/(?:atlas|agent-kit|fusion)/"),
+    "B09": (r"documentation (?:drift|generation)|stale docs|knowledge compiler", r"packages/(?:knowledge|docgc)/"),
+    "B10": (r"rollback|deployment|release rehearsal|canary rollout", r"packages/deploy/"),
+    "GQ-023": (r"review cost|(?:developer|agency) productivity|cost per (?:accepted )?task", r"packages/flywheel/|bin/siso-gq023"),
+    "general": (r"white[ -]?papers?|paper (?:intake|inbox)|system cards?", r"packages/papers/"),
+}
+
+
+def paper_matches(topic, path):
+    for area, (pattern, prefix) in PAPER_ROUTES.items():
+        explicit = topic.lower() == "general" if area == "general" else re.search(rf"\b{area}\b", topic, re.I)
+        if explicit or re.search(rf"\b(?:{pattern})\b", topic, re.I) or re.match(prefix, path):
+            yield area
+
+
+def paper_area(topic, path):
+    matches = list(paper_matches(topic, path))
+    return matches[0] if len(matches) == 1 else None
+
+
+def check_reading(item, area):
+    fields = {"sha", "truth", "decision", "locator", "claim", "limitation", "experiment", "stop"}
+    if "areas" in item:
+        fields.add("areas")
+        targets = item["areas"]
+        require(isinstance(targets, list) and area in targets and set(targets) <= PAPER_ROUTES.keys(), "Wrong owner")
+    require(item.keys() == fields | {"title", "url", "publishedAt", "reviewedAt", "reviewSha"}, "Unexpected field")
+    require(item["truth"] == "source-asserted" and item["decision"] in ("bench", "reject", "watch"), "Invalid review")
+    require(re.fullmatch("[a-f0-9]{64}", item["sha"]), "Invalid paper digest")
+    for key, value in item.items():
+        if key != "areas":
+            require(isinstance(value, str) and 0 < len(value) <= 800 and value.isprintable(), "Invalid text")
+    require(re.fullmatch(r"https://(?:arxiv\.org|www\.cl\.cam\.ac\.uk|(?:deploymentsafety\.)?openai\.com|"
+                         r"deepmind\.google|research\.google)/[^\s?#\\]+", item["url"]), "Invalid paper URL")
+    # The same canonical, UTF-8, string-only review object as World Graph. Detect accidental drift.
+    note = json.dumps({k: item[k] for k in fields}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    require(digest(note.encode()) == item["reviewSha"], "Review digest mismatch")
+
+
+def validate_papers(payload):
+    data = parse(payload)
+    require(data.keys() == {"schema", "asOf", "health", "owners"} and data["schema"] == "siso.papers.owners/1",
+            "Unsupported paper report")
+    require(data["health"] in ("ok", "partial", "stale"), "Invalid source health")
+    stamp = datetime.fromisoformat(data["asOf"].replace("Z", "+00:00"))
+    require(-300 <= (datetime.now(timezone.utc) - stamp).total_seconds() <= 7200, "Expired paper report")
+    require([o["area"] for o in data["owners"]] == list(PAPER_ROUTES), "Incomplete paper report")
+    for row in data["owners"]:
+        require(row.keys() == {"area", "owner", "queued", "reviewed", "readings"} and
+                re.fullmatch(r"[A-Za-z0-9 -]{1,80}", row["owner"]), "Unknown owner field")
+        require(all(type(row[k]) is int and row[k] >= 0 for k in ("reviewed", "queued")), "Invalid counts")
+        readings = row["readings"]
+        require(isinstance(readings, list) and len(readings) == min(5, row["reviewed"]) and
+                len({r["sha"] for r in readings}) == len(readings), "Invalid reading count")
+        for reading in readings:
+            check_reading(reading, row["area"])
+    return data
+
+
+def paper_report(area=None, terms=None):
+    try:
+        path = local(Path.home().resolve(), ".local/share/siso-brief/owners.json")
+        data = validate_papers(read(path, 524288))
+        require(data["health"] != "stale", "Stale sources")
+    except (OSError, KeyError, AttributeError, TypeError, ValueError, OverflowError, RecursionError):
+        return {"errors": ["Paper brief unavailable, stale or invalid. Check the publisher and source status."]}
+    if area:
+        row = next(o for o in data["owners"] if o["area"] == area)
+        if terms is not None and row["readings"]:
+            def relevance(item):
+                return len(terms & words(item["title"] + " " + item["experiment"]))
+            row["readings"] = [max(row["readings"], key=relevance)]
+        data["owners"] = [row]
+    else:
+        for row in data["owners"]:
+            del row["readings"]
+    return {**data, "errors": []}
+
+
+def print_papers(data):
+    if data["errors"]:
+        print(data["errors"][0], file=sys.stderr)
+        return
+    print(f"Public research · {data['health']} · {data['asOf']} · source claims only")
+    for row in data["owners"]:
+        print(f"{row['area']:7} {row['owner']} · {row['reviewed']} reviewed, {row['queued']} queued")
+        for item in row.get("readings", []):
+            print(f"  [{item['decision']}] {item['title']}\n  {item['url']} · {item['locator']}")
+            for key in ("claim", "limitation", "experiment", "stop"):
+                print(f"  {key:11} {item[key]}")
+
+
+CORPUS_REF = "refs/remotes/origin/main"
+CORPUS_INDEX = "corpus/corpus-index.json"
+CORPUS_SHARD_ID = "12-compounded-discoveries"
+CORPUS_SHARD_REL = CORPUS_SHARD_ID + ".json"
+CORPUS_SHARD_PATH = "corpus/" + CORPUS_SHARD_REL
+CORPUS_MAX_AGE = timedelta(days=30)
+CORPUS_ATOM_ID = re.compile(r"[a-z0-9][a-z0-9-]{1,95}")
+CORPUS_GENERIC = set("""add after all also another any check code file fix get make new not
+                        one only other repo run same second set test update using verify work""".split())
+# Installed by install-brief.sh from a single reviewed Bedrock blob. Never evaluate code or advice from the target repo.
+HARNESS_SHA = "c51dbd2b8dcdc1d0d2ef38ce6d9ae262c2a9810e38475add57b009e8418f4386"
+
+
+def choose_decision(terms, atoms):
+    # A brief can show one candidate. Require two independent clues plus corroboration, and abstain on ambiguity.
+    matches = []
+    for item in atoms:
+        if not item.get("topicPairs"):
+            continue
+        title = words(item["title"])
+        if len(terms) >= 3 and terms <= title:
+            matches.append(item)
+            continue
+        labels = title | words(" ".join(item.get("tags", [])))
+        for left, right in item["topicPairs"]:
+            a, b = terms.intersection(left.split()), terms.intersection(right.split())
+            if a and b and len(a | b) >= 2 and len(a | b | (terms & labels)) >= 3:
+                matches.append(item)
+                break
+    if len(matches) == 1:
+        item = matches[0]
+        return f"{item['id']}  {item['summary']}"
+
+
+def decision(terms):
+    if len(terms) < 3:
+        return None
+    path = Path(__file__).resolve().with_name("bedrock-harness.json")
+    try:
+        payload = read(path, 65536) if not path.is_symlink() else b""
+    except (OSError, ValueError):
+        return None
+    if digest(payload) == HARNESS_SHA:
+        return choose_decision(terms, parse(payload)["atoms"])
+
+
+def rank_skills(skills, terms):
+    # A word unique to one verified skill can disambiguate a shared name.
+    matches = []
+    counts = Counter()
+    for name, (path, desc) in skills.items():
+        label = words(name)
+        overlap = terms & (label | words(desc))
+        if overlap:
+            counts.update(overlap)
+            matches.append((path, label, overlap))
+    ranked = []
+    for path, label, overlap in matches:
+        distinct = sum(counts[word] == 1 for word in overlap)
+        score = len(overlap) + 2 * distinct + 2 * len(label & overlap)
+        # Ignore a lone shared description word in a longer request.
+        if score > 1 or len(terms) == 1:
+            ranked.append((score, len(label - terms), path))
+    ranked.sort(key=lambda row: (-row[0], row[1], row[2]))
+    return [path for score, _, path in ranked[:3] if 2 * score > ranked[0][0]]
+
+
+def references(root, terms, target):
+    # Never echo arbitrary lines, commit subjects or conversation text.
+    # One incidental word in a long line is weak evidence for a multi-word topic.
+    minimum = 1 if target or len(terms) == 1 else 2
+    refs = []
+    for rel in DOCS:
+        path = root / rel
+        if path.resolve() != path or not path.is_file() or path.stat().st_size > 2**20:
+            continue
+        if not terms and not target:
+            refs.append(rel)
+            continue
+        lines = path.read_text(errors="replace").splitlines()
+        scores = ((len(terms.intersection(WORD.findall(line.lower()))) + (5 if target and target in line else 0), -n)
+                  for n, line in enumerate(lines, 1))
+        score, line = max(scores, default=(0, 0))
+        if score >= minimum:
+            refs.append((-score, f"{rel}:{-line}"))
+    return [ref for _, ref in sorted(refs)[:5]] if terms or target else refs[:5]
+
+
+def _clip(text, limit):
+    clean = " ".join(str(text).split())
+    return clean if len(clean) <= limit else clean[:limit - 1] + "…"
+
+
+def _corpus_repo():
+    override = os.environ.get("SISO_ECOSYSTEM_REPO")
+    if override is not None:
+        p = Path(override).expanduser() if override.strip() else None
+        return p.resolve() if p and p.is_dir() else None
+    home = Path.home()
+    for rel in ("Projects/siso-ecosystem", "SISO_Workspace/_data/worktrees/siso-ecosystem/main"):
+        cand = home / rel
+        if cand.is_dir():
+            return cand.resolve()
+    return None
+
+
+def _load_corpus_discoveries(repo, now):
+    """Read and pin-verify corpus/12-compounded-discoveries.json from origin/main via Git objects only."""
+    meta = git(repo, "show", "-s", "--format=%H %ct", CORPUS_REF, "--").strip().split()
+    require(len(meta) == 2 and re.fullmatch(r"[a-f0-9]{40,64}", meta[0]), "")
+    rev, committed = meta[0], datetime.fromtimestamp(int(meta[1]), tz=timezone.utc)
+    require(timedelta(minutes=-5) <= now - committed <= CORPUS_MAX_AGE, "")
+    # ls-tree includes the file mode even on older system Git versions.
+    oids, sizes = {}, {}
+    for rec in git(repo, "ls-tree", "-l", rev, "--", CORPUS_INDEX, CORPUS_SHARD_PATH).splitlines():
+        mode, kind, oid, size, path = rec.split()
+        require(mode in ("100644", "100755") and kind == "blob" and 0 < int(size) <= 512 * 1024, "")
+        oids[path], sizes[oid] = oid, int(size)
+    blobs = read_blobs(repo, sizes)
+    idx, shard_bytes = parse(blobs[oids[CORPUS_INDEX]]), blobs[oids[CORPUS_SHARD_PATH]]
+    require(isinstance(idx, dict) and idx.get("schema") == "siso.corpus-index/1"
+            and isinstance(idx.get("entries"), list), "")
+    entries = [e for e in idx["entries"] if isinstance(e, dict) and e.get("id") == CORPUS_SHARD_ID]
+    require(len(entries) == 1, "")
+    entry = entries[0]
+    require(entry.get("path") == CORPUS_SHARD_REL and entry.get("schema") == "siso.corpus-stratum/1"
+            and entry.get("bytes") == len(shard_bytes) and entry.get("sha256") == digest(shard_bytes), "")
+    shard = parse(shard_bytes)
+    require(isinstance(shard, dict) and shard.get("schema") == "siso.corpus-stratum/1"
+            and shard.get("id") == CORPUS_SHARD_ID and isinstance(shard.get("atoms"), list), "")
+    tombstones = shard.get("tombstones", [])
+    require(isinstance(tombstones, list) and entry.get("itemCount") == len(shard["atoms"]) + len(tombstones)
+            and len(shard["atoms"]) <= 500, "")
+    retired = {t if isinstance(t, str) else t.get("id") for t in tombstones if isinstance(t, (str, dict))}
+    seen, valid = set(), []
+    for row in shard["atoms"]:
+        if not isinstance(row, dict) or row.get("status") not in ("PROVEN", "LAW"):
+            continue
+        aid, claim, evidence = row.get("id"), row.get("claim"), row.get("evidenceRef")
+        title = row.get("title", "")
+        if not (isinstance(aid, str) and CORPUS_ATOM_ID.fullmatch(aid)
+                and isinstance(claim, str) and 0 < len(claim) <= 800 and claim.isprintable()
+                and isinstance(evidence, str) and 0 < len(evidence) <= 400 and evidence.isprintable()
+                and isinstance(title, str) and len(title) <= 400 and title.isprintable()):
+            continue
+        require(aid not in seen, "")
+        seen.add(aid)
+        sup = row.get("supersedes")
+        if isinstance(sup, str) and sup:
+            retired.add(sup)
+        valid.append(row)
+    return rev, [row for row in valid if row["id"] not in retired]
+
+
+def choose_corpus_lesson(topic, terms, atoms):
+    """Pick at most one high-confidence promoted lesson; never match single-word noise or ties."""
+    if len(terms) < 2 or not atoms:
+        return None
+    raw_lower = " ".join(topic.lower().split())
+    indexed = [(a, words(" ".join((a["id"], a.get("title", ""), a["claim"])))) for a in atoms]
+    df = Counter(w for _, aw in indexed for w in aw)
+    scored = []
+    for a, aw in indexed:
+        overlap = terms & aw
+        exact_id = a["id"] in raw_lower.split()
+        if len(overlap) < 2 and not exact_id:
+            continue
+        distinct = sum(df[w] == 1 for w in (overlap - CORPUS_GENERIC))
+        if not exact_id and distinct < 1:
+            continue
+        if not exact_id and len(overlap) < 3 and 2 * len(overlap) < len(terms):
+            continue
+        text_lower = " ".join((a["id"], a["claim"])).lower()
+        phrase = int(bool(re.search(rf"(?<![a-z0-9]){re.escape(raw_lower)}(?![a-z0-9])", text_lower)))
+        score = (int(exact_id), phrase, len(overlap) + distinct, len(overlap))
+        scored.append((score, a))
+    if not scored:
+        return None
+    scored.sort(key=lambda row: row[0], reverse=True)
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return None
+    return scored[0][1]
+
+
+def corpus_lesson(topic, terms, now_iso=None):
+    """One short bounded reference from the pinned public Bedrock corpus, or None on absent/stale/no-match."""
+    if len(terms) < 2:
+        return None
+    try:
+        repo = _corpus_repo()
+        require(repo is not None, "")
+        now = _iso_utc(now_iso) if now_iso else datetime.now(timezone.utc)
+        rev, atoms = _load_corpus_discoveries(repo, now)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError,
+            subprocess.TimeoutExpired):
+        return None
+    atom = choose_corpus_lesson(topic, terms, atoms)
+    if not atom:
+        return None
+    short_rev = rev[:7]
+    ref = f"siso-ecosystem@{short_rev}#{atom['id']}"
+    if len(ref) > 60:
+        ref = f"corpus@{short_rev}#{atom['id']}"
+    if len(ref) > 60:
+        return None
+    return {
+        "ref": ref,
+        "corpus": {
+            "id": atom["id"],
+            "source": f"siso-ecosystem@{short_rev}:{CORPUS_SHARD_PATH}",
+            "claim": _clip(atom["claim"], 200),
+            "evidence": _clip(atom["evidenceRef"], 140),
+        },
+    }
+
+
+def test_paths(root, rel):
+    file = Path(rel)
+    key = file.stem.replace("-", "_")
+    guesses = [file.with_name("test_" + key + ".py"), file.parent / "tests" / f"test_{key}.py",
+               file.with_name(file.stem + ".test" + file.suffix), file.with_name(file.name + ".test.sh")]
+    return [str(p) for p in guesses if (root / p).is_file() and (root / p).resolve() == root / p]
+
+
+def file_info(root, rel):
+    # CI workflows are source files. Keep every other hidden path out of worktree lookups.
+    workflow = re.fullmatch(r"\.github/workflows/[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml", rel)
+    require(re.fullmatch(r"[A-Za-z0-9_./+@ -]+", rel) and not rel.startswith(("-", "/")) and
+            (workflow or not any(x.startswith(".") or x in ("_archive", "node_modules") for x in rel.split("/")))
+            and str(Path(rel)) == rel and rel != ".", "Use a repository-relative source file")
+    require(not local(root, rel).is_dir(), "--path needs a file")
+    info = {"file": rel, "tests": test_paths(root, rel), "edits": [], "checked": 0, "unchecked": 0}
+    if rel.startswith("packages/") and len(Path(rel).parts) > 2 and (root / "bin/siso-ctx.ts").is_file():
+        info["slice"] = "/".join(Path(rel).parts[:2])
+    if git(root, "rev-parse", "--verify", "--quiet", "HEAD", optional=True):
+        info["commits"] = git(root, "log", "-3", "--format=%h", "--", rel).splitlines()
+    entries = git(root, "worktree", "list", "--porcelain", "-z").split("\0\0")
+    common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    for entry in entries:
+        if not entry or "\0bare" in entry:
+            continue
+        other = Path(entry.split("\0")[0].removeprefix("worktree "))
+        try:
+            if other.resolve() == root:
+                continue
+            if git(other, "rev-parse", "--path-format=absolute", "--git-common-dir").strip() != common:
+                info["unchecked"] += 1
+                continue
+            if git(other, "status", "--porcelain", "-z", "--ignore-submodules=all", "--", rel):
+                info["edits"].append(str(other))
+            info["checked"] += 1
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            info["unchecked"] += 1
+    return info
+
+
+def brief(args):
+    root = Path(git(args.repo, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+    version, skills, errors = catalog(root)
+    result = {"repo": str(root), "kit": version, "matched_pins": len(skills), "errors": errors}
+    gen_path = getattr(args, "gen", None) or os.environ.get("SISO_AGENT_GEN")
+    if gen_path and version not in ("absent", "source"):
+        freshness, drop = check_generation(root, version, skills, gen_path, getattr(args, "now", None))
+        result["freshness"] = freshness
+        for name in drop:
+            skills.pop(name, None)
+        if freshness["status"] in ("UNKNOWN", "STALE", "WITHDRAWN"):
+            errors.append(f"Agent generation check {freshness['status']}: {', '.join(freshness['reasons'])}")
+    if args.check:
+        if not skills and not errors:
+            errors.append("No skill pins to check")
+        return result
+    terms = words(" ".join(args.topic))
+    path_terms = set()
+    if args.path:
+        result.update(file_info(root, args.path))
+        path_terms = words(Path(args.path).stem)
+    if args.list:
+        result["skills"] = [p for p, _ in skills.values()]
+    else:
+        if skills and not errors and (tip := decision(terms)):
+            result["candidate"] = tip
+        result["skills"] = rank_skills(skills, terms or path_terms)
+        area = paper_area(" ".join(args.topic), args.path or "")
+        if area and not (report := paper_report(area, terms | path_terms))["errors"]:
+            result["research"] = report
+        refs = references(root, terms | path_terms, Path(args.path).name
+                          if args.path else None) if terms or args.path or not args.topic else []
+        if lesson := corpus_lesson(" ".join(args.topic), terms, getattr(args, "now", None)):
+            result["corpus"] = lesson["corpus"]
+            refs.insert(3, lesson["ref"])
+        result["references"] = refs[:5]
+    return result
+
+
+def bedrock_history(root, start, end):
+    def commit(ref):
+        require(re.fullmatch(r"[A-Za-z0-9_./~-]+", ref), "Expected a commit, local branch or tracking ref")
+        return git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
+
+    tip = commit(end or "HEAD")
+    if start is None:
+        return [tip]
+    base = commit(start)
+    chain = git(root, "rev-list", "--first-parent", "--max-count=501", tip).splitlines()
+    require(base in chain, "No first-parent path within 500 revisions. Check for divergence or shorten the interval.")
+    return list(reversed(chain[:chain.index(base) + 1]))
+
+
+def objects(root, keys, modes):
+    """Query exact Git paths. An unexpected file type never supplies evidence. Like the corpus check, this asks
+    ls-tree for modes: cat-file's %(objectmode) is missing from the Git that macOS ships."""
+    wanted, found = {}, {}
+    for key in keys:
+        rev, path = key.split(":", 1)
+        wanted.setdefault(rev, []).append(path)
+    for rev, paths in wanted.items():
+        listing = git(root, "ls-tree", "-z", "--format=%(objectmode) %(objectname)%x09%(path)", rev, "--", *paths)
+        for record in filter(None, listing.split("\0")):
+            attrs, path = record.split("\t", 1)
+            found[rev + ":" + path] = attrs.split(" ")
+    result = {}
+    for key in keys:
+        mode, value = found.get(key, ("", ""))
+        result[key] = value if mode in modes and re.fullmatch("[a-f0-9]{40,64}", value) else None
+    return result
+
+
+def read_blobs(root, sizes):
+    """Fetch each distinct reviewed file once and keep arbitrary bytes out of the batch framing."""
+    if not sizes:
+        return {}
+    require(sum(sizes.values()) <= 64 * 1024**2, "Skill history is too large. Use a shorter interval.")
+    raw = git(root, "cat-file", "--batch", data=("\n".join(sizes) + "\n").encode(), binary=True)
+    blobs, offset = {}, 0
+    for oid, size in sizes.items():
+        header = f"{oid} blob {size}\n".encode()
+        require(raw.startswith(header, offset), "Unexpected Git object in skill history")
+        start = offset + len(header)
+        offset = start + size + 1
+        require(raw[offset - 1:offset] == b"\n", "Incomplete skill data")
+        blobs[oid] = raw[start:offset - 1]
+    require(offset == len(raw), "Unexpected bytes after skill data")
+    return blobs
+
+
+def bedrock_bindings(root, history):
+    """Evaluate once per (skill, Markdown, metadata, gate) identity for this invocation."""
+    keys = [rev + ":skills" for rev in history]
+    trees = objects(root, keys, {"040000"})
+    inventories, sizes, docs = {}, {}, {}
+    for tree in set(trees.values()):
+        entries = inventories[tree] = {}
+        if tree is None:
+            continue
+        for row in git(root, "ls-tree", "-rzl", tree).split("\0"):
+            if not row:
+                continue
+            attrs, path = row.split("\t", 1)
+            match = re.fullmatch(r"([a-z0-9][a-z0-9-]{0,95})/(SKILL\.md|skill\.json)", path)
+            if not match:
+                continue
+            mode, kind, oid, size = attrs.split()
+            regular = mode in ("100644", "100755") and kind == "blob" and int(size) <= 1024**2
+            entries.setdefault(match[1], {})[match[2]] = oid if regular else None
+            if regular:
+                sizes[oid] = int(size)
+    blobs = read_blobs(root, sizes)
+    specs = {}
+    for rev in history:
+        for name, files in inventories[trees[rev + ":skills"]].items():
+            side = files.get("skill.json")
+            if side not in docs:
+                try:
+                    doc = parse(blobs.get(side, b"{}"))
+                except (ValueError, RecursionError):
+                    doc = {}
+                gate = doc.get("machineGate") if isinstance(doc, dict) else None
+                valid = (isinstance(gate, str) and re.fullmatch(r"[A-Za-z0-9_./-]+\.ts", gate)
+                         and not set(gate.split("/")) & {"", ".", ".."} and doc.get("schema") == "siso.skill-eval/1"
+                         and isinstance(doc.get("skillSha256"), str) and re.fullmatch("[a-f0-9]{64}", doc["skillSha256"]))
+                docs[side] = (gate, doc["skillSha256"]) if valid else (None, None)
+            gate, expected = docs[side]
+            specs[rev, name] = (files.get("SKILL.md"), side, rev + ":" + gate if gate else None, expected)
+    gates = objects(root, sorted({key for _, _, key, _ in specs.values() if key}), {"100644", "100755"})
+    cache, previous, events = {}, None, []
+    for rev in history:
+        current = {}
+        for name in inventories[trees[rev + ":skills"]]:
+            md, side, key, expected = specs[rev, name]
+            identity = (name, md, side, gates.get(key))
+            if identity not in cache:
+                if not md or not expected:
+                    verdict = "unknown"
+                elif digest(blobs[md]) != expected:
+                    verdict = "pin_mismatch"
+                else:
+                    verdict = "present" if gates.get(key) else "gate_missing"
+                cache[identity] = verdict
+            current[name] = identity
+        if previous is not None:
+            for name in sorted(previous.keys() | current.keys()):
+                if previous.get(name) != current.get(name):
+                    events.append({"revision": rev, "skill": name, "from": cache.get(previous.get(name), "absent"),
+                                   "to": cache.get(current.get(name), "absent")})
+        previous = current
+    verdicts = {k: cache[v] for k, v in current.items()}
+    return {"checks": len(cache), "observations": len(specs), "events": events,
+            "bindings": dict(Counter(verdicts.values())),
+            "unresolved": {k: v for k, v in verdicts.items() if v != "present"}}
+
+
+def assumption_rows(payload):
+    data = parse(payload)
+    if data["schema"] != "siso.assumptions.v2" or not isinstance(data["assumptions"], list):
+        raise ValueError
+    rows = {}
+    for row in data["assumptions"]:
+        name = row["id"]
+        if not re.fullmatch(r"[A-Z0-9-]{1,96}", name) or name in rows:
+            raise ValueError
+        if date.fromisoformat(row["reviewBy"]).isoformat() != row["reviewBy"]:
+            raise ValueError
+        rows[name] = row
+    return rows
+
+
+def bedrock_reviews(root, history, today, earlier):
+    paths = ("ASSUMPTIONS.json", "packages/radar/floors.json")
+    inventory = objects(root, [rev + ":" + path for rev in history for path in paths], {"100644", "100755"})
+    registry, radar = (inventory[history[-1] + ":" + path] for path in paths)
+    require(registry, "A regular ASSUMPTIONS.json is required")
+    changed = [path for path in paths if len({inventory[rev + ":" + path] for rev in history}) > 1]
+    # Keep every distinct intermediate registry so a revert cannot hide a changed decision.
+    versions = {inventory[rev + ":" + paths[0]] for rev in history} if earlier else {registry}
+    names = sorted((versions | {radar}) - {None})
+    info = git(root, "cat-file", "--batch-check=%(objectsize)", data=("\n".join(names) + "\n").encode())
+    sizes = dict(zip(names, map(int, info.splitlines())))
+    require(len(sizes) == len(names) and max(sizes.values()) <= 1024**2, "Missing or oversized Bedrock metadata")
+    blobs = read_blobs(root, sizes)
+    due, unknown, cited = [], 0, set()
+    try:
+        rows = assumption_rows(blobs[registry])
+        reopen = set(rows) if None in versions or paths[1] in changed else set()
+        for oid in versions - {None, registry}:
+            previous = assumption_rows(blobs[oid])
+            reopen.update(name for name in rows if previous.get(name) != rows[name])
+        for name, row in rows.items():
+            until = date.fromisoformat(row["reviewBy"])
+            deps = row.get("dependents")
+            unknown += not isinstance(deps, list) or not all(isinstance(x, str) and x.strip() for x in deps)
+            alert = until if until <= today else until - timedelta(days=14)
+            if alert <= today and (not earlier or name in reopen or earlier < alert):
+                due.append({"id": name, "by": str(until), "state": "due" if until <= today else "upcoming"})
+        if radar:
+            bottlenecks = parse(blobs[radar])["bottlenecks"]
+            if not isinstance(bottlenecks, list):
+                raise ValueError
+            for item in bottlenecks:
+                refs = re.findall(r"ASSUMPTIONS\.json#([A-Z0-9-]+)\b", item.get("floorBasis", ""))
+                cited.update(name for name in refs if name in rows)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise ValueError("Invalid assumption registry or Radar metadata") from None
+    return {"reviews": sorted(due, key=lambda x: (x["by"], x["id"])), "unknown_dependencies": unknown,
+            "radar_references": sorted(cited), "changed_registries": changed}
+
+
+def bedrock(args):
+    today = args.as_of or datetime.now(timezone.utc).date()
+    require(not args.since_date or args.since_date <= today, "Observation dates must be in order")
+    root = Path(git(args.repo, "rev-parse", "--show-toplevel").rstrip("\n")).resolve()
+    history = bedrock_history(root, args.since, args.ref)
+    data = {"revision": history[-1], "snapshots": len(history), "as_of": str(today),
+            **bedrock_bindings(root, history), **bedrock_reviews(root, history, today, args.since_date)}
+    if args.json:
+        print(json.dumps(data, sort_keys=True))
+    else:
+        if not args.since or data["changed_registries"]:
+            print(f"Bedrock {history[-1][:12]}  |  {data['bindings'].get('present', 0)} skill bindings match")
+            print("Unknown dependency lists", data["unknown_dependencies"])
+            if data["radar_references"]:
+                print("Cited by Radar", *data["radar_references"])
+            for path in data["changed_registries"]:
+                print("Changed", path)
+        if not data["bindings"]:
+            print("Missing skill inventory")
+        for name, state in sorted(data["unresolved"].items()):
+            print("Unresolved", name, state)
+        for e in data["events"]:
+            print(e["revision"][:12], e["skill"], e["from"], "->", e["to"])
+        for review in data["reviews"]:
+            print(review["by"], review["state"], review["id"])
+    return int(bool(data["unresolved"]) or not data["bindings"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("topic", nargs="*", help="task keywords, e.g. release rehearsal")
+    parser.add_argument("--repo", type=Path, default=Path.cwd(), help="checkout or subdirectory")
+    parser.add_argument("--path", help="one repo-relative file for tests, recent commits and local worktree edits")
+    parser.add_argument("--json", action="store_true")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--list", action="store_true", help="list all matching skill pins")
+    actions.add_argument("--owners", action="store_true", help="show reviewed and unread counts by research owner")
+    actions.add_argument("--owner", choices=PAPER_ROUTES, help="read one owner's current paper reviews offline")
+    actions.add_argument("--check", action="store_true", help="check skill pins only, fail if absent or stale")
+    actions.add_argument("--bedrock", action="store_true", help="read committed Bedrock bindings and upcoming assumption reviews")
+    parser.add_argument("--ref", help="local Bedrock revision to inspect (default HEAD)")
+    parser.add_argument("--since", help="show changes after this first-parent revision (up to 500 commits)")
+    parser.add_argument("--as-of", type=date.fromisoformat, help="review date YYYY-MM-DD (default today UTC)")
+    parser.add_argument("--since-date", type=date.fromisoformat, help="only newly eligible review dates since YYYY-MM-DD")
+    parser.add_argument("--gen", help="offline siso.agent-gen/1 freshness & withdrawal manifest (or SISO_AGENT_GEN)")
+    parser.add_argument("--now", help="override UTC ISO timestamp for offline --gen expiry checks")
+    args = parser.parse_args()
+    if args.bedrock and (args.topic or args.path):
+        parser.error("--bedrock uses committed inputs. Omit --path and keywords.")
+    if not args.bedrock and any(v is not None for v in (args.ref, args.since, args.as_of, args.since_date)):
+        parser.error("revision and review dates require --bedrock")
+    if args.since_date and not args.since:
+        parser.error("--since-date requires --since")
+    if args.owners or args.owner:
+        if args.topic or args.path:
+            parser.error("For the owner report, omit keywords and --path.")
+        report = paper_report(args.owner)
+        if args.json:
+            print(json.dumps(report))
+        else:
+            print_papers(report)
+        return 1 if report["errors"] else 0
+    if args.check and (args.topic or args.path):
+        parser.error("--check only validates skill pins. Omit --path and keywords.")
+    try:
+        if args.bedrock:
+            return bedrock(args)
+        data = brief(args)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired, RuntimeError) as e:
+        error = str(e) if type(e) is ValueError else "Invalid or unreadable checkout or Agent Kit metadata"
+        print(json.dumps({"errors": [error]}) if args.json else error, file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(data))
+    else:
+        print(f"{data['repo']}  |  kit {data['kit']}  |  {data['matched_pins']} skills match local pins")
+        for key in ("references", "skills", "tests", "commits", "edits", "errors"):
+            for item in data.get(key, []):
+                print(f"{key:10} {item}")
+        if "candidate" in data:
+            print("candidate ", data["candidate"])
+        if "corpus" in data:
+            c = data["corpus"]
+            print(f"corpus     {c['id']}  {c['claim']} ({c['source']})")
+        if "research" in data:
+            print_papers(data["research"])
+        if "slice" in data:
+            print("slice     ", data["slice"])
+        if "checked" in data:
+            print(f"worktrees  {data['checked']} checked, {data['unchecked']} unchecked for {data['file']}")
+    return 1 if data["errors"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

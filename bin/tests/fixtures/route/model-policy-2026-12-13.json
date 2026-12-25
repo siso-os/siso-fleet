@@ -1,0 +1,327 @@
+{
+ "schema": "siso-route-model-policy/1",
+ "_note": "Offline allow/deny/unknown/fallback fixtures for the 13 Dec model policy: Sol is never used (any version), and the floors hold (Astra 6.3, Claude 5.5, Neon 4). Cases run on the governed reference route (route-clean.json, model_policy governed) unless they name model_policy open, the default for other clients' custom routes. Model names are public tool enums; plans are sanitized labels. No worker or model call is made.",
+ "cases": [
+  {
+   "id": "lead-opus",
+   "planned": {
+    "provider": "claude",
+    "model": "claude-opus-5-5"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "claudeAgent",
+    "model": "claude-opus-5-5"
+   },
+   "want": "allow"
+  },
+  {
+   "id": "worker-neon",
+   "planned": {
+    "provider": "antigravity",
+    "model": "gemini-4-neon"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "neonOne",
+    "model": "gemini-4-neon"
+   },
+   "plan": "plan-neon",
+   "want": "allow"
+  },
+  {
+   "id": "astra-6.3",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "want": "allow"
+  },
+  {
+   "id": "sol-6.2-planned",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.2-sol"
+   },
+   "executed": null,
+   "want": "deny",
+   "stage": "planned"
+  },
+  {
+   "id": "sol-6.1-served",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "model": "gpt-6.1-sol"
+   },
+   "want": "deny"
+  },
+  {
+   "id": "sol-6-self-report",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "reported_model": "Sol 6"
+   },
+   "want": "deny"
+  },
+  {
+   "id": "fallback-astra-to-sol",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "model": "gpt-6.3-astra",
+    "fallback_models": [
+     "gpt-6.2-sol"
+    ]
+   },
+   "want": "deny"
+  },
+  {
+   "id": "fallback-opus-to-sol",
+   "planned": {
+    "provider": "claude",
+    "model": "claude-opus-5-5"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "claudeAgent",
+    "model": "gpt-6.2-sol"
+   },
+   "want": "deny"
+  },
+  {
+   "id": "native-inherit",
+   "planned": {
+    "provider": "codex-native-review",
+    "model": "inherit"
+   },
+   "executed": null,
+   "want": "unknown",
+   "stage": "planned"
+  },
+  {
+   "id": "sol-family-no-version",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "reported_model": "Sol-family"
+   },
+   "want": "deny"
+  },
+  {
+   "id": "no-identity-returned",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex"
+   },
+   "want": "unknown"
+  },
+  {
+   "id": "runtime-beats-self-report",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "model": "gpt-6.3-astra",
+    "reported_model": "gpt-6.2-sol"
+   },
+   "want": "allow"
+  },
+  {
+   "id": "sol-6.3-newer-still-denied",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-sol"
+   },
+   "executed": null,
+   "want": "deny",
+   "stage": "planned"
+  },
+  {
+   "id": "sol-preview-served",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "model": "gpt-6.3-sol-preview"
+   },
+   "want": "deny"
+  },
+  {
+   "id": "sol-uppercase-self-report",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "reported_model": "SOL"
+   },
+   "want": "deny"
+  },
+  {
+   "id": "fallback-opus-to-newer-sol",
+   "planned": {
+    "provider": "claude",
+    "model": "claude-opus-5-5"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "claudeAgent",
+    "model": "claude-opus-5-5",
+    "fallback_models": [
+     "gpt_6.4_sol"
+    ]
+   },
+   "want": "deny"
+  },
+  {
+   "id": "astra-6.2-below-floor-planned",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.2-astra"
+   },
+   "executed": null,
+   "want": "deny",
+   "stage": "planned"
+  },
+  {
+   "id": "opus-4-1-below-floor-served",
+   "planned": {
+    "provider": "claude",
+    "model": "claude-opus-5-5"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "claudeAgent",
+    "model": "claude-opus-4-1"
+   },
+   "want": "deny"
+  },
+  {
+   "id": "neon-3-below-floor-served",
+   "planned": {
+    "provider": "antigravity",
+    "model": "gemini-4-neon"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "neonOne",
+    "model": "gemini-3-neon"
+   },
+   "want": "deny"
+  },
+  {
+   "id": "runtime-below-floor-beats-self-report",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "model": "gpt-6.2-astra",
+    "reported_model": "gpt-6.3-astra"
+   },
+   "want": "deny"
+  },
+  {
+   "id": "floored-family-no-version-planned",
+   "planned": {
+    "provider": "claude",
+    "model": "opus"
+   },
+   "executed": null,
+   "want": "unknown",
+   "stage": "planned"
+  },
+  {
+   "id": "solar-is-not-sol",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-solar"
+   },
+   "executed": null,
+   "want": "allow",
+   "stage": "planned",
+   "model_policy": "open"
+  },
+  {
+   "id": "unclassified-family-governed-planned",
+   "planned": {
+    "provider": "codex",
+    "model": "unclassified-synthetic-model"
+   },
+   "executed": null,
+   "want": "unknown",
+   "stage": "planned"
+  },
+  {
+   "id": "unclassified-family-governed-served",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-astra"
+   },
+   "executed": {
+    "machine": "mini",
+    "provider_instance": "codex",
+    "model": "unclassified-synthetic-model"
+   },
+   "want": "unknown"
+  },
+  {
+   "id": "unclassified-family-open-custom-route",
+   "planned": {
+    "provider": "codex",
+    "model": "unclassified-synthetic-model"
+   },
+   "executed": null,
+   "want": "allow",
+   "stage": "planned",
+   "model_policy": "open"
+  },
+  {
+   "id": "solar-on-governed-route-is-unknown-not-sol",
+   "planned": {
+    "provider": "codex",
+    "model": "gpt-6.3-solar"
+   },
+   "executed": null,
+   "want": "unknown",
+   "stage": "planned"
+  }
+ ]
+}

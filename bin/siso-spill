@@ -1,0 +1,32 @@
+#!/usr/bin/env -S _SISO_FB=python3 sh
+""":"
+if [ "${SISO_NATIVE_DISABLE:-0}" != "1" ]; then
+  case "${1:-}" in
+    measure) ;;
+    *)
+      _n="${SISO_NATIVE_BIN_DIR:-$HOME/.siso/native/bin}/siso-spill"
+      if [ -x "$_n" ]; then
+        SISO_SPILL_SELF="$0" exec "$_n" "$@"
+      fi
+      ;;
+  esac
+fi
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -S "$0" "$@"
+fi
+exec /usr/bin/python3 -S "$0" "$@"
+"""
+# Wraps every read-only command the diet hook rewrites, so it skips site initialization (stdlib only).
+__doc__ = "siso-spill: cap a read-only command's output; the rest stays behind a content-addressed handle. See tools/context_diet/spill.py."
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "tools"))
+from context_diet.spill import main  # noqa: E402
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--version"]:
+        print("siso-spill 1.0")
+        sys.exit(0)
+    sys.exit(main())

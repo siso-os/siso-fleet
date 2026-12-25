@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""siso-resource-deploy: zero-drift install of the SISO resource control plane on one host.
+
+  siso-resource-deploy manifest --source DIR [--out FILE] [--allow-dirty]
+      Write release-manifest.json for a Disk OS tree: the commit and SHA-256 + mode of every tracked file.
+  siso-resource-deploy deploy|files --profile mac-server|linux-workstation|mac-client-local-only
+                              [--source DIR] [--manifest FILE] [--tools-dir DIR] [--dry-run] [--json]
+                              [--no-activate] [--skip-check-all] [--force-links]
+      1. read the manifest and verify every file's SHA-256 in the source tree (nothing unlisted is installed)
+      2. run the tree's own bin/check-all (skipping it is recorded, never silent)
+      3. stage into ~/.local/share/siso-disk-releases/<commit12>-<manifest8>, write DEPLOYED.json, then swap the
+         ~/.local/share/siso-disk symlink atomically (a pre-existing real directory is kept as releases/legacy-*)
+      4. link ~/.local/bin/siso-disk, TOOL_LINKS from siso-os-live (else ~/Projects/siso-os) and PINNED_LINKS
+      5. install the host profile: Disk OS units via its own `install-agent --refresh-units`, plus this repo's
+         profile files (agent slice and CoW env on Linux; MCP gateway + maintenance LaunchAgents on the Mini)
+      Re-running with the same manifest changes nothing ("already-deployed"). `files` is step 5's repo files alone.
+  siso-resource-deploy verify [--json]
+      Re-hash the installed tree against its DEPLOYED.json; exit 1 on any drift.
+
+Exit codes: 0 ok · 1 drift/verification/reload failure · 2 usage or unsafe input · 3 check-all failed · 4 link conflict.
+Python 3.9 compatible (the Mini's /usr/bin/python3).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+SCHEMA_MANIFEST = "siso.disk-os.release-manifest/1"
+SCHEMA_DEPLOYED = "siso.resource-deploy/1"
+REPO = Path(__file__).resolve().parents[1]
+SHA = re.compile(r"[0-9a-f]{40}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+PROFILES = ("mac-server", "linux-workstation", "mac-client-local-only")
+# Disk OS install-agent profile for each host profile.
+DISK_PROFILE = {"mac-server": "mac-server", "linux-workstation": "linux-workstation",
+                "mac-client-local-only": "mac-client"}
+TOOL_LINKS = ("siso-room", "siso-launch-preflight", "siso-machine-audit")
+# Installed tools this command keeps on PATH, relative to HOME; linked only where installed.
+PINNED_LINKS = {"gitleaks": ".local/share/gitleaks-8.28.0/gitleaks"}
+# (repo source, destination under HOME, activation kind). Linux gets the ripgrep rc from install.sh (manifest.txt).
+HOME_FILES = "files/home"  # the repo folder that mirrors HOME
+MAC_HOME = [(f"{HOME_FILES}/.config/pnpm/rc", "Library/Preferences/pnpm/rc", None),
+            (f"{HOME_FILES}/.config/ripgrep/rc", ".config/ripgrep/rc", None)]  # RIPGREP_CONFIG_PATH of every seat
+PUSH_CHECK = ".config/git/siso-os-hooks/pre-push"  # keeps private names out of the public siso-os repos; its head says how to turn it on
+PROFILE_FILES = {
+    "linux-workstation": [
+        ("files/systemd-user/siso-agents.slice", ".config/systemd/user/siso-agents.slice", "systemd"),
+        (f"{HOME_FILES}/.config/systemd/user/siso-mcp-gateway.service", ".config/systemd/user/siso-mcp-gateway.service", "systemd"),
+        (f"{HOME_FILES}/.config/systemd/user/siso-machine-audit-reap.service", ".config/systemd/user/siso-machine-audit-reap.service", "systemd"),
+        (f"{HOME_FILES}/.config/systemd/user/siso-machine-audit-reap.timer", ".config/systemd/user/siso-machine-audit-reap.timer", "systemd"),
+        (f"{HOME_FILES}/.config/environment.d/60-siso-cow.conf", ".config/environment.d/60-siso-cow.conf", None),
+        (f"{HOME_FILES}/.config/environment.d/61-siso-command-group.conf", ".config/environment.d/61-siso-command-group.conf", None),
+        (f"{HOME_FILES}/.config/siso/agent-command-group.sh", ".config/siso/agent-command-group.sh", None),
+        (f"{HOME_FILES}/.config/pnpm/rc", ".config/pnpm/rc", None),
+        (f"{HOME_FILES}/{PUSH_CHECK}", PUSH_CHECK, None),
+    ],
+    "mac-server": [
+        (f"{HOME_FILES}/{PUSH_CHECK}", PUSH_CHECK, None),
+        ("files/mini/com.siso.mcp-gateway.plist", "Library/LaunchAgents/com.siso.mcp-gateway.plist", "launchd"),
+        ("files/mini/com.siso.machine-audit-reap.plist", "Library/LaunchAgents/com.siso.machine-audit-reap.plist", "launchd"),
+        (f"{HOME_FILES}/.local/bin/t3-db-backup", ".local/bin/t3-db-backup", None),
+        ("files/mini/com.siso.t3-db-backup.plist", "Library/LaunchAgents/com.siso.t3-db-backup.plist", "launchd"),
+        ("files/mini/com.siso.kit-rollout.plist", "Library/LaunchAgents/com.siso.kit-rollout.plist", "launchd"),
+        ("files/mini/com.siso.omarchy-land.plist", "Library/LaunchAgents/com.siso.omarchy-land.plist", "launchd"),
+        ("files/mini/com.siso.mac-ci.plist", "Library/LaunchAgents/com.siso.mac-ci.plist", "launchd"),
+        ("files/mini/com.siso.stalled.plist", "Library/LaunchAgents/com.siso.stalled.plist", "launchd"),
+        ("files/mini/com.siso.ci-yesterday.plist", "Library/LaunchAgents/com.siso.ci-yesterday.plist", "launchd"),
+    ] + MAC_HOME,
+    "mac-client-local-only": MAC_HOME,
+}
+# Retired LaunchAgents removed from PROFILE_FILES: if still present on an existing host,
+# install_profile boots them out and unlinks them so they cannot reload on reboot.
+RETIRED_PROFILE_FILES = {
+    "mac-server": [
+        ("Library/LaunchAgents/com.siso.mini-git-recursion-guard.plist", "launchd"),
+        ("Library/LaunchAgents/com.siso.ci-box.plist", "launchd"),
+    ],
+}
+
+
+class DeployError(Exception):
+    def __init__(self, message: str, code: int = 2, detail: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.code = code
+        self.detail = detail or {}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def safe_rel(name: str) -> str:
+    p = Path(name)
+    if not name or p.is_absolute() or ".." in p.parts or name.startswith("./") or "\\" in name:
+        raise DeployError(f"unsafe manifest path: {name!r}")
+    return name
+
+
+# --- manifest ---------------------------------------------------------------------------------------------------
+
+def git(source: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(source), *args], check=True, capture_output=True, text=True,
+                          timeout=30).stdout
+
+
+def build_manifest(source: Path, allow_dirty: bool = False) -> Dict[str, Any]:
+    source = source.resolve()
+    try:
+        names = [n for n in git(source, "ls-files", "-z", "--", ".").split("\0") if n]
+        commit = git(source, "rev-parse", "HEAD").strip()
+        dirty = git(source, "status", "--porcelain", "--", ".").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeployError(f"source is not a readable git checkout: {exc.__class__.__name__}")
+    if dirty and not allow_dirty:
+        raise DeployError("source tree has uncommitted changes; a manifest must name one commit")
+    files = {}
+    for name in sorted(names):
+        path = source / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        files[safe_rel(name)] = {"sha256": sha256_file(path), "mode": "755" if os.access(path, os.X_OK) else "644"}
+    if "bin/siso-disk" not in files:
+        raise DeployError("not a Disk OS tree: bin/siso-disk is not tracked")
+    return {"schema": SCHEMA_MANIFEST, "commit": commit, "dirty": bool(dirty), "created_at": now_iso(),
+            "files": files}
+
+
+def load_manifest(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DeployError(f"cannot read release manifest {path}: {exc.__class__.__name__}")
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA_MANIFEST:
+        raise DeployError("release manifest has the wrong schema")
+    if not SHA.fullmatch(str(data.get("commit", ""))):
+        raise DeployError("release manifest commit must be a full 40-hex SHA")
+    files = data.get("files")
+    if not isinstance(files, dict) or "bin/siso-disk" not in files:
+        raise DeployError("release manifest lists no bin/siso-disk")
+    for name, meta in files.items():
+        safe_rel(name)
+        if not isinstance(meta, dict) or not HEX64.fullmatch(str(meta.get("sha256", ""))) \
+                or meta.get("mode") not in ("644", "755"):
+            raise DeployError(f"release manifest entry is malformed: {name}")
+    return data
+
+
+def manifest_digest(manifest: Dict[str, Any]) -> str:
+    body = {"commit": manifest["commit"], "files": manifest["files"]}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def verify_tree(root: Path, files: Dict[str, Dict[str, str]]) -> List[Dict[str, str]]:
+    bad = []
+    for name, meta in sorted(files.items()):
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            bad.append({"path": name, "problem": "missing"})
+        elif sha256_file(path) != meta["sha256"]:
+            bad.append({"path": name, "problem": "sha256"})
+    return bad
+
+
+# --- deploy -----------------------------------------------------------------------------------------------------
+
+class Host:
+    """Every side effect outside HOME goes through here so tests can observe it."""
+
+    def __init__(self, home: Path, dry_run: bool, activate: bool,
+                 runner: Callable[..., subprocess.CompletedProcess] = subprocess.run):
+        self.home = home
+        self.dry_run = dry_run
+        self.activate = activate
+        self.run = runner
+
+
+def link(host: Host, name: str, target: Path, force: bool, planned: bool = False) -> Dict[str, Any]:
+    dst = host.home / ".local/bin" / name
+    row: Dict[str, Any] = {"link": name, "target": str(target)}
+    if not target.exists() and not planned:
+        row["status"] = "skipped-missing-target"
+        return row
+    if dst.is_symlink():
+        current = os.readlink(dst)
+        if current == str(target):
+            row["status"] = "unchanged"
+            return row
+        row["previous"] = current
+    elif dst.exists():
+        if not force:
+            row["status"] = "conflict-regular-file"
+            return row
+        row["backup"] = f"{dst}.bak.{int(dt.datetime.now().timestamp())}"
+    row["status"] = "would-link" if host.dry_run else "linked"
+    if not host.dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if "backup" in row:
+            os.replace(dst, row["backup"])
+        tmp = dst.with_name(f".{name}.deploy-{os.getpid()}")
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+        os.symlink(str(target), tmp)
+        os.replace(tmp, dst)
+    return row
+
+
+def install_release(host: Host, source: Path, manifest: Dict[str, Any], digest: str, profile: str,
+                    check_all: str) -> Dict[str, Any]:
+    share = host.home / ".local/share"
+    current = share / "siso-disk"
+    releases = share / "siso-disk-releases"
+    name = f"{manifest['commit'][:12]}-{digest[:8]}"
+    release = releases / name
+    deployed = {"schema": SCHEMA_DEPLOYED, "commit": manifest["commit"], "manifest_sha256": digest,
+                "files": len(manifest["files"]), "profile": profile, "check_all": check_all,
+                "deployed_at": now_iso(), "release": name}
+    existing = current / "DEPLOYED.json"
+    try:
+        prior = json.loads(existing.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prior = None
+    if prior and prior.get("manifest_sha256") == digest and current.is_symlink() \
+            and not verify_tree(current, manifest["files"]):
+        return {"status": "already-deployed", "release": name, "path": str(current), "deployed": prior}
+    if host.dry_run:
+        return {"status": "would-install", "release": name, "path": str(release),
+                "replaces": (prior or {}).get("commit"), "legacy_dir": current.is_dir() and not current.is_symlink()}
+    releases.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{name}.stage-", dir=str(releases)))
+    try:
+        for rel, meta in manifest["files"].items():
+            src, dst = source / rel, stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o755 if meta["mode"] == "755" else 0o644)
+        bad = verify_tree(stage, manifest["files"])
+        if bad:
+            raise DeployError("staged copy does not match the manifest", 1, {"mismatch": bad[:20]})
+        (stage / "release-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        (stage / "DEPLOYED.json").write_text(json.dumps(deployed, indent=2) + "\n")
+        old = None
+        if release.exists():
+            # Same name = same manifest re-deployed after drift. Move the damaged copy aside first.
+            old = release.with_name(f"{release.name}.old-{os.getpid()}")
+            os.replace(release, old)
+        os.replace(stage, release)
+        if old is not None:
+            shutil.rmtree(old, ignore_errors=True)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    legacy = None
+    if current.exists() and not current.is_symlink():
+        legacy = releases / f"legacy-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+        os.replace(current, legacy)
+    tmp = share / f".siso-disk.deploy-{os.getpid()}"
+    if tmp.is_symlink():
+        tmp.unlink()
+    os.symlink(str(release), tmp)
+    os.replace(tmp, current)
+    return {"status": "installed", "release": name, "path": str(current), "legacy_dir": str(legacy) if legacy else None,
+            "deployed": deployed}
+
+
+def plist_home() -> str:
+    """The home folder this repo's LaunchAgent plists are written for (the overlay's `plist_home`), or "" in a public copy."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import fleet_overlay
+    if fleet_overlay.path_of("siso-resource-deploy") is None:   # switched off, or a public copy, which has no factory/
+        if os.environ.get("SISO_OVERLAY", "on").strip().lower() not in fleet_overlay.OFF and os.path.isdir(os.path.join(fleet_overlay.ROOT, "factory")):
+            sys.exit("siso-resource-deploy: factory/overlay/bin-siso-resource-deploy.json is missing, so the plists' home folder is not known")
+        return ""
+    config = fleet_overlay.load("siso-resource-deploy")
+    return config["plist_home"]
+
+
+def render_profile_bytes(src: Path, host: Host, kind: Optional[str]) -> bytes:
+    raw = src.read_bytes()
+    home_str = str(host.home)
+    # LaunchAgent plists in files/mini/ name one user's home; rewrite it for every other real macOS user home.
+    if kind == "launchd" and src.suffix == ".plist" and re.fullmatch(r"/Users/[^/]+", home_str):
+        written_for = plist_home()
+        if written_for and written_for != home_str:
+            return raw.replace(written_for.encode("utf-8"), home_str.encode("utf-8"))
+    return raw
+
+
+def install_profile(host: Host, profile: str) -> List[Dict[str, Any]]:
+    rows = []
+    reload_systemd = False
+    for rel, dest, kind in PROFILE_FILES[profile]:
+        src, dst = REPO / rel, host.home / dest
+        row: Dict[str, Any] = {"file": dest}
+        if not src.is_file():
+            row["status"] = "missing-in-repo"
+            rows.append(row)
+            continue
+        rendered = render_profile_bytes(src, host, kind)
+        want_sha = hashlib.sha256(rendered).hexdigest()
+        if dst.is_file() and sha256_file(dst) == want_sha:
+            row["status"] = "unchanged"
+            rows.append(row)
+            continue
+        row["status"] = "would-write" if host.dry_run else "written"
+        if not host.dry_run:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                row["backup"] = f"{dst}.bak.{int(dt.datetime.now().timestamp())}"
+                shutil.copy2(dst, row["backup"])
+            tmp = dst.with_name(f".{dst.name}.deploy-{os.getpid()}")
+            tmp.write_bytes(rendered)
+            os.chmod(tmp, 0o755 if os.access(src, os.X_OK) else 0o644)
+            os.replace(tmp, dst)
+            if kind == "launchd" and host.activate:
+                label = dst.stem
+                domain = f"gui/{os.getuid()}"
+                host.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=30)
+                # `bootout` returns before a running job has ended, and until then launchd refuses the new one. One try left
+                # the job off for good: the file is already up to date, so no later run looks at it again (EDGE-CASES 142).
+                for pause in (0, 1, 2, 4, 8):
+                    time.sleep(pause)
+                    r = host.run(["launchctl", "bootstrap", domain, str(dst)], capture_output=True, timeout=30)
+                    if r.returncode == 0:
+                        break
+                row["activated"] = r.returncode == 0
+            reload_systemd |= kind == "systemd"
+        rows.append(row)
+    for dest, kind in RETIRED_PROFILE_FILES.get(profile, ()):
+        dst = host.home / dest
+        if not dst.exists() and not dst.is_symlink():
+            continue
+        row = {"file": dest, "status": "would-remove" if host.dry_run else "removed"}
+        if not host.dry_run:
+            if kind == "launchd" and host.activate:
+                label = dst.stem
+                domain = f"gui/{os.getuid()}"
+                host.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=30)
+            dst.unlink()
+        rows.append(row)
+    if reload_systemd and host.activate and not host.dry_run:
+        r = host.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30)
+        rows.append({"systemd": "daemon-reload", "ok": r.returncode == 0})
+    return rows
+
+
+def disk_units(host: Host, profile: str) -> Dict[str, Any]:
+    disk = host.home / ".local/share/siso-disk/bin/siso-disk"
+    argv = [str(disk), "install-agent", "--profile", DISK_PROFILE[profile], "--refresh-units", "--json"]
+    if host.dry_run or not host.activate:
+        return {"status": "planned", "argv": argv[1:]}
+    if not disk.exists():
+        return {"status": "skipped-no-siso-disk"}
+    r = host.run(argv, capture_output=True, text=True, timeout=120)
+    return {"status": "ok" if r.returncode == 0 else "failed", "rc": r.returncode}
+
+
+def deploy(args: argparse.Namespace, host: Host) -> Dict[str, Any]:
+    source = Path(os.path.expanduser(args.source)).resolve() if args.source else None
+    if not source or not (source / "bin/siso-disk").is_file():
+        raise DeployError("give --source: a Disk OS tree with bin/siso-disk (or set SISO_DISK_SOURCE)")
+    mpath = Path(args.manifest) if args.manifest else source / "release-manifest.json"
+    manifest = load_manifest(mpath) if mpath.is_file() else build_manifest(source)
+    digest = manifest_digest(manifest)
+    bad = verify_tree(source, manifest["files"])
+    if bad:
+        raise DeployError("source tree does not match the release manifest", 1, {"mismatch": bad[:20]})
+
+    check_cmd = source / "bin/check-all"
+    if args.skip_check_all:
+        check = "skipped (--skip-check-all)"
+    elif host.dry_run:
+        check = "planned"
+    elif not check_cmd.is_file():
+        raise DeployError("bin/check-all missing from the source tree", 3)
+    else:
+        r = host.run([str(check_cmd)], cwd=str(source), capture_output=True, text=True, timeout=1800)
+        if r.returncode != 0:
+            tail = (r.stdout + r.stderr).strip().splitlines()[-5:]
+            raise DeployError("Disk OS check-all failed; nothing installed", 3, {"tail": tail})
+        check = "passed"
+
+    release = install_release(host, source, manifest, digest, args.profile, check)
+    # The deployed tree, or on a host without one (a client) the fleet-updated OS checkout.
+    tools_dir = Path(os.path.expanduser(args.tools_dir)) if args.tools_dir else next(
+        (d for d in (host.home / ".local/share/siso-os-live/bin", host.home / "Projects/siso-os/bin") if d.is_dir()),
+        host.home / ".local/share/siso-os-live/bin")
+    links = [link(host, "siso-disk", host.home / ".local/share/siso-disk/bin/siso-disk", args.force_links,
+                  planned=release["status"] == "would-install")]
+    links += [link(host, name, tools_dir / name, args.force_links) for name in TOOL_LINKS]
+    links += [link(host, name, host.home / rel, args.force_links) for name, rel in PINNED_LINKS.items()]
+    units = disk_units(host, args.profile)
+    files = install_profile(host, args.profile)
+    result = {"schema": SCHEMA_DEPLOYED, "status": "ok", "dry_run": host.dry_run, "profile": args.profile,
+              "commit": manifest["commit"], "manifest_sha256": digest, "files": len(manifest["files"]),
+              "check_all": check, "release": release, "links": links, "disk_units": units, "profile_files": files}
+    if any(row["status"] == "conflict-regular-file" for row in links):
+        result["status"] = "link-conflict"
+    if not host.dry_run:
+        state = host.home / ".local/state/siso"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "resource-deploy.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
+def verify(home: Path) -> Dict[str, Any]:
+    current = home / ".local/share/siso-disk"
+    try:
+        deployed = json.loads((current / "DEPLOYED.json").read_text(encoding="utf-8"))
+        manifest = load_manifest(current / "release-manifest.json")
+    except (OSError, ValueError, DeployError) as exc:
+        return {"status": "unmanaged", "reason": str(exc) or exc.__class__.__name__, "drift": []}
+    drift = verify_tree(current, manifest["files"])
+    if manifest_digest(manifest) != deployed.get("manifest_sha256"):
+        drift.append({"path": "release-manifest.json", "problem": "digest"})
+    return {"status": "drift" if drift else "ok", "commit": deployed.get("commit"), "drift": drift}
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="siso-resource-deploy", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    m = sub.add_parser("manifest")
+    m.add_argument("--source", default=os.environ.get("SISO_DISK_SOURCE"))
+    m.add_argument("--out")
+    m.add_argument("--allow-dirty", action="store_true")
+    d = sub.add_parser("deploy", aliases=["files"])  # `files` ignores the release options
+    d.add_argument("--profile", required=True, choices=PROFILES)
+    d.add_argument("--source", default=os.environ.get("SISO_DISK_SOURCE"))
+    d.add_argument("--manifest")
+    d.add_argument("--tools-dir")
+    d.add_argument("--dry-run", action="store_true")
+    d.add_argument("--no-activate", action="store_true", help="write files only; no launchctl/systemctl/install-agent")
+    d.add_argument("--skip-check-all", action="store_true")
+    d.add_argument("--force-links", action="store_true", help="back up and replace regular files in ~/.local/bin")
+    d.add_argument("--json", action="store_true")
+    v = sub.add_parser("verify")
+    v.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    home = Path(os.environ.get("HOME") or Path.home())
+    try:
+        if args.cmd == "manifest":
+            if not args.source:
+                raise DeployError("give --source")
+            data = build_manifest(Path(os.path.expanduser(args.source)), args.allow_dirty)
+            text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+            if args.out:
+                Path(args.out).write_text(text)
+                print(f"wrote {args.out}: {len(data['files'])} files at {data['commit'][:12]}")
+            else:
+                sys.stdout.write(text)
+            return 0
+        if args.cmd == "verify":
+            res = verify(home)
+            print(json.dumps(res, indent=2) if args.json else f"{res['status']}: {len(res['drift'])} drifted file(s)")
+            return 0 if res["status"] == "ok" else 1
+        host = Host(home, args.dry_run, activate=not args.no_activate)
+        res = deploy(args, host) if args.cmd == "deploy" else {"profile_files": install_profile(host, args.profile)}
+    except DeployError as exc:
+        err = {"status": "error", "exit_code": exc.code, "error": str(exc), **exc.detail}
+        print(json.dumps(err, indent=2) if getattr(args, "json", False) else f"siso-resource-deploy: {exc}",
+              file=sys.stdout if getattr(args, "json", False) else sys.stderr)
+        return exc.code
+    if args.json or args.cmd == "files":
+        print(json.dumps(res, indent=2))
+    else:
+        r = res["release"]
+        print(f"{'DRY-RUN ' if res['dry_run'] else ''}{res['profile']}: Disk OS {res['commit'][:12]} "
+              f"({res['files']} files, sha256 {res['manifest_sha256'][:12]}) {r['status']}; check-all {res['check_all']}")
+        for row in res["links"]:
+            print(f"  ~/.local/bin/{row['link']}: {row['status']}")
+        for row in res["profile_files"]:
+            if "file" in row:
+                print(f"  ~/{row['file']}: {row['status']}")
+    reload_failed = args.cmd == "files" and any(False in (r.get("activated"), r.get("ok")) for r in res["profile_files"])
+    return 4 if res.get("status") == "link-conflict" else int(reload_failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

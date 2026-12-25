@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+# siso-runtime-sync: link
+"""siso-native: CLI for compiling, caching, prewarming, inspecting, and scaffolding C11/Rust native fleet tools."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(os.path.realpath(__file__)).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+from siso_native.siso_native import (  # noqa: E402
+    DEFAULT_TIMEOUT_S,
+    _ensure_native_detail,
+    doctor,
+    gc_cache,
+    load_manifest,
+    platform_os,
+    prewarm_manifest,
+    resolve_manifest_path,
+    scaffold_tool,
+)
+
+DEFAULT_MANIFEST = REPO_ROOT / "native" / "native.manifest.json"
+
+
+def _split_double_dash(argv: list[str]) -> tuple[list[str], list[str]]:
+    if "--" in argv:
+        idx = argv.index("--")
+        return argv[:idx], argv[idx + 1 :]
+    return argv, []
+
+
+def _resolve_from_manifest(tool_id: str, manifest_path: Path) -> dict | None:
+    if not manifest_path.is_file():
+        return None
+    data = load_manifest(manifest_path)
+    manifest_root = data.get("root") if isinstance(data.get("root"), str) else None
+    cur_os = platform_os()
+    for entry in data["tools"]:
+        if entry.get("id") != tool_id:
+            continue
+        os_list = entry.get("os")
+        if os_list and cur_os not in os_list:
+            raise RuntimeError(f"tool {tool_id!r} is not supported on {cur_os} (supported: {os_list})")
+        return {
+            "id": tool_id,
+            "lang": entry.get("lang", "c11"),
+            "src": resolve_manifest_path(manifest_path, entry["src"], manifest_root),
+            "flags": tuple(entry.get("flags", ())),
+            "deps": tuple(resolve_manifest_path(manifest_path, d, manifest_root) for d in entry.get("deps", ())),
+            "smoke_args": tuple(entry.get("smoke_args", ())),
+            "link_bin": bool(entry.get("link_bin", True)),
+            "timeout_s": float(entry.get("timeout_s", DEFAULT_TIMEOUT_S)),
+        }
+    return None
+
+
+def _ensure_from_args(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    manifest_path = Path(args.manifest) if args.manifest else DEFAULT_MANIFEST
+    if args.src:
+        path, _cached, err = _ensure_native_detail(
+            args.id,
+            args.src,
+            lang=args.lang or "c11",
+            flags=tuple(args.flag or ()),
+            deps=tuple(args.dep or ()),
+            smoke_args=tuple(args.smoke or ()),
+            link_bin=not args.no_link,
+            strict=args.strict,
+            timeout_s=args.timeout or DEFAULT_TIMEOUT_S,
+        )
+        return path, err
+
+    try:
+        spec = _resolve_from_manifest(args.id, manifest_path)
+    except Exception as exc:
+        return None, str(exc)
+    if spec is None:
+        return None, f"no <src> given and tool {args.id!r} not found in {manifest_path}"
+
+    flags = tuple(spec["flags"]) + tuple(args.flag or ())
+    deps = tuple(spec["deps"]) + tuple(args.dep or ())
+    smoke_args = tuple(args.smoke) if args.smoke else tuple(spec["smoke_args"])
+    lang = args.lang or spec["lang"]
+    path, _cached, err = _ensure_native_detail(
+        args.id,
+        spec["src"],
+        lang=lang,
+        flags=flags,
+        deps=deps,
+        smoke_args=smoke_args,
+        link_bin=(not args.no_link) and spec["link_bin"],
+        strict=args.strict,
+        timeout_s=args.timeout or spec["timeout_s"],
+    )
+    return path, err
+
+
+def _cmd_ensure(args: argparse.Namespace) -> int:
+    path, err = _ensure_from_args(args)
+    if not path:
+        print(f"siso-native ensure: {err or 'build failed'}", file=sys.stderr)
+        return 1
+    print(path)
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace, passthrough: list[str]) -> int:
+    path, err = _ensure_from_args(args)
+    if not path:
+        print(f"siso-native run: {err or 'build failed'}", file=sys.stderr)
+        return 1
+    os.execv(path, [path, *passthrough])
+    return 127
+
+
+def _cmd_prewarm(args: argparse.Namespace) -> int:
+    manifest_path = Path(args.manifest) if args.manifest else DEFAULT_MANIFEST
+    ids = args.id if args.id else None
+    report = prewarm_manifest(manifest_path, ids=ids, strict=args.strict)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        for tid, info in report["results"].items():
+            status = info["status"]
+            if status == "ok":
+                tag = "cached" if info["cached"] else "built"
+                print(f"  [ok/{tag}] {tid} ({info['ms']:.1f} ms) -> {info['path']}")
+            elif status in ("skipped_os", "disabled"):
+                print(f"  [{status}] {tid}")
+            else:
+                print(f"  [FAIL] {tid}: {info['error']}", file=sys.stderr)
+        print(
+            f"prewarm: built/ok={len(report['built'])} skipped={len(report['skipped'])} "
+            f"failed={len(report['failed'])} ({report['os']}/{report['arch']})"
+        )
+    return 0 if report["ok"] else 1
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    report = gc_cache(keep=args.keep, tmp_max_age_s=args.tmp_max_age)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(
+            f"gc: kept={report['kept']} removed_binaries={len(report['removed_binaries'])} "
+            f"removed_tmp={report['removed_tmp']} removed_failed={report['removed_failed']} "
+            f"freed_bytes={report['freed_bytes']}"
+        )
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = doctor()
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"siso-native doctor ({report['os']}/{report['arch']})")
+        for lang, info in report["compilers"].items():
+            status = f"{info['path']} ({info['abi']})" if info["available"] else "MISSING"
+            print(f"  compiler[{lang}]: {status}")
+        print(
+            f"  cache_dir: {report['cache_dir']} "
+            f"(files={report['cache_files']}, bytes={report['cache_bytes']})"
+        )
+        print(f"  bin_dir  : {report['bin_dir']} (symlinks={len(report['symlinks'])})")
+        for name, sym in report["symlinks"].items():
+            mark = "ok" if sym["valid"] else "BROKEN"
+            print(f"    {name} -> {sym['target']} [{mark}]")
+        if report["disabled"] or report["disabled_ids"]:
+            print(f"  disabled : all={report['disabled']} ids={report['disabled_ids']}")
+        if report["failed_sentinels"]:
+            print(f"  failed   : {', '.join(report['failed_sentinels'])}")
+    return 0 if report["ok"] else 1
+
+
+def _cmd_scaffold(args: argparse.Namespace) -> int:
+    out_dir = Path(args.dir) if args.dir else (Path.cwd() / "native")
+    try:
+        created = scaffold_tool(args.name, lang=args.lang, out_dir=out_dir, force=args.force)
+    except (ValueError, FileExistsError) as exc:
+        print(f"siso-native scaffold: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(created, indent=2, sort_keys=True))
+    else:
+        print(f"created source: {created['src']}")
+        print(f"created test  : {created['test']}")
+        print("manifest snippet:")
+        print(json.dumps(created["manifest_snippet"], indent=2))
+    return 0
+
+
+def _add_build_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--id", required=True, help="Stable tool identifier (e.g. siso-proc-probe)")
+    p.add_argument("--lang", choices=("c11", "c", "rust", "rs"), default=None, help="Source language")
+    p.add_argument("--flag", action="append", default=[], help="Extra compiler/linker flag (repeatable)")
+    p.add_argument("--dep", action="append", default=[], help="Extra local dependency file to hash (repeatable)")
+    p.add_argument("--smoke", action="append", default=[], help="Smoke-test arg passed once at build time (repeatable)")
+    p.add_argument("--manifest", default=None, help="Manifest path (used when <src> is omitted)")
+    p.add_argument("--strict", action="store_true", help="Enable -Werror / -D warnings and bypass failure sentinel")
+    p.add_argument("--no-link", action="store_true", help="Do not update ~/.siso/native/bin/<id> symlink")
+    p.add_argument("--timeout", type=float, help="Compile timeout in seconds [default: the one in the manifest, else %g]" % DEFAULT_TIMEOUT_S)
+    p.add_argument("src", nargs="?", default=None, help="Source file path (optional if tool is in manifest)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="siso-native", description="SISO fleet native C11/Rust build & cache CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_ensure = sub.add_parser("ensure", help="Compile/cache native binary and print its path")
+    _add_build_flags(p_ensure)
+
+    p_run = sub.add_parser("run", help="Ensure native binary and execv it with args after '--'")
+    _add_build_flags(p_run)
+
+    p_prewarm = sub.add_parser("prewarm", help="Pre-compile all OS-matching tools from a manifest")
+    p_prewarm.add_argument("--manifest", default=None, help=f"Manifest JSON path (default: {DEFAULT_MANIFEST})")
+    p_prewarm.add_argument("--id", action="append", default=[], help="Only prewarm specific tool id (repeatable)")
+    p_prewarm.add_argument("--strict", action="store_true", help="Compile with -Werror / -D warnings")
+    p_prewarm.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_gc = sub.add_parser("gc", help="Prune old cached binaries, stale tmp files, and expired sentinels")
+    p_gc.add_argument("--keep", type=int, default=2, help="Number of newest binaries to keep per tool (default: 2)")
+    p_gc.add_argument("--tmp-max-age", type=float, default=3600.0, help="Max age in seconds for .tmp files")
+    p_gc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_doc = sub.add_parser("doctor", help="Check compilers, cache footprint, and installed symlinks")
+    p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_scaf = sub.add_parser("scaffold", help="Generate starter C11/Rust tool + smoke test + manifest snippet")
+    p_scaf.add_argument("name", help="Tool id (e.g. my-fast-probe)")
+    p_scaf.add_argument("--lang", required=True, choices=("c11", "rust"), help="Source language")
+    p_scaf.add_argument("--dir", default=None, help="Output directory (default: ./native)")
+    p_scaf.add_argument("--force", action="store_true", help="Overwrite existing files")
+    p_scaf.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    pre, passthrough = _split_double_dash(raw)
+    parser = build_parser()
+    args = parser.parse_args(pre)
+
+    if args.cmd == "ensure":
+        return _cmd_ensure(args)
+    if args.cmd == "run":
+        return _cmd_run(args, passthrough)
+    if args.cmd == "prewarm":
+        return _cmd_prewarm(args)
+    if args.cmd == "gc":
+        return _cmd_gc(args)
+    if args.cmd == "doctor":
+        return _cmd_doctor(args)
+    if args.cmd == "scaffold":
+        return _cmd_scaffold(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

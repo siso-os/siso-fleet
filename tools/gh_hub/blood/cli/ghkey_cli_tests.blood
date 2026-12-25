@@ -1,0 +1,9 @@
+namespace ghkey_cli
+
+test "a broken line is refused, not skipped" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"method\": 1}\n")
+        assert main() == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}

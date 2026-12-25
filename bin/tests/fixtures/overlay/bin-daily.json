@@ -1,0 +1,27 @@
+{
+  "houses": [
+    {
+      "name": "ACME",
+      "repo": "example-org/app",
+      "lanes": [
+        "acme"
+      ]
+    },
+    {
+      "name": "Beta",
+      "repo": "example-org/b",
+      "lanes": [
+        "beta",
+        "sam"
+      ]
+    }
+  ],
+  "audited": [
+    "example-org/acme",
+    "example-org/acme-v3"
+  ],
+  "owner_check": {
+    "house": "Beta",
+    "name": "beta_owner"
+  }
+}

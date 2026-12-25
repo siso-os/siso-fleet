@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""siso-patch: a stateless edit worker. ONE headless model request per attempt, not a long conversation per edit.
+
+  siso-patch run --spec "fix X" --target bin/foo [--target ...] --check "python3 -m unittest ..." \
+                 [--test-file bin/tests/test_foo.py] [--cwd DIR] [--model M] [--retries 1] [--json]
+      check once -> exact slices of the targets (codegraph parser) + failing test bodies (read-only)
+      -> one `claude -p --max-turns 1 --tools ""` request on THIS seat (CLAUDE_CONFIG_DIR inherited, API keys stripped)
+      -> unified diff, re-anchored, `git apply --check`, applied -> the check through quiet-pass -> <=1 retry.
+      A diff that touches any test file is rejected. Exit 0 only on `accepted` (the patch stays applied).
+      A numbers-only receipt is appended to ~/.local/share/siso/siso-patch/receipts.jsonl (SISO_PATCH_RECEIPTS).
+
+  siso-patch bench mine|validate|run|controls|report|cleanup  [--scratch DIR] [--cases FILE] [--rows FILE] [--out FILE]
+      The token benchmark over this repo's own past fixes (tools/siso_patch/bench.py, docs/siso-patch.md).
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "tools"))
+
+from siso_patch import bench, core  # noqa: E402
+
+STATE = Path(os.path.expanduser("~/.local/share/siso/siso-patch"))
+DEFAULT_SCRATCH = os.path.expanduser("~/SISO_Workspace/_data/worktrees/siso-os/siso-patch-scratch")
+
+
+def cmd_run(a) -> int:
+    root = Path(a.cwd or os.getcwd()).resolve()
+    tests = list(a.test_file or [])
+    r = core.run_task(root, a.spec, a.target, a.check, tests, model=a.model, retries=a.retries,
+                      check_timeout=a.check_timeout)
+    core.write_receipt(r, Path(a.receipt) if a.receipt else None)
+    if a.json:
+        print(json.dumps(r, sort_keys=True))
+    else:
+        print("%s attempts=%d requests=%d input=%d (in %d + cache-write %d + cache-read %d) output=%d diff=+%d/-%d "
+              "in %d files, %.0fs" % (r["outcome"], r["attempts"], r["requests"], r["total_input_tokens"],
+                                       r["input_tokens"], r["cache_write_tokens"], r["cache_read_tokens"],
+                                       r["output_tokens"], r["diff_added"], r["diff_removed"], r["diff_files"],
+                                       r["seconds"]))
+    if r["outcome"] == "seat_blocked":
+        print("BLOCKED: the claude CLI is not signed in on this seat; siso-patch never falls back to another seat "
+              "or an API key.", file=sys.stderr)
+        return 3
+    return 0 if r["outcome"] == "accepted" else 1
+
+
+def cmd_bench(a) -> int:
+    repo = Path(a.repo).resolve()
+    cases_p = Path(a.cases)
+    rows_p = Path(a.rows)
+    scratch = Path(a.scratch or DEFAULT_SCRATCH).resolve()
+    if a.step == "cleanup":                        # remove the ONE scratch checkout; nothing else
+        if scratch.exists():
+            bench.git(repo, "worktree", "remove", "--force", str(scratch))
+        print("scratch removed")
+        return 0
+    if a.step in ("validate", "run", "controls") and not scratch.exists():
+        bench.git(repo, "worktree", "add", "--detach", str(scratch), "HEAD")
+    if a.step == "mine":
+        cs = bench.mine(repo, a.limit)
+        cases_p.parent.mkdir(parents=True, exist_ok=True)
+        cases_p.write_text(json.dumps(cs, indent=1))
+        print("mined %d candidates -> %s" % (len(cs), cases_p))
+        return 0
+    if a.step == "validate":
+        cs = json.loads(cases_p.read_text())
+        v = bench.validate(scratch, cs, a.want)
+        out = cases_p.with_name("valid-cases.json")
+        out.write_text(json.dumps(v, indent=1))
+        print("valid %d -> %s" % (len(v), out))
+        return 0
+    valid = json.loads(cases_p.with_name("valid-cases.json").read_text())
+    if a.step == "run":
+        bench.run_cases(scratch, valid[:a.want], a.model, rows_p)
+        return 0
+    if a.step == "controls":
+        bench.run_controls(scratch, valid, a.model, rows_p)
+        return 0
+    if a.step == "report":
+        rows = [json.loads(x) for x in rows_p.read_text().splitlines() if x.strip()]
+        rep = bench.report(rows)
+        rep["model"] = a.model or "seat-default"
+        txt = json.dumps(rep, indent=1, sort_keys=True)
+        if a.out:
+            Path(a.out).write_text(txt + "\n")
+        print(txt)
+        return 0
+    return 2
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="one stateless edit")
+    r.add_argument("--spec", required=True)
+    r.add_argument("--target", action="append", required=True, help="file to edit (repeat)")
+    r.add_argument("--check", required=True, help="shell command that must pass")
+    r.add_argument("--test-file", action="append", help="the check's test file(s): read-only, byte-checked")
+    r.add_argument("--cwd")
+    r.add_argument("--model")
+    r.add_argument("--retries", type=int, default=1, choices=(0, 1))
+    r.add_argument("--check-timeout", type=int, default=600)
+    r.add_argument("--receipt")
+    r.add_argument("--json", action="store_true")
+    b = sub.add_parser("bench", help="benchmark on this repo's past fixes")
+    b.add_argument("step", choices=("mine", "validate", "run", "controls", "report", "cleanup"))
+    b.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    b.add_argument("--scratch", help="ONE scratch git worktree reused for every case (created on demand)")
+    b.add_argument("--cases", default=str(STATE / "bench" / "cases.json"))
+    b.add_argument("--rows", default=str(STATE / "bench" / "rows.jsonl"))
+    b.add_argument("--out")
+    b.add_argument("--limit", type=int, default=120)
+    b.add_argument("--want", type=int, default=24)
+    b.add_argument("--model")
+    a = p.parse_args(argv)
+    try:
+        return cmd_run(a) if a.cmd == "run" else cmd_bench(a)
+    except core.SeatBlocked as e:
+        print("BLOCKED: %s" % e, file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

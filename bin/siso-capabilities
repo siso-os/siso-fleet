@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""Look up capability owners, audit committed Git objects, and compile the shared guard files."""
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import threading
+
+CAPS = Path(__file__).resolve().parents[1] / "capabilities.json"
+CAPS_SCHEMA = "siso.capabilities/1"
+CAPS_MAX_BYTES = 8 * 1024
+GENESIS = "0" * 64
+TOMBSTONE_KINDS = ("withdrawn", "contradicted", "superseded")
+WORD = re.compile(r"[a-z0-9]+")
+SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+
+
+class Fail(Exception):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Fail(reason)
+
+
+def sha256(data):
+    return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()
+
+
+def canonical_json(value):
+    """Byte-identical to World Graph / Bedrock canonicalJson for JSON data (sorted keys, no spaces, raw UTF-8)."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "Duplicate JSON key")
+    return obj
+
+
+def parse(data):
+    return json.loads(data, object_pairs_hook=_unique)
+
+
+def semver(v):
+    m = SEMVER.match(v if isinstance(v, str) else "")
+    return (int(m[1]), int(m[2]), int(m[3])) if m else (-1, -1, -1)
+
+
+def utc(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(dt.tzinfo is not None, "Expected a UTC timestamp with a zone")
+    return dt.astimezone(timezone.utc)
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---- Git, read-only -------------------------------------------------------------------------------------------------
+
+def git_command(repo, *args):
+    # Never take optional locks, never lazy-fetch, never follow an exported index from a calling hook.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+    return ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo), *args], env
+
+
+def git(repo, *args, data=None, binary=False, ok_codes=(0,)):
+    argv, env = git_command(repo, *args)
+    result = subprocess.run(argv, env=env, input=data, capture_output=True, timeout=30)
+    if result.returncode not in ok_codes:
+        raise Fail(f"git {args[0]} failed in {repo}")
+    return result.stdout if binary else result.stdout.decode("utf-8", errors="replace")
+
+
+class Tree:
+    """One committed revision of one repo. Every read is a Git object read; the worktree is never consulted."""
+
+    def __init__(self, repo, rev):
+        self.repo, self.ref = Path(repo), rev
+        self.rev = git(repo, "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}").strip()
+        self._paths = None
+        self._blobs = {}
+        self._cat = None
+
+    @classmethod
+    def open(cls, repo, rev):
+        """Return a Tree, or None when the repo or revision is not on this machine. Falls back to HEAD."""
+        repo = Path(repo)
+        if not (repo / ".git").exists():
+            return None
+        for candidate in [r for r in (rev, "HEAD") if r]:
+            try:
+                return cls(repo, candidate)
+            except (Fail, OSError, subprocess.TimeoutExpired):
+                continue
+        return None
+
+    def paths(self):
+        if self._paths is None:
+            out = git(self.repo, "ls-tree", "-r", "-z", self.rev)  # "mode type oid\tpath"
+            self._paths = {path: meta.rsplit(" ", 1)[1] for meta, _, path in (e.partition("\t") for e in out.split("\0") if e)}
+        return self._paths
+
+    def has(self, rel):
+        return rel in self.paths() or any(p.startswith(rel.rstrip("/") + "/") for p in self.paths())
+
+    def blob(self, rel):
+        if rel not in self.paths():
+            return None
+        if rel not in self._blobs:
+            self._blobs[rel] = self._read_blob(self._paths[rel])
+        return self._blobs[rel]
+
+    def _read_blob(self, oid):
+        """One `cat-file --batch` answers every read of this tree, instead of one Git process per file."""
+        if self._cat is None:
+            argv, env = git_command(self.repo, "cat-file", "--batch")
+            self._cat = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL)
+        timer = threading.Timer(30, self._cat.kill)
+        timer.start()
+        try:
+            self._cat.stdin.write(f"{oid}\n".encode())
+            self._cat.stdin.flush()
+            head = self._cat.stdout.readline().split()  # "oid type size", or "oid missing"
+            size = int(head[2]) if len(head) == 3 else -1
+            data = self._cat.stdout.read(size + 1)[:-1] if size >= 0 else b""
+        finally:
+            timer.cancel()
+        require(len(head) == 3 and head[1] == b"blob" and len(data) == size, f"git cat-file failed in {self.repo}")
+        return data
+
+    def __del__(self):
+        if getattr(self, "_cat", None):
+            self._cat.communicate()
+
+    def text(self, rel):
+        data = self.blob(rel)
+        return None if data is None else data.decode("utf-8", errors="replace")
+
+    def json(self, rel):
+        data = self.blob(rel)
+        return None if data is None else parse(data)
+
+    def grep(self, pattern, globs):
+        """[(path, line)] for an extended regex over committed files. Exit 1 from git grep means no match."""
+        out = git(self.repo, "grep", "-I", "-n", "-E", "-e", pattern, self.rev, "--", *globs, ok_codes=(0, 1))
+        hits = []
+        for line in out.splitlines():
+            _, path, num, _ = (line.split(":", 3) + ["", "", ""])[:4]
+            hits.append((path, int(num) if num.isdigit() else 0))
+        return hits
+
+    def committed_at(self):
+        return utc(git(self.repo, "show", "-s", "--format=%cI", self.rev).strip())
+
+
+# ---- capabilities.json ----------------------------------------------------------------------------------------------
+
+def load_caps(path=CAPS):
+    raw = Path(path).read_bytes()
+    require(len(raw) < CAPS_MAX_BYTES, f"{Path(path).name} is {len(raw)} bytes; the map must stay under 8 KB")
+    caps = parse(raw)
+    require(caps.get("schema") == CAPS_SCHEMA, "Unsupported capabilities schema")
+    repos, table = caps.get("repos"), caps.get("capabilities")
+    require(isinstance(repos, dict) and isinstance(table, dict) and table, "capabilities.json needs repos and capabilities")
+    for name, repo in repos.items():
+        require(isinstance(repo, dict) and isinstance(repo.get("path"), str) and not repo["path"].startswith("/"),
+                f"repo {name} needs a home-relative path")
+    for name, cap in table.items():
+        require(re.fullmatch(r"[a-z][a-z0-9-]*", name), f"bad capability name {name}")
+        for key in ("owner", "path", "entry", "schema"):
+            require(isinstance(cap.get(key), str) and cap[key], f"{name} is missing {key}")
+        require(cap["owner"] in repos, f"{name} owner {cap['owner']} is not a mapped repo")
+        for dup in cap.get("duplicates", []):
+            repo, rel = split_ref(dup)
+            require(repo in repos and rel, f"{name} duplicate '{dup}' must be '<repo>:<path> -> <action>'")
+    return caps
+
+
+def split_ref(ref):
+    """'repo:path/x -> action' -> ('repo', 'path/x'). The path ends at the first space."""
+    head = ref.split(" -> ", 1)[0]
+    repo, _, rel = head.partition(":")
+    return repo, rel.split(" ", 1)[0]
+
+
+def words(text):
+    return {w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in WORD.findall(text.lower())}
+
+
+def local_repo_path(spec, root):
+    path = Path(spec["path"])
+    slug = str(spec.get("github", "")).rpartition("/")[2]
+    clone = Path("Projects", slug)
+    if path != Path("SISO_Workspace/_data/worktrees", slug, "main") or (root / path / ".git").exists():
+        return path
+    return clone if (root / clone / ".git").exists() else path
+
+
+def where(caps, query, root=None):
+    q = " ".join(query).strip().lower()
+    require(q, "Give a capability, alias or path to look up")
+    terms = words(q)
+    scored = []
+    for name, cap in caps["capabilities"].items():
+        score, via = 0, None
+        own = {cap["path"].lower(), f"{cap['owner']}:{cap['path']}".lower()}
+        if any(terms == words(a) for a in (name, *cap.get("aliases", []))) or q == cap["schema"].lower() or q in own:
+            score, via = 100, "name"
+        else:
+            for dup in cap.get("duplicates", []):
+                repo, rel = split_ref(dup)
+                low = rel.lower()
+                if q in (low, f"{repo.lower()}:{low}", PurePosixPath(low).name) or (
+                        ("/" in q or "." in q) and low.endswith(q)):
+                    score, via = 90, f"duplicate:{repo}:{rel}"
+                    break
+        if not score:
+            label = words(name) | words(" ".join(cap.get("aliases", []))) | words(cap["schema"])
+            body = words(f"{cap['path']} {cap['entry']}")
+            score = 10 * len(terms & label) + 3 * len(terms & body)
+            via = "words" if score else None
+        if score:
+            scored.append((-score, name, via))
+    scored.sort()
+    top = -scored[0][0] if scored else 0
+    return [hit(caps, name, via, -neg, root or Path.home()) for neg, name, via in scored if -neg * 2 > top][:3]
+
+
+def hit(caps, name, via, score, root):
+    cap = caps["capabilities"][name]
+    repo = caps["repos"][cap["owner"]]
+    out = {"capability": name, "owner": cap["owner"], "github": repo.get("github"),
+           "localPath": str(PurePosixPath("~", local_repo_path(repo, root), cap["path"])), "path": cap["path"],
+           "entry": cap["entry"], "schema": cap["schema"], "duplicates": cap.get("duplicates", []), "matchedBy": via, "score": score}
+    if via and via.startswith("duplicate:"):
+        out["warning"] = f"{via[len('duplicate:'):]} is a duplicate. Use {cap['owner']}:{cap['path']} instead."
+    return out
+
+
+# ---- audit ----------------------------------------------------------------------------------------------------------
+
+MINIMAX = r"api\.minimax\.(io|chat)"
+EXCLUDES = [":(exclude)*.test.*", ":(exclude)*test_*", ":(exclude)*/tests/*", ":(exclude)tests/*",
+            ":(exclude)*/fixtures/*", ":(exclude)_archive/*", ":(exclude)*/_archive/*", ":(exclude)*/node_modules/*"]
+CODE = ["*.py", "*.ts", "*.mjs", "*.js", "*.sh", *EXCLUDES]
+T3_GATE = re.compile(r"""require\([^\n]*["']t3["']\s+in\s+\w+\[["']harnessTargets["']\]|"""
+                     r"""["']t3["']\s+in\s+manifest\[["']harnessTargets["']\]""")
+SKIP_FILTER = re.compile(r"status\s+(?:NOT\s+)?IN\s*\(([^)]*)\)", re.I)
+TOMBSTONE_CONSUMER = re.compile(r"\b(?:parseTombstoneLog|applyTombstone|applyTombstoneLog|tombstones?Log|tombstonesPath)\b")
+TF_ROUTER = re.compile(r"\bSISO_TOKEN_FACTORY_URL\b|(?:127\.0\.0\.1|localhost):18432\b")
+
+
+def is_deprecated_tombstone(tree, rel):
+    meta = tree.json(f"{rel.rstrip('/')}/module.json")
+    return isinstance(meta, dict) and meta.get("status") == "deprecated"
+
+
+def is_import_pinned(tree, rel):
+    paths = tree.paths()
+    parent = PurePosixPath(rel).parent
+    while str(parent) not in ("", "."):
+        if f"{parent}/IMPORT.json" in paths:
+            return True
+        parent = parent.parent
+    return False
+
+
+def audit(caps, root):
+    root = Path(root).expanduser()
+    findings, repos, trees = [], {}, {}
+
+    def add(severity, code, owner, detail, fix):
+        findings.append({"severity": severity, "code": code, "owner": owner, "detail": detail, "fix": fix})
+
+    for name, spec in caps["repos"].items():
+        home_path = root / local_repo_path(spec, root)
+        rev = spec.get("rev")
+        tree = Tree.open(home_path, rev) if rev is not None else None
+        repos[name] = {"path": str(home_path), "present": bool(tree) if rev is not None else home_path.is_dir(),
+                       "kind": "git" if rev is not None else "install"}
+        if tree:
+            trees[name] = tree
+            repos[name].update(head=tree.rev, ref=tree.ref)
+    skipped = [name for name, repo in repos.items() if not repo["present"]]
+
+    # 1. Cold-start instructions.
+    for name, tree in trees.items():
+        if "AGENTS.md" not in tree.paths():
+            add("WARN", "MISSING_AGENTS_MD", name, f"{name} has no committed AGENTS.md; a cold agent loads nothing",
+                "Add a short AGENTS.md pointing at the repo's real instructions and capabilities.json")
+
+    # 2. Owner paths and duplicates still present.
+    for cap_name, cap in caps["capabilities"].items():
+        owner = trees.get(cap["owner"])
+        if owner and not owner.has(cap["path"]):
+            add("WARN", "OWNER_PATH_MISSING", cap["owner"], f"{cap_name}: {cap['path']} is not in {cap['owner']}",
+                "Update capabilities.json to the real canonical path")
+        for dup in cap.get("duplicates", []):
+            repo, rel = split_ref(dup)
+            if repo in trees and trees[repo].has(rel) and not is_deprecated_tombstone(trees[repo], rel):
+                add("WARN", "DUPLICATE_PRIMITIVE", repo, f"{cap_name}: {repo}:{rel} duplicates {cap['owner']}:{cap['path']}",
+                    dup.split(" -> ", 1)[1] if " -> " in dup else "Collapse into the canonical owner")
+
+    # 3. Kit locks behind the Bedrock release.
+    bedrock = trees.get("bedrock")
+    kit = (bedrock.json("package.json") or {}).get("version") if bedrock else None
+    if kit:
+        for name, tree in trees.items():
+            if name == "bedrock":
+                continue
+            for lock_path in ("agent-kit.lock", "kit.lock"):
+                try:
+                    lock = tree.json(lock_path)
+                except (Fail, ValueError):
+                    lock = {"kitVersion": "unparseable"}
+                if lock is None:
+                    continue
+                have = lock.get("kitVersion") if isinstance(lock, dict) else None
+                if semver(have) < semver(kit):
+                    add("WARN", "STALE_KIT_LOCK", name, f"{name}:{lock_path} pins kit {have}; Bedrock is {kit}",
+                        "Re-sync the kit and check skills with siso-brief --check --gen agent-gen.json")
+
+    # 4. Readers that only accept T3 installs.
+    for name, tree in trees.items():
+        for rel in sorted({p for p, _ in tree.grep(r"""['"]t3['"][[:space:]]+in[[:space:]]""", ["bin/*", *EXCLUDES])}):
+            if T3_GATE.search(tree.text(rel) or ""):
+                add("CRIT", "T3_ONLY_READER_GATE", name, f"{name}:{rel} rejects claude-, codex- or antigravity-only installs",
+                    "Validate any harness target and use siso.agent-gen/1 for freshness")
+
+    # 5. Dead deny epochs, direct MiniMax calls and ungrounded re-burn.
+    for name, tree in trees.items():
+        for rel, line in tree.grep(r"denyEpoch[[:space:]]*:[[:space:]]*0([^0-9.]|$)", ["*.ts", "*.mts", "*.mjs", "*.js", *EXCLUDES]):
+            if TOMBSTONE_CONSUMER.search(tree.text(rel) or ""):
+                continue
+            add("CRIT", "DEAD_DENY_EPOCH", name, f"{name}:{rel}:{line} hardcodes denyEpoch: 0; contradictions never invalidate",
+                "Read the monotonic epoch from tombstones.jsonl (siso-capabilities waist-sync)")
+        if name == "tokenFactory":
+            continue
+        for rel in sorted({p for p, _ in tree.grep(MINIMAX, CODE)}):
+            if is_import_pinned(tree, rel):
+                continue
+            src = tree.text(rel) or ""
+            if not TF_ROUTER.search(src):
+                add("CRIT", "BYPASSES_TOKEN_FACTORY", name, f"{name}:{rel} calls the MiniMax API directly",
+                    "Route through Token Factory so calls are cached, metered and revocable")
+            if "ungrounded" in src:
+                lists = SKIP_FILTER.findall(src)
+                if not any("ungrounded" in found for found in lists):
+                    add("CRIT", "UNGROUNDED_REBURN", name, f"{name}:{rel} writes status 'ungrounded' but never skips it on resume",
+                        "Add 'ungrounded' to the resume skip filter keyed by (target_id, view_sha, question_sha)")
+
+    # 6. Token Factory cache without tombstones.
+    tf = caps["repos"].get("tokenFactory")
+    if tf and repos.get("tokenFactory", {}).get("present"):
+        cache = root / tf["path"] / "packages/token-factory/cache.core.ts"
+        if cache.is_file() and "tombstone" not in cache.read_text(errors="replace").lower():
+            add("CRIT", "NON_REVOCABLE_CACHE", "tokenFactory", "token-factory cache.core.ts has no tombstone or revoke path",
+                "Add applyTombstone() with a reverse index and replay op:tombstone from tombstones.jsonl")
+
+    order = {"CRIT": 0, "WARN": 1}
+    findings.sort(key=lambda f: (order[f["severity"]], f["code"], f["owner"], f["detail"]))
+    return {"schema": "siso.capability-audit/1", "root": str(root), "capabilities": len(caps["capabilities"]),
+            "repos": repos, "skipped": skipped, "findings": findings,
+            "bySeverity": {s: sum(f["severity"] == s for f in findings) for s in order}}
+
+
+# ---- validator input digest (vin) -----------------------------------------------------------------------------------
+
+IO_RE = re.compile(r"""(?:\bfrom\s*|\brequire\(\s*|\bimport\(\s*|\bimport\s+)['"](?:node:)?"""
+                   r"""(fs|fs/promises|child_process|worker_threads|cluster|module|sqlite|net|http|https)['"]""")
+SPAWN_MODS = {"child_process", "worker_threads", "cluster"}
+COMPUTED_RE = re.compile(r"""\bimport\s*\(\s*(?!['"])|\brequire\s*\(\s*(?!['"])""")
+ENV_RE = re.compile(r"""\bprocess\.env(?:\.([A-Za-z_]\w*)|\[\s*['"]([A-Za-z_]\w*)['"]\s*\])|\bDeno\.env\.get\(\s*['"](\w+)['"]""")
+REL_RE = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\(\s*|\bimport\s+)['"](\.\.?/[^'"\n]+)['"]""")
+DATA_RE = re.compile(r"""['"]([^'"\n]+\.(?:json|jsonl|ya?ml|txt|sql|csv|md))['"]""")
+
+
+def signals(text):
+    io = sorted(set(IO_RE.findall(text)))
+    return {"io": io, "spawns": bool(SPAWN_MODS & set(io)), "computedImport": bool(COMPUTED_RE.search(text)),
+            "env": sorted({a or b or c for a, b, c in ENV_RE.findall(text)}),
+            "data": sorted(set(DATA_RE.findall(text)))}
+
+
+def resolve_import(tree, here, spec):
+    base = str(PurePosixPath(os.path.normpath(str(PurePosixPath(here).parent / spec))))
+    stem = re.sub(r"\.(?:m?js)$", "", base)
+    for cand in (base, f"{stem}.ts", f"{stem}.mts", f"{base}.ts", f"{base}.js", f"{base}.mjs",
+                 f"{base}/index.ts", f"{base}/index.js"):
+        if cand in tree.paths():
+            return cand
+    return base
+
+
+def validator_input(tree, entry):
+    return sha256(canonical_json(validator_input_record(tree, entry)))
+
+
+def validator_input_record(tree, entry):
+    """Everything a machine gate reads: the static import closure plus io, spawns, env and data literals.
+
+    A change to any imported file, any newly read env var or data file, or a computed import flips the digest even
+    when SKILL.md bytes are unchanged. Data literals that are committed files are hashed by content."""
+    seen, queue = {}, [entry]
+    agg = {"io": set(), "spawns": False, "computedImport": False, "env": set(), "data": set()}
+    while queue:
+        rel = queue.pop(0)
+        if rel in seen:
+            continue
+        data = tree.blob(rel)
+        seen[rel] = sha256(data) if data is not None else None
+        if data is None:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        sig = signals(text)
+        agg["io"].update(sig["io"])
+        agg["spawns"] |= sig["spawns"]
+        agg["computedImport"] |= sig["computedImport"]
+        agg["env"].update(sig["env"])
+        agg["data"].update((rel, lit) for lit in sig["data"])
+        for spec in REL_RE.findall(text):
+            target = resolve_import(tree, rel, spec)
+            if target not in seen:
+                queue.append(target)
+    data_files = {}
+    for here, lit in sorted(agg["data"]):
+        if lit.startswith(("./", "../")):
+            target = str(PurePosixPath(os.path.normpath(str(PurePosixPath(here).parent / lit))))
+        else:
+            target = lit.lstrip("/")
+        blob = tree.blob(target)
+        data_files[target] = sha256(blob) if blob is not None else None
+    return {"entry": entry, "files": sorted(seen.items()), "io": sorted(agg["io"]), "spawns": agg["spawns"],
+            "computedImport": agg["computedImport"], "env": sorted(agg["env"]), "data": data_files}
+
+
+# ---- tombstones (siso.tombstone/1, World Graph chain format) --------------------------------------------------------
+
+TOMBSTONE_FIELDS = ("schema", "epoch", "kind", "targetId", "ticketId", "dependencyKey", "affectedViewShas",
+                    "witness", "summary", "effectiveFrom", "prevSha256")
+
+
+def chain(entries):
+    """Hash-chain entries exactly like World Graph appendFalsificationTombstones: entrySha256 = sha256(canonical body)."""
+    rows, prev = [], GENESIS
+    for i, e in enumerate(entries):
+        body = {"schema": "siso.tombstone/1", "epoch": i + 1, "kind": e["kind"], "targetId": e["targetId"],
+                "ticketId": e["ticketId"], "dependencyKey": e["dependencyKey"],
+                "affectedViewShas": list(e.get("affectedViewShas", [])), "witness": list(e.get("witness", [])),
+                "summary": e["summary"], "effectiveFrom": e["effectiveFrom"], "prevSha256": prev}
+        prev = sha256(canonical_json(body))
+        rows.append({**body, "entrySha256": prev})
+    return rows
+
+
+def verify_chain(rows):
+    prev = GENESIS
+    for i, row in enumerate(rows):
+        strs = lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)  # noqa: E731
+        if (not isinstance(row, dict) or row.get("schema") != "siso.tombstone/1" or row.get("epoch") != i + 1
+                or row.get("kind") not in TOMBSTONE_KINDS or row.get("prevSha256") != prev
+                or not all(isinstance(row.get(k), str) for k in ("targetId", "ticketId", "dependencyKey", "summary", "effectiveFrom"))
+                or not strs(row.get("affectedViewShas")) or not strs(row.get("witness"))):
+            return {"ok": False, "failedAt": i + 1, "error": "chain or schema mismatch"}
+        body = {k: row[k] for k in TOMBSTONE_FIELDS}
+        if row.get("entrySha256") != sha256(canonical_json(body)):
+            return {"ok": False, "failedAt": i + 1, "error": "entry digest mismatch"}
+        prev = row["entrySha256"]
+    return {"ok": True, "count": len(rows), "headEpoch": len(rows), "tipSha256": prev}
+
+
+def read_jsonl(path):
+    rows = []
+    for n, line in enumerate(Path(path).read_text().splitlines(), 1):
+        if line.strip():
+            try:
+                rows.append(parse(line))
+            except ValueError:
+                raise Fail(f"{Path(path).name}:{n} is not JSON") from None
+    return rows
+
+
+def bedrock_tombstones(tree, effective):
+    src = f"bedrock@{tree.rev[:12]}"
+    out = []
+    retired = tree.json("corpus/RETIRED-CLAIMS.json") or {}
+    for c in retired.get("claims", []):
+        handles = [str(x).lower() for x in c.get("candidateIds", [])]
+        out.append({"kind": "withdrawn", "targetId": f"bedrock:{c['id']}",
+                    "ticketId": f"bedrock:corpus/RETIRED-CLAIMS.json#{c['id']}",
+                    "dependencyKey": handles[0] if handles else c["id"].lower(),
+                    "witness": [f"{src}:corpus/RETIRED-CLAIMS.json", *([c["receipt"]] if c.get("receipt") else [])],
+                    "summary": str(c.get("reason", "")),
+                    "effectiveFrom": effective,
+                    "approach": " ".join([re.sub(r"^R\d+-", "", c["id"]).replace("-", " ").lower(), *handles])})
+    stack = tree.json("STACK-DECISIONS.json") or {}
+    for dim in stack.get("dimensions", []):
+        for c in dim.get("choices", []):
+            if c.get("status") == "REJECT":
+                pick = str(c.get("pick", ""))
+                out.append({"kind": "withdrawn", "targetId": f"bedrock:stack:{dim['id']}:{pick}",
+                            "ticketId": f"bedrock:STACK-DECISIONS.json#{dim['id']}:{pick}",
+                            "dependencyKey": pick.lower(), "witness": [f"{src}:STACK-DECISIONS.json#{dim['id']}"],
+                            "summary": str(c.get("evidence") or c.get("neverWhen") or "Rejected in STACK-DECISIONS.json"),
+                            "effectiveFrom": effective, "approach": f"{pick} {dim.get('name', '')}".strip()})
+    assumptions = tree.json("ASSUMPTIONS.json") or {}
+    for a in assumptions.get("assumptions", []):
+        if a.get("status") == "FALSIFIED":
+            out.append({"kind": "contradicted", "targetId": f"bedrock:assumption:{a['id']}",
+                        "ticketId": f"bedrock:ASSUMPTIONS.json#{a['id']}", "dependencyKey": a["id"].lower(),
+                        "witness": [f"{src}:ASSUMPTIONS.json#{a['id']}", *([a["receipt"]] if a.get("receipt") else [])],
+                        "summary": str(a.get("currentMeasured") or a.get("next") or "Falsified in ASSUMPTIONS.json"),
+                        "effectiveFrom": effective, "approach": str(a.get("claim", a["id"]))})
+    return out
+
+
+def wkg_tombstones(path):
+    rows = read_jsonl(path)
+    state = verify_chain(rows)
+    require(state["ok"], f"World Graph tombstone log fails verification at line {state.get('failedAt')}: {state.get('error')}")
+    return [{**{k: r[k] for k in TOMBSTONE_FIELDS if k not in ("schema", "epoch", "prevSha256")},
+             "approach": f"{r['dependencyKey']} {r['summary']}"} for r in rows]
+
+
+# ---- agent-gen (siso.agent-gen/1) -----------------------------------------------------------------------------------
+
+def skill_names(tree):
+    return sorted({p.split("/")[1] for p in tree.paths() if re.fullmatch(r"skills/[a-z0-9][a-z0-9-]{0,95}/SKILL\.md", p)})
+
+
+def agent_gen(tree, now, ttl_days, floor, gone_since, tombstones):
+    pkg = tree.json("package.json") or {}
+    kit = pkg.get("version")
+    require(semver(kit) >= (0, 0, 0), "Bedrock package.json has no semver version")
+    skills = {}
+    for name in skill_names(tree):
+        rec = {"sha256": sha256(tree.blob(f"skills/{name}/SKILL.md"))}
+        try:
+            meta = tree.json(f"skills/{name}/skill.json") or {}
+        except ValueError:
+            meta = {}
+        gate = meta.get("machineGate") if isinstance(meta, dict) else None
+        if isinstance(gate, str) and re.fullmatch(r"[A-Za-z0-9_./-]+", gate) and ".." not in gate.split("/"):
+            rec.update(gate=gate, vin=validator_input(tree, gate))
+        skills[f"global-{name}"] = rec
+    gone = {}
+    if gone_since:
+        before = Tree(tree.repo, gone_since)
+        for name in sorted(set(skill_names(before)) - set(skill_names(tree))):
+            gone[f"global-{name}"] = {"n": f"global-{name}", "kit": kit, "why": f"removed after {before.rev[:12]}"}
+    for t in tombstones:
+        m = re.fullmatch(r"skill:(global-[a-z0-9][a-z0-9-]{0,95})", t["targetId"])
+        if m and m[1] not in skills:
+            gone.setdefault(m[1], {"n": m[1], "kit": kit, "why": t["summary"][:200]})
+    return {"schema": "siso.agent-gen/1", "kit": kit, "pub": tree.rev, "floor": floor or kit,
+            "catalogSha256": sha256(canonical_json(skills)), "skills": skills,
+            "gone": [g for _, g in sorted(gone.items()) if semver(g["kit"]) >= semver(floor or kit)],
+            "at": iso(now), "exp": iso(now + timedelta(days=ttl_days))}
+
+
+# ---- guard-facts (Bedrock GuardFacts) -------------------------------------------------------------------------------
+
+def mem_avail_mib():
+    try:
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+    except (ValueError, OSError, AttributeError):
+        pass
+    if platform.system() == "Darwin" and shutil.which("vm_stat"):
+        try:
+            out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+            size = int(re.search(r"page size of (\d+)", out)[1])
+            pages = sum(int(m) for m in re.findall(r"Pages (?:free|inactive|speculative):\s+(\d+)", out))
+            return pages * size // (1024 * 1024)
+        except (OSError, TypeError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return 0
+
+
+GUARD_NS = re.compile(r"^(?:bedrock|wkg|world-?graph):")
+
+
+def guard_facts(tombstones, repos, now, seat, required_bins, mem_mib, host):
+    probe = sorted(set(required_bins) | {"git", "node", "python3", "rg", "siso-room", "siso-disk"})
+    heads = {name: {"headSha": tree.rev} for name, tree in sorted(repos.items())}
+    return {"nowIso": iso(now), "seat": seat, "requiredBins": list(required_bins), "activeScopeGlobs": [],
+            "priorAcceptedHashes": [], "seatForbiddenPairs": [], "reopenEvidence": False,
+            "manifest": {"host": host, "collectedAt": iso(now), "memAvailMiB": mem_mib,
+                         "bins": [b for b in probe if shutil.which(b)], "repos": heads},
+            # Bedrock matches goals by Jaccard over `${key} ${approach}`: drop the source namespace so it does not dilute.
+            "tombstones": [{"key": GUARD_NS.sub("", t["targetId"]), "approach": t["approach"], "why": t["summary"]}
+                           for t in tombstones]}
+
+
+def waist_sync(args):
+    now = utc(args.now) if args.now else datetime.now(timezone.utc)
+    bedrock = Tree.open(args.bedrock, args.rev)
+    require(bedrock is not None, f"No Bedrock Git checkout at {args.bedrock}")
+    raw = bedrock_tombstones(bedrock, iso(bedrock.committed_at()))
+    if args.wkg_tombstones:
+        raw += wkg_tombstones(args.wkg_tombstones)
+    seen, merged = set(), []
+    for t in raw:
+        require(t["kind"] in TOMBSTONE_KINDS, f"Unknown tombstone kind {t['kind']}")
+        if t["ticketId"] not in seen:
+            seen.add(t["ticketId"])
+            merged.append(t)
+    rows = chain(merged)
+    gen = agent_gen(bedrock, now, args.ttl_days, args.floor, args.gone_since, merged)
+    repos = {Path(args.bedrock).resolve().name: bedrock}
+    for spec in args.repo:
+        name, sep, rest = spec.partition("=")
+        require(sep and name and rest, f"--repo expects NAME=DIR[@REV], got {spec}")
+        path, _, rev = rest.partition("@")
+        tree = Tree.open(Path(path).expanduser(), rev or "HEAD")
+        require(tree is not None, f"--repo {name}: no Git checkout at {path}")
+        repos[name] = tree
+    mem = args.mem_mib if args.mem_mib is not None else mem_avail_mib()
+    facts = guard_facts(merged, repos, now, args.seat, args.required_bin or ["git", "node", "python3"], mem,
+                        args.host or platform.node())
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "tombstones.jsonl").write_text("".join(canonical_json(r) + "\n" for r in rows))
+    (out / "agent-gen.json").write_text(json.dumps(gen, indent=2, ensure_ascii=False) + "\n")
+    (out / "guard-facts.json").write_text(json.dumps(facts, indent=2, ensure_ascii=False) + "\n")
+    return {"out": str(out), "bedrock": bedrock.rev, "ref": bedrock.ref, "tombstones": verify_chain(rows), "kit": gen["kit"],
+            "skills": len(gen["skills"]), "gated": sum("vin" in s for s in gen["skills"].values()),
+            "gone": [g["n"] for g in gen["gone"]], "exp": gen["exp"], "repos": sorted(facts["manifest"]["repos"])}
+
+
+# ---- CLI ------------------------------------------------------------------------------------------------------------
+
+def emit(data, as_json, text):
+    if as_json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        text(data)
+
+
+def print_where(hits):
+    for h in hits:
+        loc = h["localPath"] if Path(h["localPath"]).expanduser().exists() else f"{h['path']} (no local checkout)"
+        print(f"{h['capability']}  ->  {h['owner']} ({h['github']})  {loc}")
+        print(f"  entry   {h['entry']}\n  schema  {h['schema']}")
+        if h.get("warning"):
+            print(f"  WARNING {h['warning']}")
+        for dup in h["duplicates"]:
+            print(f"  avoid   {dup}")
+
+
+def print_audit(report):
+    present = [n for n, r in report["repos"].items() if r["present"]]
+    print(f"capability audit  |  {len(present)} repos read, skipped: {', '.join(report['skipped']) or 'none'}  |  "
+          f"{report['bySeverity']['CRIT']} CRIT, {report['bySeverity']['WARN']} WARN")
+    for f in report["findings"]:
+        print(f"{f['severity']:4} {f['code']:22} {f['detail']}\n     fix: {f['fix']}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="siso-capabilities", description=__doc__)
+    output = argparse.ArgumentParser(add_help=False)
+    output.add_argument("--json", action="store_true")
+    parser.add_argument("--caps", default=str(CAPS), help="capabilities.json to read (default: repo root)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("where", parents=[output], help="1-hop owner lookup")
+    p.add_argument("query", nargs="+")
+    p = sub.add_parser("audit", parents=[output], help="read-only drift audit of local committed repos")
+    p.add_argument("--root", default=str(Path.home()), help="home that the map's paths are relative to")
+    p.add_argument("--fail-on-crit", action="store_true")
+    p = sub.add_parser("waist-sync", parents=[output], help="compile tombstones.jsonl, agent-gen.json and guard-facts.json")
+    p.add_argument("--bedrock", required=True, help="Bedrock (siso-ecosystem) Git checkout")
+    p.add_argument("--rev", default="origin/main", help="committed revision to read (falls back to HEAD)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--wkg-tombstones", help="World Graph siso.tombstone/1 JSONL log to merge (verified first)")
+    p.add_argument("--gone-since", help="older Bedrock revision: skills removed since then are published as gone")
+    p.add_argument("--floor", help="oldest kit whose gone entries still apply (default: this kit)")
+    p.add_argument("--ttl-days", type=int, default=7)
+    p.add_argument("--now", help="UTC ISO timestamp (default now)")
+    p.add_argument("--repo", action="append", default=[], help="extra repo HEAD for guard facts: NAME=DIR[@REV]")
+    p.add_argument("--seat", default=os.environ.get("SISO_SEAT", "unknown"))
+    p.add_argument("--host")
+    p.add_argument("--required-bin", action="append")
+    p.add_argument("--mem-mib", type=int)
+    sub.add_parser("verify-tombstones", parents=[output], help="verify a siso.tombstone/1 hash chain").add_argument("path")
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "where":
+            caps = load_caps(args.caps)
+            hits = where(caps, args.query)
+            emit({"query": " ".join(args.query), "matches": hits}, args.json, lambda d: print_where(d["matches"]))
+            if not hits and not args.json:
+                print("No capability matches. Try a primitive name: " + ", ".join(caps["capabilities"]), file=sys.stderr)
+            return 0 if hits else 1
+        if args.cmd == "audit":
+            report = audit(load_caps(args.caps), args.root)
+            emit(report, args.json, print_audit)
+            return 1 if args.fail_on_crit and report["bySeverity"]["CRIT"] else 0
+        if args.cmd == "waist-sync":
+            summary = waist_sync(args)
+            emit(summary, args.json, lambda s: print(
+                f"waist-sync {s['ref']} {s['bedrock'][:12]} kit {s['kit']}: {s['tombstones']['count']} tombstones, "
+                f"{s['skills']} skills ({s['gated']} with vin), {len(s['gone'])} gone -> {s['out']}"))
+            return 0
+        state = verify_chain(read_jsonl(args.path))
+        emit(state, args.json, lambda s: print("ok" if s["ok"] else f"BROKEN at line {s['failedAt']}: {s['error']}"))
+        return 0 if state["ok"] else 1
+    except (Fail, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+        msg = str(e) if isinstance(e, (Fail, ValueError, OSError)) else f"{type(e).__name__}: {e}"
+        print(json.dumps({"error": msg}) if getattr(args, "json", False) else f"siso-capabilities: {msg}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

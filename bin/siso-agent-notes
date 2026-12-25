@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+# siso-runtime-sync: link
+"""siso-agent-notes: messages between a house's agents wake the other one only for BLOCKED: or PLEASE:, on every machine.
+
+  siso-agent-notes                what is on, how much was filed, and which notes nobody has read yet
+  siso-agent-notes on <HOUSE>     switch it on for the agents in T3's group "<HOUSE> Team" that run on Claude; again when it changes
+  siso-agent-notes off <HOUSE>    switch it off; the last notes are still shown to whoever has not read them
+
+Run it on a machine that reaches the others over ssh (the laptop). A machine that does not answer is named and left
+as it is: its agents are then not on the list, so their messages go through as before. How it works: agents/hooks/agent_notes.py.
+"""
+import datetime as dt
+import fcntl
+import json
+import os
+import shlex
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "agents/hooks"))
+import agent_notes as N  # noqa: E402
+
+FOUND = ('for d in "$HOME/.local/share/siso-os-live" "$HOME/Projects/siso-os"; do '
+         '[ -x "$d/bin/siso-agent-notes" ] && exec "$d/bin/siso-agent-notes" %s; done; exit 3')
+
+
+def t3():
+    return Path(os.environ.get("T3CODE_HOME", Path.home() / ".t3")) / "userdata"
+
+
+def config():
+    try:
+        return json.loads(Path(os.path.expanduser(N.CONFIG)).read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def save(house, entry):
+    path = Path(os.path.expanduser(N.CONFIG))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = path.with_suffix(".new")
+    with open(path.with_suffix(".lock"), "a") as lock:   # two houses switched at once: the later write dropped the other house
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        new.write_text(json.dumps({**config(), house: entry}, indent=1, ensure_ascii=False) + "\n")
+        os.replace(new, path)
+
+
+GROUPS = {
+    "SISO": ("SISO Labs", "SISO Team"),
+}
+
+
+def group_names(house):
+    return GROUPS.get(house, (f"{house} Team",))
+
+
+def members(house):
+    """The house's Claude agents at work on this machine. Helpers and delegated jobs (thread:...) end by themselves. Codex
+    runs a hook only once a person has approved it, and Antigravity's UserPromptSubmit injection is still unverified, so
+    only Claude threads are auto-discovered here (Gemini leads are registered explicitly in agent-notes.json)."""
+    # state.sqlite, or statev<N>.sqlite after a schema change: the newest one
+    path = max([*t3().glob("state.sqlite"), *t3().glob("statev[0-9].sqlite")], default=t3() / "state.sqlite")
+    if not path.exists():
+        return {}
+    names = group_names(house)
+    placeholders = ", ".join("?" * len(names))
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    try:
+        return dict(db.execute(
+            "select thread_id, title from orchestration_v2_projection_threads where deleted_at is null and archived_at is null "
+            "and thread_id not like 'thread:%' and lower(provider_instance_id) like '%claude%' "
+            "and json_extract(payload_json, '$.settledAt') is null "
+            f"and json_extract(payload_json, '$.group.name') in ({placeholders}) order by title",
+            names,
+        ))
+    finally:
+        db.close()
+
+
+def machines():
+    """(this machine's name, {another machine: its ssh alias, or None when it cannot be reached from here})."""
+    me = (t3() / "environment-id").read_text().strip()
+    ours = [m for m in json.loads((ROOT / "factory/fleet.json").read_text())["machines"] if not m.get("client")]
+    here = next((m["name"] for m in ours if m["env"] == me), "this machine")
+    return here, {m["name"]: m.get("ssh") for m in ours if m["env"] != me}
+
+
+def there(ssh, *args, body=""):
+    """The same command on another machine; None when it does not answer."""
+    if not ssh:
+        return None
+    try:
+        r = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "RemoteCommand=none", "--", ssh,
+                            FOUND % " ".join(map(shlex.quote, args))], input=body, capture_output=True, text=True, timeout=30)
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
+
+
+def switch_on(house):
+    here, others = machines()
+    lists = {here: members(house), **{name: there(ssh, "members", house) for name, ssh in others.items()}}
+    lost = [name for name, found in lists.items() if found is None]
+    lists = {name: found for name, found in lists.items() if found}
+    old = config().get(house, {})
+    if not lists:
+        sys.exit(f'No agent is in a T3 group called {" or ".join(json.dumps(g) for g in group_names(house))}.')
+    if not old.get("off") and set(lost) & set(old.get("machines", [])):
+        sys.exit(f"{house} is on for {' and '.join(old['machines'])} together, and {', '.join(lost)} cannot be reached from here. "
+                 "Nothing changed. Run this on a machine that reaches both.")
+    entry = {"file": old.get("file", f"~/{house}_Workspace/_data/agent-notes.md"), "since": now()}
+    # A machine's agents are listed only where that machine took the list: an agent that is not told the rule must not have
+    # its messages filed. So the others go first, and one that fails is dropped from everybody's list.
+    while True:
+        entry["machines"] = sorted(lists)
+        entry["threads"] = {t: title for found in lists.values() for t, title in found.items()}
+        failed = [name for name in lists if name != here and there(others[name], "set", house, body=json.dumps(entry)) != entry]
+        if not failed:
+            break
+        lost += failed
+        lists = {name: found for name, found in lists.items() if name not in failed}
+    if here in lists:
+        save(house, entry)
+    print(f"{house}: on for {len(entry['threads'])} agents on {' and '.join(entry['machines'])}. Notes: {entry['file']}")
+    for t, title in entry["threads"].items():
+        print(f"  {title}")
+    for name in lost:
+        print(f"{name} did not answer. Its {house} agents, if it has any, are left out: their messages go through as before.")
+    print(f"An agent's messages are filed once it has had a turn with the rule, or after {N.FAR_GRACE_H} hours if it is on another machine.")
+    print(f"Back: siso-agent-notes off {house}")
+
+
+def switch_off(house):
+    old = config().get(house)
+    if not old:
+        sys.exit(f"{house} is not on here.")
+    here, others = machines()
+    save(house, {**old, "off": True})
+    left = [name for name in old.get("machines", []) if name != here and there(others.get(name), "set", house, body='{"off": true}') is None]
+    print(f"{house}: off on {here}{''.join(f' and {n}' for n in old.get('machines', []) if n != here and n not in left)}. "
+          "Unread notes are still shown once.")
+    if left:
+        sys.exit(f"STILL ON at {', '.join(left)}, which did not answer. Run `siso-agent-notes off {house}` there.")
+
+
+def status():
+    houses = config()
+    if not houses:
+        print("Off for everybody on this machine. On: siso-agent-notes on <HOUSE>")
+    for house, h in houses.items():
+        path = os.path.expanduser(h["file"])
+        notes, names = N.read(path), h["threads"]
+        day = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
+        print(f"{house}: {'off' if h.get('off') else 'on'} for {len(names)} agents{' since ' + h['since'][:16] + 'Z' if h.get('since') else ''}"
+              f" · {sum(n['at'] > day for n in notes)} filed here in the last 24 hours · {h['file']}")
+        for t, name in names.items():
+            try:
+                seen = Path(N.state_file(None, t)).read_text().strip()
+            except FileNotFoundError:
+                seen = ""
+            unread = [n for n in notes if n["to"] == t and n["at"] > seen]
+            if unread:
+                print(f"  {name}: {len(unread)} unread, the oldest from {unread[0]['at'][:16].replace('T', ' ')}Z")
+        new = {} if h.get("off") else {t: n for t, n in members(house).items() if t not in names}
+        if new:
+            print(f"  Not on the list yet: {', '.join(new.values())}. Run `siso-agent-notes on {house}` again.")
+
+
+def main(args):
+    if not args:
+        return status()
+    if len(args) != 2 or args[0] not in ("on", "off", "members", "set"):
+        sys.exit(__doc__.strip())
+    verb, house = args
+    if verb == "members":  # the next two are what `on` and `off` ask another machine
+        return print(json.dumps(members(house)))
+    if verb == "set":
+        entry = json.load(sys.stdin)
+        if entry == {"off": True}:
+            entry = {**config().get(house, {}), "off": True}
+            if len(entry) == 1:
+                return print("{}")
+        save(house, entry)
+        return print(json.dumps(entry))
+    return (switch_on if verb == "on" else switch_off)(house)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

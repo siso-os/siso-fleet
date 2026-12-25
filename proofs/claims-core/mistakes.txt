@@ -1,0 +1,27 @@
+starOnOneSideOnly~if c == 42 || d == 42 { down || right }~if c == 42 { down || right }
+starIsNothing~{ down || right }~{ down }
+starEatsNothing~{ down || right }~{ right }
+starNeedsBoth~{ down || right }~{ down && right }
+starEatsOne~{ down || right }~{ across }
+questionMarkIsItself~(c == 63 || d == 63 || c == d) && across~(c == d) && across
+questionMarkOnOneSideOnly~c == 63 || d == 63 ||~c == 63 ||
+anyLetterIsAnother~(c == 63 || d == 63 || c == d) && across~across
+restIsForgotten~(c == 63 || d == 63 || c == d) && across~(c == 63 || d == 63 || c == d)
+usedUpFitsAll~c == 42 && rest~rest
+usedUpFitsNothing~c == 42 && rest~false
+usedUpStarFitsAll~c == 42 && rest~c == 42
+usedUpQuestionMark~c == 42 && rest~(c == 42 || c == 63) && rest
+endIsNoMeeting~row[k] = true;~row[k] = false;
+rowIsNotKept~row = next;~
+firstLetterForgotten~while i > 0 {~while i > 1 {
+firstOfTheOtherForgotten~while j > 0 {~while j > 1 {
+readsTheWrongRow~let down = row[j];~let down = row[j + 1];
+nothingUnderIt~out.push(47);\n    out.push(42);~
+everythingThatBeginsSo~out.push(47);\n    out.push(42);~out.push(42);
+oneLetterUnderIt~out.push(47);\n    out.push(42);~out.push(47);\n    out.push(63);
+copyStopsEarly~while i < p.len() {~while i + 1 < p.len() {
+sameClaimOnly~any(one, two, three, four)~any(one, one, one, one)
+underTheFirstForgotten~any(one, two, three, four)~any(one, three, three, three)
+underTheSecondForgotten~any(one, two, three, four)~any(one, two, two, two)
+neverClash~any(one, two, three, four)~false
+alwaysClash~any(one, two, three, four)~true

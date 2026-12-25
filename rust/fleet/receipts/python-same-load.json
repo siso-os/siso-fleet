@@ -1,0 +1,73 @@
+{
+ "label": "python again, same minutes as after (Rust switched off for these calls)",
+ "at": "2026-12-25T20:03:40Z",
+ "load": [
+  3.7,
+  3.7,
+  4.5
+ ],
+ "agent_processes": 15,
+ "resident": {
+  "gateway": {
+   "processes": 1,
+   "footprint_mib": 20.0,
+   "rss_mib": 47.31
+  }
+ },
+ "processes": [
+  {
+   "tool": "gateway",
+   "program": "siso-mcp-gateway.mjs",
+   "rss_mib": 47.31,
+   "footprint_mib": 20.0
+  }
+ ],
+ "calls": {
+  "room status": {
+   "runs": 10,
+   "p50_ms": 137.0,
+   "max_ms": 225.6,
+   "peak_rss_mib": 30.0,
+   "exit_codes": [
+    0
+   ]
+  },
+  "room agents": {
+   "runs": 10,
+   "p50_ms": 242.6,
+   "max_ms": 337.8,
+   "peak_rss_mib": 30.8,
+   "exit_codes": [
+    0
+   ]
+  },
+  "history find": {
+   "runs": 5,
+   "p50_ms": 1720.7,
+   "max_ms": 2749.6,
+   "peak_rss_mib": 290.5,
+   "exit_codes": [
+    0
+   ]
+  },
+  "codegraph find": {
+   "runs": 5,
+   "p50_ms": 103.6,
+   "max_ms": 800.8,
+   "peak_rss_mib": 100.9,
+   "exit_codes": [
+    0
+   ]
+  },
+  "codegraph callers": {
+   "runs": 5,
+   "p50_ms": 100.0,
+   "max_ms": 134.9,
+   "peak_rss_mib": 99.0,
+   "exit_codes": [
+    0
+   ]
+  }
+ },
+ "took_s": 15.0
+}
