@@ -1,3 +1,9 @@
+> [!IMPORTANT]
+> **Moved to [siso-os/agent-os](https://github.com/siso-os/agent-os)** (MIT).
+> This repository has been consolidated into [`fleet/`](https://github.com/siso-os/agent-os/tree/main/fleet).
+> Consolidated commit pinned in [`SOURCES.json`](https://github.com/siso-os/agent-os/blob/main/SOURCES.json): [`7c0203bba5`](https://github.com/siso-os/siso-fleet/commit/7c0203bba555dfc4e8b8d25a751d80df1627feee).
+> Active development, issues, and pull requests now live in `siso-os/agent-os`; this legacy repository is frozen for archival.
+
 # SISO Fleet
 
 The portable control plane [SISO Labs](https://www.sisolabs.space) uses to run many coding agents on a few machines:
